@@ -18,6 +18,12 @@ struct TemplateContext {
     add_generation_prompt: bool,
     bos_token: &'static str,
     eos_token: &'static str,
+    /// Extra keys (e.g. `enable_thinking`) are flattened directly into the
+    /// top-level template context, matching how HF's `apply_chat_template`
+    /// passes `**kwargs` straight into the Jinja globals rather than under
+    /// a nested key.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 pub fn render_chat_template(
@@ -46,6 +52,29 @@ pub fn render_chat_template_with_tools(
     parallel_tool_calls: bool,
     add_generation_prompt: bool,
 ) -> Result<String> {
+    render_chat_template_with_kwargs(
+        template,
+        messages,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        add_generation_prompt,
+        None,
+    )
+}
+
+/// Like [`render_chat_template_with_tools`], additionally accepting
+/// arbitrary extra kwargs for the template (e.g. Qwen3's
+/// `{"enable_thinking": false}`), the way HF's `apply_chat_template` does.
+pub fn render_chat_template_with_kwargs(
+    template: &str,
+    messages: Vec<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    tool_choice: Option<serde_json::Value>,
+    parallel_tool_calls: bool,
+    add_generation_prompt: bool,
+    chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<String> {
     let mut env = Environment::new();
     env.add_template("chat", template).context("invalid chat template")?;
 
@@ -57,6 +86,7 @@ pub fn render_chat_template_with_tools(
         add_generation_prompt,
         bos_token: "",
         eos_token: "",
+        extra: chat_template_kwargs.unwrap_or_default(),
     };
 
     let tmpl = env.get_template("chat")?;

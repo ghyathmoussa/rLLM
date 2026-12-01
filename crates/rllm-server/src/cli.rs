@@ -107,6 +107,33 @@ pub struct ServeArgs {
     /// gRPC port to bind to
     #[arg(long, default_value_t = 50051)]
     pub grpc_port: u16,
+
+    /// Structured outputs backend: auto, xgrammar, or guidance. `auto` uses
+    /// XGrammar when built in, Guidance for Lark grammars, and falls back to
+    /// Guidance for constraints XGrammar cannot compile.
+    #[arg(long, default_value = "auto")]
+    pub structured_outputs_backend: rllm_core::request::StructuredOutputBackend,
+
+    /// Reasoning parser that extracts a `reasoning_content` field from model
+    /// output. One of: deepseek_r1, qwen3, qwq (all `<think>...</think>`),
+    /// granite (plain-text markers). Omit to disable reasoning extraction.
+    #[arg(long)]
+    pub reasoning_parser: Option<String>,
+
+    /// Model-family tool-call parser. One of: hermes, mistral, llama3_json,
+    /// pythonic, qwen3_coder, deepseek_v3. Omit to use the original
+    /// multi-format heuristic (tries `<tool_call>`, `<|python_tag|>`, then
+    /// bare JSON).
+    #[arg(long)]
+    pub tool_call_parser: Option<String>,
+
+    /// Require `tool_choice: "required"` or a named tool choice to be
+    /// enforced via structured-output constrained decoding (requires the
+    /// structured-outputs or guidance build feature). Without this flag,
+    /// `required`/named tool_choice relies on the model's own instruction
+    /// following.
+    #[arg(long, default_value_t = false)]
+    pub enable_auto_tool_choice: bool,
 }
 
 fn parse_gpu_utilization(s: &str) -> Result<f32, String> {

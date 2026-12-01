@@ -492,3 +492,134 @@ fn test_usage_statistics() {
     assert!(out.usage.completion_tokens <= max_tokens);
     assert_eq!(out.usage.total_tokens, out.usage.prompt_tokens + out.usage.completion_tokens);
 }
+
+/// Executor that mimics chunked prefill: partial prompt chunks produce no
+/// tokens, the final chunk and decode steps produce one token each.
+struct ChunkAwareExecutor {
+    computed: HashMap<RequestId, (usize, usize)>, // (prompt_len, num_computed)
+    emitted_on_partial: Arc<AtomicUsize>,
+}
+
+impl Executor for ChunkAwareExecutor {
+    fn initialize(
+        &mut self,
+        kv_cache_configs: &[rllm_cache::spec::KVCacheConfig],
+        _gpu_memory_utilization: f32,
+    ) -> anyhow::Result<usize> {
+        Ok(kv_cache_configs.first().map(|c| c.num_blocks).unwrap_or(0))
+    }
+
+    fn determine_available_memory(&self) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
+    fn execute_model(
+        &mut self,
+        scheduler_output: &rllm_scheduler::SchedulerOutput,
+    ) -> anyhow::Result<ExecutorOutput> {
+        let mut per_request_outputs = Vec::new();
+        for rid in
+            scheduler_output.scheduled_new.iter().chain(scheduler_output.scheduled_running.iter())
+        {
+            let n = scheduler_output.num_scheduled_tokens.get(rid).copied().unwrap_or(0);
+            let (prompt_len, computed) = self.computed.get_mut(rid).unwrap();
+            let was_prefill = *computed < *prompt_len;
+            *computed += n;
+            let token_ids = if was_prefill && *computed < *prompt_len {
+                if !scheduler_output.scheduled_new.contains(rid)
+                    && !scheduler_output.continuing_prefill.contains(rid)
+                {
+                    // Scheduler sent a decode step while prompt is incomplete.
+                    self.emitted_on_partial.fetch_add(1, Ordering::SeqCst);
+                }
+                Vec::new()
+            } else {
+                vec![1]
+            };
+            let logprobs = vec![None; token_ids.len()];
+            per_request_outputs.push(PerRequestOutput { request_id: *rid, token_ids, logprobs });
+        }
+        Ok(ExecutorOutput { per_request_outputs })
+    }
+
+    fn add_request(
+        &mut self,
+        request_id: RequestId,
+        prompt_token_ids: Vec<u32>,
+        _sampling_params: SamplingParams,
+    ) -> anyhow::Result<()> {
+        self.computed.insert(request_id, (prompt_token_ids.len(), 0));
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+/// Test: a prompt longer than the chunked-prefill threshold is fully prefilled
+/// across several steps, emits no tokens until the prompt completes, and then
+/// generates exactly `max_tokens` tokens.
+#[test]
+fn chunked_prefill_long_prompt_completes_prompt_before_decoding() {
+    use rllm_cache::{
+        manager::KVCacheManager,
+        spec::{KVCacheConfig, KVCacheSpec},
+    };
+    use rllm_core::{
+        config::{PrefixHashAlgorithm, SchedulerConfig, SchedulingPolicy},
+        dtype::DType,
+    };
+
+    let kv_config = KVCacheConfig {
+        num_blocks: 1024,
+        spec: KVCacheSpec {
+            block_size: 16,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            dtype: DType::F16,
+            sliding_window: None,
+        },
+    };
+    let kv_mgr = KVCacheManager::new(kv_config, false, PrefixHashAlgorithm::Sha256Cbor);
+    let sched_config = SchedulerConfig {
+        max_num_seqs: 4,
+        max_num_batched_tokens: 4096,
+        max_num_scheduled_tokens: 4096,
+        long_prefill_token_threshold: 64,
+        enable_chunked_prefill: true,
+        scheduling_policy: SchedulingPolicy::FCFS,
+        stream_interval: 1,
+        async_scheduling: false,
+    };
+    let scheduler = Scheduler::with_kv_cache_manager(sched_config, 16, 4096, false, kv_mgr);
+    let emitted_on_partial = Arc::new(AtomicUsize::new(0));
+    let executor = ChunkAwareExecutor {
+        computed: HashMap::new(),
+        emitted_on_partial: emitted_on_partial.clone(),
+    };
+    let mut core = EngineCore::new(Box::new(executor), scheduler, 99);
+
+    // 200-token prompt, threshold 64 → chunks of 64, 64, 64, 8.
+    let req = make_request(200, 5);
+    let id = req.request_id;
+    core.add_request(req).unwrap();
+
+    let mut tokens = 0usize;
+    let mut steps = 0usize;
+    let mut finished = false;
+    while core.has_work() && steps < 100 {
+        steps += 1;
+        for out in core.step() {
+            assert_eq!(out.request_id, id);
+            assert!(!out.outputs[0].token_ids.is_empty(), "no empty outputs for partial chunks");
+            tokens += out.outputs[0].token_ids.len();
+            finished |= out.finished;
+        }
+    }
+
+    assert!(finished);
+    assert_eq!(tokens, 5);
+    // 3 partial chunks + final chunk (1st token) + 4 decode steps.
+    assert_eq!(steps, 8);
+    assert_eq!(emitted_on_partial.load(Ordering::SeqCst), 0);
+}

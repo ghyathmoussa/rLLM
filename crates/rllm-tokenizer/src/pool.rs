@@ -7,7 +7,7 @@ use rllm_core::request::ChatMessage;
 use crate::{
     chat_template::{
         render_chat_template, render_chat_template_fallback,
-        render_chat_template_fallback_with_tools, render_chat_template_with_tools,
+        render_chat_template_fallback_with_tools, render_chat_template_with_kwargs,
     },
     tokenizer::Tokenizer,
 };
@@ -94,17 +94,42 @@ impl AsyncTokenizerPool {
         parallel_tool_calls: bool,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        self.render_chat_with_tools_and_kwargs(
+            messages,
+            tools,
+            tool_choice,
+            parallel_tool_calls,
+            add_generation_prompt,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::render_chat_with_tools`], additionally accepting the
+    /// request's `chat_template_kwargs` (e.g. `enable_thinking`). Ignored by
+    /// the template fallback path, which has no Jinja context to put them
+    /// in.
+    pub async fn render_chat_with_tools_and_kwargs(
+        &self,
+        messages: Vec<serde_json::Value>,
+        tools: Option<Vec<serde_json::Value>>,
+        tool_choice: Option<serde_json::Value>,
+        parallel_tool_calls: bool,
+        add_generation_prompt: bool,
+        chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<String> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let guard = inner.lock();
             if let Some(template) = guard.tokenizers[0].chat_template() {
-                render_chat_template_with_tools(
+                render_chat_template_with_kwargs(
                     template,
                     messages,
                     tools,
                     tool_choice,
                     parallel_tool_calls,
                     add_generation_prompt,
+                    chat_template_kwargs,
                 )
             } else {
                 render_chat_template_fallback_with_tools(

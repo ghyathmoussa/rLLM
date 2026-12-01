@@ -2,8 +2,8 @@
 
 This guide covers building rLLM for two distinct targets:
 
-1. **CPU release binary** — a fully static, portable Linux binary (what CI publishes).
-2. **CUDA GPU build** — built from source on the GPU host with `--features cuda`.
+1. **CPU build** — native macOS or portable static Linux binary.
+2. **CUDA GPU build** — built from source on the Linux GPU host with `--features cuda`.
 
 These are different artifacts with different portability rules. Read the section that
 matches what you need.
@@ -41,6 +41,31 @@ rLLM uses **Rust edition 2024**, which requires a **Rust toolchain ≥ 1.85** (t
 ---
 
 ## 1. CPU release binary (static, portable)
+
+### macOS (native CPU inference)
+
+macOS builds run models through Candle's CPU backend. This supports both Apple Silicon and
+Intel Macs, but does not use the Apple GPU: the Metal backend is not implemented yet.
+
+```bash
+# Xcode command-line tools provide the linker and C toolchain used by dependencies.
+xcode-select --install
+
+# Install Rust 1.85+ if it is not already available.
+brew install rust
+
+cargo build --release --bin rllm
+./target/release/rllm serve Qwen/Qwen2.5-0.5B-Instruct \
+  --host 127.0.0.1 --port 8000 --max-num-seqs 1
+```
+
+The CPU path uses a per-request model KV cache and is intended for local development and
+small models. Start with one concurrent sequence; increase `--max-num-seqs` only after
+confirming that the model fits comfortably in RAM. FP16 and BF16 checkpoint weights are
+promoted to FP32 because Candle's CPU matmul supports FP32; allow roughly twice the original
+checkpoint size in RAM for those models.
+
+The remaining sections describe the Linux static release artifact.
 
 The published release artifact is a **statically linked musl binary**
 (`x86_64-unknown-linux-musl`). It has **zero glibc dependency**, so it runs on any x86-64

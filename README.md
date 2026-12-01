@@ -39,7 +39,8 @@ What rLLM provides:
 ## Key Features
 
 - **OpenAI-compatible API** – Drop-in replacement for existing OpenAI client code
-- **Structured outputs** – XGrammar-backed JSON Schema and fixed-shape XML constraints ([guide](docs/structured-outputs.md))
+- **Structured outputs** – JSON Schema, XSD-constrained XML, regex, choice, and Lark/EBNF grammars via pluggable XGrammar and Guidance (llguidance) backends ([guide](docs/structured-outputs.md))
+- **Reasoning outputs** – Splits `<think>`-style and plain-text thinking sections into a separate `reasoning_content` field ([guide](docs/reasoning-outputs.md))
 - **Tool request plumbing** – OpenAI-compatible function definitions, tool choice, and tool-aware chat templates ([guide](docs/tool-calling.md))
 - **gRPC API** – Optional tonic/protobuf inference service for low-overhead service-to-service calls
 - **PagedAttention** – Efficient memory management for KV cache, enabling larger batch sizes

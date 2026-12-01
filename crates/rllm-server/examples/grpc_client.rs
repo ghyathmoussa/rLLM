@@ -80,5 +80,7 @@ fn completion_request(model: String, prompt: String, max_tokens: u32) -> Complet
         presence_penalty: None,
         frequency_penalty: None,
         seed: Some(0),
+        structured_outputs_json: None,
+        response_format_json: None,
     }
 }

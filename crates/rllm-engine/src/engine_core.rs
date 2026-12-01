@@ -183,6 +183,10 @@ impl EngineCore {
 
         for per_req in &exec_result.per_request_outputs {
             let request_id = per_req.request_id;
+            // Partial prefill chunk: KV filled, nothing sampled, nothing to emit.
+            if per_req.token_ids.is_empty() {
+                continue;
+            }
             let mut finished = None;
 
             for &token_id in &per_req.token_ids {

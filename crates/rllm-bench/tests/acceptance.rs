@@ -262,6 +262,7 @@ fn acceptance_openai_chat_completion() {
         top_p: Some(0.9),
         max_tokens: Some(100),
         stream: Some(false),
+        stream_options: None,
         stop: Some(rllm_server::openai::StopSequence::Single("\n".into())),
         n: Some(1),
         logprobs: Some(true),
@@ -274,6 +275,7 @@ fn acceptance_openai_chat_completion() {
         tools: None,
         tool_choice: None,
         parallel_tool_calls: None,
+        chat_template_kwargs: None,
     };
 
     let params = rllm_server::openai::chat_request_to_sampling_params(&chat_req);

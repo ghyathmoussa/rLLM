@@ -9,13 +9,69 @@ use serde::{Deserialize, Serialize};
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
-    pub content: Option<String>,
+    pub content: Option<MessageContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// A message's `content`: either a plain string, or an array of content
+/// parts (OpenAI's multi-part message format, e.g.
+/// `[{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"..."}}]`).
+/// rLLM is text-only, so non-text parts are preserved as opaque JSON and
+/// handed to the chat template as-is (the template may ignore or reject
+/// them); only text parts are usable for anything this server itself
+/// interprets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl From<String> for MessageContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+impl MessageContent {
+    /// Concatenates all `type: "text"` parts (or returns the string as-is).
+    /// Used wherever this server needs the message as plain text (tool
+    /// message content, validation), matching how most chat templates that
+    /// don't special-case multi-part content treat it.
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter(|part| part.part_type == "text")
+                .filter_map(|part| part.text.as_deref())
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContentPart {
+    #[serde(rename = "type")]
+    pub part_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Part-type-specific fields (`image_url`, `input_audio`, ...), passed
+    /// through untouched.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +147,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub stop: Option<StopSequence>,
     #[serde(default)]
     pub n: Option<u32>,
@@ -114,6 +172,11 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<ToolChoice>,
     #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
+    /// Extra keyword arguments passed straight into the chat template's
+    /// Jinja context, e.g. `{"enable_thinking": false}` for Qwen3's
+    /// thinking toggle. Unrecognized keys are ignored by the template.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +269,8 @@ pub struct ChatResponseMessage {
     pub role: String,
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
 }
 
@@ -244,8 +309,19 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChunkChoice>,
+    /// Present only on the final chunk, and only when the request set
+    /// `stream_options: {"include_usage": true}`, matching OpenAI's
+    /// streaming usage behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_time: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +337,8 @@ pub struct ChunkDelta {
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
@@ -375,9 +453,90 @@ pub fn chat_request_to_sampling_params(req: &ChatCompletionRequest) -> SamplingP
         params.logprobs = req.top_logprobs.or(Some(1));
     }
     params.stop = extract_stop_strings(&req.stop);
-    params.structured_outputs =
-        request_structured_outputs(req.structured_outputs.clone(), req.response_format.as_ref());
+    params.structured_outputs = tool_choice_json_schema(req)
+        .map(|schema| StructuredOutputParams { json_schema: Some(schema), ..Default::default() })
+        .or_else(|| {
+            request_structured_outputs(req.structured_outputs.clone(), req.response_format.as_ref())
+        });
     params
+}
+
+/// Server-wide: whether `--enable-auto-tool-choice` was passed, set once at
+/// startup.
+static ENABLE_AUTO_TOOL_CHOICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn set_enable_auto_tool_choice(enabled: bool) {
+    let _ = ENABLE_AUTO_TOOL_CHOICE.set(enabled);
+}
+
+pub fn enable_auto_tool_choice() -> bool {
+    ENABLE_AUTO_TOOL_CHOICE.get().copied().unwrap_or(false)
+}
+
+/// When `--enable-auto-tool-choice` is set and the request's `tool_choice`
+/// is `"required"` or names a specific function, returns a JSON Schema that
+/// constrains the model's output to the shape the bare-JSON tool-call
+/// fallback expects: an array of `{"name": ..., "parameters": ...}` objects
+/// (or, for a named choice, a single-element array naming just that
+/// function). Mirrors vLLM's `get_json_schema_from_tools`.
+///
+/// Only applies with the default tool-call parser (no `--tool-call-parser`):
+/// every named parser (hermes, qwen3_coder, deepseek_v3, ...) expects its own
+/// tag/marker syntax around the call, which this generic JSON-array shape
+/// would not satisfy. With a named parser configured, `tool_choice`
+/// enforcement is left to the model's own instruction following, same as
+/// without `--enable-auto-tool-choice`.
+fn tool_choice_json_schema(req: &ChatCompletionRequest) -> Option<serde_json::Value> {
+    if !enable_auto_tool_choice() || crate::tool_call_parser_name().is_some() {
+        return None;
+    }
+    let tools = req.tools.as_deref()?;
+    if tools.is_empty() {
+        return None;
+    }
+    match req.tool_choice.as_ref() {
+        Some(ToolChoice::Mode(ToolChoiceMode::Required)) => {
+            Some(tools_json_schema(tools, req.parallel_tool_calls))
+        }
+        Some(ToolChoice::Named(choice)) => {
+            let tool = tools.iter().find(|tool| tool.function.name == choice.function.name)?;
+            Some(tools_json_schema(std::slice::from_ref(tool), Some(true)))
+        }
+        _ => None,
+    }
+}
+
+fn tools_json_schema(
+    tools: &[ChatCompletionTool],
+    parallel_tool_calls: Option<bool>,
+) -> serde_json::Value {
+    let any_of: Vec<serde_json::Value> = tools
+        .iter()
+        .map(|tool| {
+            let parameters = tool
+                .function
+                .parameters
+                .clone()
+                .filter(|params| params.is_object())
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            serde_json::json!({
+                "properties": {
+                    "name": {"type": "string", "enum": [tool.function.name]},
+                    "parameters": parameters,
+                },
+                "required": ["name", "parameters"],
+            })
+        })
+        .collect();
+    let mut schema = serde_json::json!({
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "object", "anyOf": any_of},
+    });
+    if parallel_tool_calls == Some(false) {
+        schema["maxItems"] = serde_json::json!(1);
+    }
+    schema
 }
 
 /// Convert a CompletionRequest's sampling fields into rllm SamplingParams.
@@ -421,6 +580,40 @@ pub fn validate_structured_output_request(
         return Err("structured_outputs and response_format cannot both be set".into());
     }
     Ok(())
+}
+
+/// Validates the derived sampling params and, if present, compiles the
+/// structured-output constraint once so invalid grammars fail the request
+/// up front (HTTP 400 / gRPC INVALID_ARGUMENT) rather than inside the engine.
+pub fn validate_request_sampling_params(params: &SamplingParams) -> Result<(), String> {
+    params.validate().map_err(|error| format!("invalid sampling params: {error}"))?;
+    #[cfg(not(feature = "structured"))]
+    if params.structured_outputs.is_some() {
+        return Err("structured output support requires the structured-outputs or guidance \
+                    build feature"
+            .into());
+    }
+    #[cfg(feature = "structured")]
+    if let Some(structured) = params.structured_outputs.as_ref() {
+        rllm_executor::validate_structured_output_with(structured, structured_outputs_backend())
+            .map_err(|error| format!("invalid structured output: {error:#}"))?;
+    }
+    Ok(())
+}
+
+/// Server-wide structured outputs backend, set once at startup.
+static STRUCTURED_OUTPUTS_BACKEND: std::sync::OnceLock<
+    rllm_core::request::StructuredOutputBackend,
+> = std::sync::OnceLock::new();
+
+/// Records the configured backend so request validation matches the engine.
+/// Later calls are ignored.
+pub fn set_structured_outputs_backend(backend: rllm_core::request::StructuredOutputBackend) {
+    let _ = STRUCTURED_OUTPUTS_BACKEND.set(backend);
+}
+
+pub fn structured_outputs_backend() -> rllm_core::request::StructuredOutputBackend {
+    STRUCTURED_OUTPUTS_BACKEND.get().copied().unwrap_or_default()
 }
 
 pub fn validate_tool_call_request(req: &ChatCompletionRequest) -> Result<(), String> {
@@ -553,7 +746,9 @@ fn validate_function_name(name: &str) -> Result<(), String> {
 
 fn validate_tool_message(message: &ChatMessage) -> Result<(), String> {
     match message.role.as_str() {
-        "system" | "user" => {
+        // `developer` is OpenAI's o1+ replacement for `system`; rLLM treats
+        // it identically (the chat template decides how to render it).
+        "system" | "developer" | "user" => {
             if message.content.is_none() {
                 return Err(format!("{} messages require content", message.role));
             }
@@ -607,21 +802,13 @@ fn request_structured_outputs(
     response_format: Option<&ResponseFormat>,
 ) -> Option<StructuredOutputParams> {
     structured_outputs.or_else(|| match response_format {
-        Some(ResponseFormat::JsonObject) => Some(StructuredOutputParams {
-            json_schema: None,
-            json_object: Some(true),
-            xml: None,
-            regex: None,
-            grammar: None,
-            choice: None,
-        }),
+        Some(ResponseFormat::JsonObject) => {
+            Some(StructuredOutputParams { json_object: Some(true), ..Default::default() })
+        }
         Some(ResponseFormat::JsonSchema { json_schema }) => Some(StructuredOutputParams {
             json_schema: Some(json_schema.schema.clone()),
-            json_object: None,
-            xml: None,
-            regex: None,
-            grammar: None,
-            choice: None,
+            strict: json_schema.strict,
+            ..Default::default()
         }),
         Some(ResponseFormat::Text) | None => None,
     })
@@ -635,21 +822,65 @@ fn extract_stop_strings(stop: &Option<StopSequence>) -> Vec<String> {
     }
 }
 
+/// Like [`parse_chat_output`], but dispatches to a model-family
+/// [`crate::tool_parser::ToolCallParser`] when `--tool-call-parser` is set,
+/// instead of the original multi-format heuristic, and only allows the
+/// heuristic's bare-JSON fallback (parsing the *entire* response as a tool
+/// call with no tag/marker at all) when `tool_choice` is `required` or
+/// names a specific function. With the default `auto` (or no `tool_choice`),
+/// an ordinary JSON-shaped answer is not mistaken for an unmarked tool call.
+pub fn parse_chat_output_with_parser(
+    text: &str,
+    tools: Option<&[ChatCompletionTool]>,
+    parser_name: Option<&str>,
+    tool_choice: Option<&ToolChoice>,
+) -> ParsedChatOutput {
+    let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
+        return ParsedChatOutput { content: Some(text.to_string()), tool_calls: None };
+    };
+    match parser_name.and_then(crate::tool_parser::parser_by_name) {
+        Some(parser) => {
+            let extracted = parser.extract(text, tools);
+            ParsedChatOutput { content: extracted.content, tool_calls: extracted.tool_calls }
+        }
+        None => {
+            let allow_bare_json = matches!(
+                tool_choice,
+                Some(ToolChoice::Mode(ToolChoiceMode::Required)) | Some(ToolChoice::Named(_))
+            );
+            parse_chat_output_inner(text, tools, allow_bare_json)
+        }
+    }
+}
+
 /// Parse model-native function-call text into the OpenAI response shape.
 ///
 /// Extraction is gated by the tools supplied with the request and validates
 /// every parsed function name against that list. This prevents an ordinary
 /// JSON answer from being mistaken for a tool call.
+///
+/// Allows the bare-JSON fallback unconditionally, matching this function's
+/// original behavior; callers that know the request's `tool_choice` should
+/// use [`parse_chat_output_with_parser`] instead, which restricts it to
+/// `required`/named choices as vLLM's generic handler does.
 pub fn parse_chat_output(text: &str, tools: Option<&[ChatCompletionTool]>) -> ParsedChatOutput {
     let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
         return ParsedChatOutput { content: Some(text.to_string()), tool_calls: None };
     };
+    parse_chat_output_inner(text, tools, true)
+}
+
+fn parse_chat_output_inner(
+    text: &str,
+    tools: &[ChatCompletionTool],
+    allow_bare_json: bool,
+) -> ParsedChatOutput {
     let allowed_names = tools
         .iter()
         .map(|tool| tool.function.name.as_str())
         .collect::<std::collections::HashSet<_>>();
 
-    let Some((values, content)) = tool_call_json_values(text) else {
+    let Some((values, content)) = tool_call_json_values(text, allow_bare_json) else {
         return ParsedChatOutput { content: Some(text.to_string()), tool_calls: None };
     };
     let Some(raw_calls) = values_to_tool_calls(values) else {
@@ -697,7 +928,10 @@ pub fn tool_calls_to_deltas(tool_calls: &[ToolCall]) -> Vec<ToolCallDelta> {
         .collect()
 }
 
-fn tool_call_json_values(text: &str) -> Option<(Vec<serde_json::Value>, Option<String>)> {
+fn tool_call_json_values(
+    text: &str,
+    allow_bare_json: bool,
+) -> Option<(Vec<serde_json::Value>, Option<String>)> {
     const OPEN_TAG: &str = "<tool_call>";
     const CLOSE_TAG: &str = "</tool_call>";
     const PYTHON_TAG: &str = "<|python_tag|>";
@@ -710,10 +944,21 @@ fn tool_call_json_values(text: &str) -> Option<(Vec<serde_json::Value>, Option<S
             let start = cursor + relative_start;
             remaining.push_str(&text[cursor..start]);
             let body_start = start + OPEN_TAG.len();
-            let relative_end = text[body_start..].find(CLOSE_TAG)?;
-            let end = body_start + relative_end;
-            values.extend(parse_json_sequence(&text[body_start..end])?);
-            cursor = end + CLOSE_TAG.len();
+            match text[body_start..].find(CLOSE_TAG) {
+                Some(relative_end) => {
+                    let end = body_start + relative_end;
+                    values.extend(parse_json_sequence(&text[body_start..end])?);
+                    cursor = end + CLOSE_TAG.len();
+                }
+                None => {
+                    // Last call has no closing tag, e.g. generation was cut
+                    // off by max_tokens. Recover it instead of discarding
+                    // every call parsed so far as plain content.
+                    values.extend(parse_json_sequence(&text[body_start..])?);
+                    cursor = text.len();
+                    break;
+                }
+            }
         }
         remaining.push_str(&text[cursor..]);
         return Some((values, nonempty_content(&remaining)));
@@ -725,6 +970,9 @@ fn tool_call_json_values(text: &str) -> Option<(Vec<serde_json::Value>, Option<S
         return Some((values, content));
     }
 
+    if !allow_bare_json {
+        return None;
+    }
     let trimmed = strip_json_code_fence(text.trim());
     parse_json_sequence(trimmed).map(|values| (values, None))
 }
@@ -816,18 +1064,14 @@ pub fn request_output_to_chat_completion_with_tools(
             let finish_reason = if parsed.tool_calls.is_some() {
                 Some("tool_calls".to_string())
             } else {
-                co.finish_reason.map(|r| match r {
-                    rllm_core::output::FinishReason::Stop => "stop".to_string(),
-                    rllm_core::output::FinishReason::Length => "length".to_string(),
-                    rllm_core::output::FinishReason::Aborted => "stop".to_string(),
-                    rllm_core::output::FinishReason::Error => "stop".to_string(),
-                })
+                co.finish_reason.map(crate::server::finish_reason_to_openai)
             };
             ChatChoice {
                 index: i as u32,
                 message: ChatResponseMessage {
                     role: "assistant".to_string(),
                     content: parsed.content,
+                    reasoning_content: None,
                     tool_calls: parsed.tool_calls,
                 },
                 finish_reason,
@@ -860,12 +1104,7 @@ pub fn request_output_to_completion(output: &RequestOutput, model: &str) -> Comp
         .iter()
         .enumerate()
         .map(|(i, co)| {
-            let finish_reason = co.finish_reason.map(|r| match r {
-                rllm_core::output::FinishReason::Stop => "stop".to_string(),
-                rllm_core::output::FinishReason::Length => "length".to_string(),
-                rllm_core::output::FinishReason::Aborted => "stop".to_string(),
-                rllm_core::output::FinishReason::Error => "stop".to_string(),
-            });
+            let finish_reason = co.finish_reason.map(crate::server::finish_reason_to_openai);
             CompletionChoice { index: i as u32, text: co.text.clone(), finish_reason }
         })
         .collect();
@@ -912,6 +1151,7 @@ mod tests {
             temperature: Some(0.7),
             max_tokens: Some(100),
             stream: Some(true),
+            stream_options: None,
             stop: Some(StopSequence::Single("\n".into())),
             top_p: None,
             n: None,
@@ -925,12 +1165,52 @@ mod tests {
             tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
+            chat_template_kwargs: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: ChatCompletionRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.model, "test-model");
         assert_eq!(back.messages.len(), 2);
         assert_eq!(back.temperature, Some(0.7));
+    }
+
+    #[test]
+    fn accepts_content_as_array_of_parts() {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What's in this image?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let MessageContent::Parts(parts) = req.messages[0].content.as_ref().unwrap() else {
+            panic!("expected multi-part content");
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].part_type, "text");
+        assert_eq!(req.messages[0].content.as_ref().unwrap().as_text(), "What's in this image?");
+
+        // Round-trips through the chat-template path without erroring, and
+        // without dropping the non-text part.
+        let rendered = messages_for_chat_template(&req).unwrap();
+        assert_eq!(rendered[0]["content"][1]["type"], "image_url");
+    }
+
+    #[test]
+    fn accepts_developer_role_like_system() {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "developer", "content": "Always answer in haiku."},
+                {"role": "user", "content": "Hi"}
+            ]
+        }))
+        .unwrap();
+        assert!(messages_for_chat_template(&req).is_ok());
     }
 
     #[test]
@@ -1125,6 +1405,71 @@ mod tests {
     }
 
     #[test]
+    fn tools_json_schema_matches_vllm_shape() {
+        let tools = output_tools();
+        let schema = tools_json_schema(&tools, None);
+        assert_eq!(schema["type"], "array");
+        assert_eq!(schema["minItems"], 1);
+        assert_eq!(schema.get("maxItems"), None);
+        let any_of = schema["items"]["anyOf"].as_array().unwrap();
+        assert_eq!(any_of.len(), 2);
+        assert_eq!(any_of[0]["properties"]["name"]["enum"][0], "get_weather");
+        assert_eq!(any_of[0]["required"], serde_json::json!(["name", "parameters"]));
+    }
+
+    #[test]
+    fn tools_json_schema_caps_items_when_parallel_disabled() {
+        let tools = output_tools();
+        let schema = tools_json_schema(&tools, Some(false));
+        assert_eq!(schema["maxItems"], 1);
+    }
+
+    #[test]
+    fn recovers_hermes_tool_call_unclosed_by_truncation() {
+        let tools = output_tools();
+        // Simulates generation cut off by max_tokens before </tool_call>.
+        let parsed = parse_chat_output(
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Lima"}}"#,
+            Some(&tools),
+        );
+        let calls = parsed.tool_calls.unwrap();
+        assert_eq!(calls[0].function.name, "get_weather");
+    }
+
+    #[test]
+    fn bare_json_fallback_gated_by_tool_choice() {
+        let tools = output_tools();
+        let text = r#"{"name":"get_weather","arguments":{"city":"Giza"}}"#;
+
+        // Default (no tool_choice, i.e. "auto"): an ordinary JSON-shaped
+        // answer is not mistaken for an unmarked tool call.
+        let auto = parse_chat_output_with_parser(text, Some(&tools), None, None);
+        assert_eq!(auto.content.as_deref(), Some(text));
+        assert!(auto.tool_calls.is_none());
+
+        // tool_choice: "required" opts into the bare-JSON fallback.
+        let required = parse_chat_output_with_parser(
+            text,
+            Some(&tools),
+            None,
+            Some(&ToolChoice::Mode(ToolChoiceMode::Required)),
+        );
+        assert_eq!(required.tool_calls.unwrap()[0].function.name, "get_weather");
+
+        // A named tool_choice also opts in.
+        let named = parse_chat_output_with_parser(
+            text,
+            Some(&tools),
+            None,
+            Some(&ToolChoice::Named(NamedToolChoice {
+                tool_type: "function".into(),
+                function: NamedFunction { name: "get_weather".into() },
+            })),
+        );
+        assert_eq!(named.tool_calls.unwrap()[0].function.name, "get_weather");
+    }
+
+    #[test]
     fn response_converter_emits_tool_calls_finish_reason() {
         let output = RequestOutput {
             request_id: rllm_core::ids::RequestId::new(),
@@ -1162,6 +1507,7 @@ mod tests {
         let delta = ChunkDelta {
             role: None,
             content: None,
+            reasoning_content: None,
             tool_calls: parsed.tool_calls.as_deref().map(tool_calls_to_deltas),
         };
         let json = serde_json::to_value(delta).unwrap();

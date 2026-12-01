@@ -28,12 +28,10 @@ impl SchedulerRequest {
         self.prompt_token_ids.len()
     }
 
-    #[allow(dead_code)]
     fn num_remaining_tokens(&self) -> usize {
         self.num_tokens().saturating_sub(self.num_computed_tokens)
     }
 
-    #[allow(dead_code)]
     fn needs_prefill(&self) -> bool {
         self.num_computed_tokens < self.prompt_token_ids.len()
     }
@@ -352,14 +350,30 @@ impl Scheduler {
                 continue;
             }
 
-            // Determine how many tokens to schedule for this decode step.
-            // With speculative decoding, schedule 1 + num_speculative_tokens
-            // to process draft tokens in a single forward pass.
-            let spec_config = sched_req.request.sampling_params.speculative_decoding.as_ref();
-            let spec_enabled =
-                spec_config.map(|c| c.enabled && c.num_speculative_tokens > 0).unwrap_or(false);
-            let spec_k = if spec_enabled { spec_config.unwrap().num_speculative_tokens } else { 0 };
-            let tokens_to_schedule = 1 + spec_k;
+            // A running request whose prompt is not fully computed (chunked
+            // prefill) continues with its next prompt chunk instead of decoding.
+            let is_prefill_chunk = sched_req.needs_prefill();
+            let tokens_to_schedule = if is_prefill_chunk {
+                let mut chunk =
+                    sched_req.num_remaining_tokens().min(max_budget.saturating_sub(*budget_used));
+                if self.config.enable_chunked_prefill {
+                    chunk = chunk.min(self.config.long_prefill_token_threshold);
+                }
+                if chunk == 0 {
+                    continue;
+                }
+                chunk
+            } else {
+                // Determine how many tokens to schedule for this decode step.
+                // With speculative decoding, schedule 1 + num_speculative_tokens
+                // to process draft tokens in a single forward pass.
+                let spec_config = sched_req.request.sampling_params.speculative_decoding.as_ref();
+                let spec_enabled =
+                    spec_config.map(|c| c.enabled && c.num_speculative_tokens > 0).unwrap_or(false);
+                let spec_k =
+                    if spec_enabled { spec_config.unwrap().num_speculative_tokens } else { 0 };
+                1 + spec_k
+            };
 
             // Check if we need new blocks (at block boundaries)
             let current_blocks = sched_req.num_computed_tokens.div_ceil(self.block_size);
@@ -388,6 +402,9 @@ impl Scheduler {
             total_decode += tokens_to_schedule;
 
             output.scheduled_running.push(*request_id);
+            if is_prefill_chunk {
+                output.continuing_prefill.push(*request_id);
+            }
             output.num_scheduled_tokens.insert(*request_id, tokens_to_schedule);
 
             // Copy block table to output
@@ -862,11 +879,22 @@ mod tests {
         assert_eq!(out1.num_scheduled_tokens.get(&id), Some(&4));
         assert!(out1.scheduled_new.contains(&id));
 
-        // Second step: request is now running, next 4 tokens
-        // Actually with chunked prefill, remaining prompt continues
-        // The request moved to running after first step with 4 computed tokens
-        // Next step: running decode gives 1 token, but it still has prompt left
-        // The scheduler needs to handle this case — for now, decode gives 1
+        // Next steps: request is running but still prefilling, so it gets the
+        // remaining prompt chunks (not a 1-token decode).
+        let out2 = sched.step();
+        assert_eq!(out2.num_scheduled_tokens.get(&id), Some(&4));
+        assert!(out2.scheduled_running.contains(&id));
+        assert!(out2.continuing_prefill.contains(&id));
+
+        let out3 = sched.step();
+        assert_eq!(out3.num_scheduled_tokens.get(&id), Some(&4));
+        assert!(out3.continuing_prefill.contains(&id));
+
+        // Prompt fully computed: decode with 1 token.
+        let out4 = sched.step();
+        assert_eq!(out4.num_scheduled_tokens.get(&id), Some(&1));
+        assert!(out4.scheduled_running.contains(&id));
+        assert!(!out4.continuing_prefill.contains(&id));
     }
 
     #[test]

@@ -379,7 +379,7 @@ dependencies = [
  "byteorder",
  "candle-core",
  "candle-nn",
- "fancy-regex",
+ "fancy-regex 0.17.0",
  "num-traits",
  "rand",
  "rayon",
@@ -824,6 +824,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "derivre"
+version = "0.3.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a4fbc4bbc70b71fbf8f4d9270006e8b238b91c6179f8aad06b6d25589494347"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "bytemuck",
+ "bytemuck_derive",
+ "hashbrown 0.17.1",
+ "regex-syntax",
+ "strum",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,6 +969,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e24cb5a94bcae1e5408b0effca5cd7172ea3c5755049c5f3af4cd283a165298"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -1941,6 +1967,22 @@ name = "litemap"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
+
+[[package]]
+name = "llguidance"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04ede1356c8ee73a0d29ef573dbeb2123a1667cfc3ebfc7e2c41346a6e92c3c8"
+dependencies = [
+ "anyhow",
+ "derivre",
+ "indexmap",
+ "rayon",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "toktrie",
+]
 
 [[package]]
 name = "lock_api"
@@ -3066,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-bench"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3094,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-cache"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "ciborium",
@@ -3112,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-cli"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3129,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-core"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -3142,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-engine"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -3160,7 +3202,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-executor"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3176,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-kernels"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "half",
@@ -3190,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-metrics"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
@@ -3205,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-model"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3230,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-quant"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3246,23 +3288,27 @@ dependencies = [
 
 [[package]]
 name = "rllm-sampling"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "dlpark",
+ "llguidance",
  "rand",
  "rand_chacha",
+ "regex-syntax",
  "rllm-core",
  "rllm-metrics",
+ "roxmltree",
  "serde_json",
  "thiserror 2.0.18",
+ "toktrie_hf_tokenizers",
  "tracing",
  "xgrammar",
 ]
 
 [[package]]
 name = "rllm-scheduler"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -3276,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-server"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3313,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-tensor"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "rllm-core",
@@ -3323,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-tokenizer"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "hf-hub",
@@ -3341,7 +3387,7 @@ dependencies = [
 
 [[package]]
 name = "rllm-worker"
-version = "0.1.5"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3357,6 +3403,15 @@ dependencies = [
  "rllm-tensor",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -3578,6 +3633,7 @@ version = "1.0.149"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -3760,6 +3816,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "strum"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
+dependencies = [
+ "strum_macros",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3940,6 +4017,7 @@ dependencies = [
  "dary_heap",
  "derive_builder",
  "esaxx-rs",
+ "fancy-regex 0.14.0",
  "getrandom 0.3.4",
  "indicatif",
  "itertools 0.14.0",
@@ -4022,6 +4100,33 @@ dependencies = [
  "futures-sink",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "toktrie"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bd80f04d68b86f1a4bf03bd4bed87b31341e74c48035697cded09d797cb1c05"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "bytemuck_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "toktrie_hf_tokenizers"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20"
+dependencies = [
+ "anyhow",
+ "log",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "toktrie",
 ]
 
 [[package]]

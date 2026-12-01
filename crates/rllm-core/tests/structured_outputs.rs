@@ -3,11 +3,7 @@ use rllm_core::request::{SamplingParams, StructuredOutputParams};
 fn json_constraint() -> StructuredOutputParams {
     StructuredOutputParams {
         json_schema: Some(serde_json::json!({"type": "object"})),
-        json_object: None,
-        xml: None,
-        regex: None,
-        grammar: None,
-        choice: None,
+        ..Default::default()
     }
 }
 
