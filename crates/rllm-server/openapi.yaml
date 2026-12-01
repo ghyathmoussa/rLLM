@@ -83,7 +83,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ChatCompletionResponse'
             text/event-stream:
-              description: 'SSE stream of token chunks. Each event is prefixed with "data: " and contains a chunk JSON object, ending with "data: [DONE]".'
+              description: >-
+                SSE stream of token chunks. Each event is prefixed with
+                "data: " and contains a chunk JSON object, ending with
+                "data: [DONE]". With `stream_options.include_usage: true`,
+                the final chunk carries a `usage` object alongside `choices`.
               schema:
                 type: string
         '401':
@@ -217,11 +221,20 @@ components:
       properties:
         role:
           type: string
-          enum: [system, user, assistant, tool]
+          enum: [system, developer, user, assistant, tool]
           example: user
         content:
-          type: string
           nullable: true
+          description: >-
+            Either a plain string, or an array of content parts (OpenAI's
+            multi-part message format). rLLM is text-only: non-text parts
+            (image_url, input_audio, ...) are passed through to the chat
+            template as opaque JSON rather than interpreted.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/ContentPart'
           example: "What is the capital of France?"
         name:
           type: string
@@ -233,6 +246,18 @@ components:
           description: Function calls made by a prior assistant message.
           items:
             $ref: '#/components/schemas/ToolCall'
+
+    ContentPart:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          example: text
+        text:
+          type: string
+          nullable: true
+      additionalProperties: true
 
     ChatResponseMessage:
       type: object
@@ -451,6 +476,16 @@ components:
           nullable: true
           default: false
           example: true
+        stream_options:
+          type: object
+          nullable: true
+          properties:
+            include_usage:
+              type: boolean
+              default: false
+              description: >-
+                When true, the final `chat.completion.chunk` of a streaming
+                response carries a `usage` object.
         stop:
           oneOf:
             - type: string

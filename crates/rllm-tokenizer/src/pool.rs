@@ -6,8 +6,8 @@ use rllm_core::request::ChatMessage;
 
 use crate::{
     chat_template::{
-        render_chat_template, render_chat_template_fallback,
-        render_chat_template_fallback_with_tools, render_chat_template_with_kwargs,
+        SpecialTokens, render_chat_template, render_chat_template_fallback,
+        render_chat_template_fallback_with_tools, render_chat_template_with_special_tokens,
     },
     tokenizer::Tokenizer,
 };
@@ -108,7 +108,8 @@ impl AsyncTokenizerPool {
     /// Like [`Self::render_chat_with_tools`], additionally accepting the
     /// request's `chat_template_kwargs` (e.g. `enable_thinking`). Ignored by
     /// the template fallback path, which has no Jinja context to put them
-    /// in.
+    /// in. Passes the tokenizer's real `bos_token`/`eos_token` text into the
+    /// template context, matching HF's `apply_chat_template`.
     pub async fn render_chat_with_tools_and_kwargs(
         &self,
         messages: Vec<serde_json::Value>,
@@ -121,8 +122,19 @@ impl AsyncTokenizerPool {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let guard = inner.lock();
-            if let Some(template) = guard.tokenizers[0].chat_template() {
-                render_chat_template_with_kwargs(
+            let tokenizer = &guard.tokenizers[0];
+            if let Some(template) = tokenizer.chat_template() {
+                let special_tokens = SpecialTokens {
+                    bos_token: tokenizer
+                        .bos_token_id()
+                        .map(|id| tokenizer.decode_single_token(id))
+                        .unwrap_or_default(),
+                    eos_token: tokenizer
+                        .eos_token_id()
+                        .map(|id| tokenizer.decode_single_token(id))
+                        .unwrap_or_default(),
+                };
+                render_chat_template_with_special_tokens(
                     template,
                     messages,
                     tools,
@@ -130,6 +142,7 @@ impl AsyncTokenizerPool {
                     parallel_tool_calls,
                     add_generation_prompt,
                     chat_template_kwargs,
+                    &special_tokens,
                 )
             } else {
                 render_chat_template_fallback_with_tools(

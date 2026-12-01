@@ -909,7 +909,7 @@ async fn chat_completions_handler(
                             created,
                             model: model.clone(),
                             choices: vec![ChunkChoice { index: 0, delta, finish_reason }],
-                            usage: include_stream_usage.then(|| UsageInfo {
+                            usage: include_stream_usage.then_some(UsageInfo {
                                 prompt_tokens: output.usage.prompt_tokens,
                                 completion_tokens: output.usage.completion_tokens,
                                 total_tokens: output.usage.total_tokens,
@@ -947,7 +947,7 @@ async fn chat_completions_handler(
                             created,
                             model: model.clone(),
                             usage: (include_stream_usage && engine_finish_reason.is_some())
-                                .then(|| UsageInfo {
+                                .then_some(UsageInfo {
                                     prompt_tokens: output.usage.prompt_tokens,
                                     completion_tokens: output.usage.completion_tokens,
                                     total_tokens: output.usage.total_tokens,

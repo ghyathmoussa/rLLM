@@ -110,6 +110,8 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls", "ureq"] }
 safetensors = "0.6"
 minijinja = { version = "2", features = ["json"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 
 # Candle tensor framework
 candle-core = "0.9"

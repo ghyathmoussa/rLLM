@@ -94,7 +94,9 @@ impl ToolCallParser for HermesParser {
             let start = cursor + rel_start;
             let body_start = start + OPEN.len();
             let (body, next_cursor) = match text[body_start..].find(CLOSE) {
-                Some(rel_end) => (&text[body_start..body_start + rel_end], body_start + rel_end + CLOSE.len()),
+                Some(rel_end) => {
+                    (&text[body_start..body_start + rel_end], body_start + rel_end + CLOSE.len())
+                }
                 None => (&text[body_start..], text.len()),
             };
             match serde_json::from_str::<serde_json::Value>(body.trim()) {
@@ -345,9 +347,7 @@ mod pyparse {
             Some(self.s[start..self.pos].to_string())
         }
 
-        fn parse_call(
-            &mut self,
-        ) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+        fn parse_call(&mut self) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
             self.skip_ws();
             let name = self.parse_identifier()?;
             self.skip_ws();
@@ -435,7 +435,11 @@ mod pyparse {
             }
             let token = &self.s[start..self.pos];
             if is_float {
-                token.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(serde_json::Value::Number)
+                token
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(serde_json::Value::Number)
             } else {
                 token.parse::<i64>().ok().map(|n| serde_json::Value::Number(n.into()))
             }
@@ -545,9 +549,10 @@ impl ToolCallParser for Qwen3CoderParser {
             let body_start = name_end + 1;
             const FUNCTION_CLOSE: &str = "</function>";
             let (body, next_cursor) = match text[body_start..].find(FUNCTION_CLOSE) {
-                Some(rel_end) => {
-                    (&text[body_start..body_start + rel_end], body_start + rel_end + FUNCTION_CLOSE.len())
-                }
+                Some(rel_end) => (
+                    &text[body_start..body_start + rel_end],
+                    body_start + rel_end + FUNCTION_CLOSE.len(),
+                ),
                 None => (&text[body_start..], text.len()),
             };
             let param_schema = tool_parameter_schema(tools, &name);
@@ -588,9 +593,10 @@ fn parse_qwen3_parameters(
         let param_name = &body[start..name_end];
         let value_start = name_end + 1;
         let (raw_value, next_cursor) = match body[value_start..].find(PARAM_CLOSE) {
-            Some(rel_end) => {
-                (&body[value_start..value_start + rel_end], value_start + rel_end + PARAM_CLOSE.len())
-            }
+            Some(rel_end) => (
+                &body[value_start..value_start + rel_end],
+                value_start + rel_end + PARAM_CLOSE.len(),
+            ),
             None => (&body[value_start..], body.len()),
         };
         let value = raw_value.strip_prefix('\n').unwrap_or(raw_value);
@@ -730,18 +736,16 @@ mod tests {
     #[test]
     fn hermes_recovers_unclosed_tag_truncated_by_length() {
         let parser = HermesParser;
-        let out = parser.extract(
-            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Rome"}}"#,
-            &tools(),
-        );
+        let out = parser
+            .extract(r#"<tool_call>{"name":"get_weather","arguments":{"city":"Rome"}}"#, &tools());
         assert_eq!(out.tool_calls.unwrap()[0].function.name, "get_weather");
     }
 
     #[test]
     fn hermes_unknown_name_falls_back_to_content() {
         let parser = HermesParser;
-        let out =
-            parser.extract(r#"<tool_call>{"name":"delete_all","arguments":{}}</tool_call>"#, &tools());
+        let out = parser
+            .extract(r#"<tool_call>{"name":"delete_all","arguments":{}}</tool_call>"#, &tools());
         assert!(out.tool_calls.is_none());
     }
 
@@ -767,8 +771,10 @@ mod tests {
     #[test]
     fn llama3_json_parses_python_tag_prefix() {
         let parser = Llama3JsonParser;
-        let out = parser
-            .extract(r#"<|python_tag|>{"name":"get_weather","parameters":{"city":"Oslo"}}"#, &tools());
+        let out = parser.extract(
+            r#"<|python_tag|>{"name":"get_weather","parameters":{"city":"Oslo"}}"#,
+            &tools(),
+        );
         let calls = out.tool_calls.unwrap();
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(
@@ -787,7 +793,8 @@ mod tests {
     #[test]
     fn pythonic_parses_call_list() {
         let parser = PythonicParser;
-        let out = parser.extract(r#"[get_weather(city="Tokyo"), get_time(timezone='JST')]"#, &tools());
+        let out =
+            parser.extract(r#"[get_weather(city="Tokyo"), get_time(timezone='JST')]"#, &tools());
         let calls = out.tool_calls.unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].function.name, "get_weather");
