@@ -56,12 +56,20 @@ impl Model for DeepseekForCausalLM {
         self.model.quantized_layer_count
     }
 
+    /// `lora` is accepted but not yet applied for DeepSeek: its MLA
+    /// attention uses its own `query`/`kv_a`/`kv_b`/`output` projection
+    /// abstraction (`Projection`, not the generic `Linear` the LoRA delta
+    /// hooks into for Llama/Qwen), and standard PEFT `q_proj`/`k_proj`/
+    /// `v_proj`/`o_proj` target names don't map onto MLA's compressed
+    /// projections. See docs/multi-lora.md.
     fn forward(
         &self,
         input_ids: &Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
+        let _ = lora;
         self.model.forward(input_ids, positions, kv_cache)
     }
 
@@ -71,7 +79,9 @@ impl Model for DeepseekForCausalLM {
         positions: &[usize],
         gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
+        let _ = lora;
         self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta)
     }
 }
@@ -85,7 +95,7 @@ impl CausalLM for DeepseekForCausalLM {
         let mut cache = (0..self.config.num_layers).map(|_| None).collect::<Vec<_>>();
         let input = Tensor::new(prompt, self.model.device())?.reshape((1, prompt.len()))?;
         let positions = (0..prompt.len()).collect::<Vec<_>>();
-        let mut logits = self.forward(&input, &positions, &mut cache)?;
+        let mut logits = self.forward(&input, &positions, &mut cache, None)?;
         while tokens.len() < max_tokens {
             let last = logits.narrow(1, logits.dim(1)? - 1, 1)?;
             let next = argmax(&last)?;
@@ -95,7 +105,7 @@ impl CausalLM for DeepseekForCausalLM {
             }
             let pos = tokens.len() - 1;
             let input = Tensor::new(&[next], self.model.device())?.reshape((1, 1))?;
-            logits = self.forward(&input, &[pos], &mut cache)?;
+            logits = self.forward(&input, &[pos], &mut cache, None)?;
         }
         Ok(tokens)
     }
@@ -1079,10 +1089,10 @@ mod tests {
         )?;
         let mut cache = vec![None];
         let input = Tensor::new(&[[1u32, 2]], device)?;
-        let logits = model.forward(&input, &[0, 1], &mut cache)?;
+        let logits = model.forward(&input, &[0, 1], &mut cache, None)?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
         let decode = Tensor::new(&[[3u32]], device)?;
-        let logits = model.forward(&decode, &[2], &mut cache)?;
+        let logits = model.forward(&decode, &[2], &mut cache, None)?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
         Ok(())
     }
@@ -1145,7 +1155,7 @@ mod tests {
         )?;
         let mut cache = vec![None];
         let logits =
-            model.forward(&Tensor::new(&[[1u32, 2]], &Device::Cpu)?, &[0, 1], &mut cache)?;
+            model.forward(&Tensor::new(&[[1u32, 2]], &Device::Cpu)?, &[0, 1], &mut cache, None)?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
         Ok(())
     }

@@ -334,6 +334,10 @@ pub struct InferenceRequest {
     pub priority: i32,
     pub stream: bool,
     pub cache_salt: Option<String>,
+    /// LoRA adapter to serve this request with, by id (as registered via
+    /// `--lora-modules` or `/v1/load_lora_adapter`). `None` uses the base
+    /// model weights unmodified.
+    pub lora_adapter_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -609,6 +613,7 @@ mod tests {
             priority: 0,
             stream: false,
             cache_salt: None,
+            lora_adapter_id: None,
         };
         assert!(req.prompt.is_some());
         assert!(!req.stream);

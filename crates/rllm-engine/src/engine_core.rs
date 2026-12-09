@@ -73,7 +73,12 @@ impl EngineCore {
         let sampling_params = request.sampling_params.clone();
         let prompt_text = request.prompt.clone();
 
-        self.executor.add_request(request_id, token_ids.clone(), sampling_params.clone())?;
+        self.executor.add_request(
+            request_id,
+            token_ids.clone(),
+            sampling_params.clone(),
+            request.lora_adapter_id.clone(),
+        )?;
 
         let engine_req = EngineRequest {
             prompt_token_ids: token_ids,
@@ -290,5 +295,22 @@ impl EngineCore {
     /// Reset the prefix cache.
     pub fn reset_prefix_cache(&mut self) -> Result<(), String> {
         self.scheduler.reset_prefix_cache()
+    }
+
+    /// Load a LoRA adapter from `dir` and register it under `adapter_id` for
+    /// later requests to select via `InferenceRequest.lora_adapter_id`.
+    pub fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
+        self.executor.load_lora_adapter(adapter_id, dir)
+    }
+
+    /// Unregister a loaded LoRA adapter. Returns `false` if no adapter was
+    /// registered under that id.
+    pub fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
+        self.executor.unload_lora_adapter(adapter_id)
+    }
+
+    /// Ids of all currently loaded LoRA adapters.
+    pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        self.executor.loaded_lora_adapter_ids()
     }
 }

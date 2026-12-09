@@ -56,7 +56,7 @@ pub fn calibrate_kv_cache(worker: &mut Worker) -> Result<()> {
     let mut kv_cache = vec![None; num_layers];
 
     // Forward pass populates kv_cache with post-RoPE K and raw V tensors.
-    let _logits = model.forward(&input_ids, &positions, &mut kv_cache)?;
+    let _logits = model.forward(&input_ids, &positions, &mut kv_cache, None)?;
 
     // Extract absmax per layer and compute scales.
     let mut k_scales = Vec::with_capacity(num_layers);

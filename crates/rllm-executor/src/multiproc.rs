@@ -184,7 +184,19 @@ impl Executor for MultiProcExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        lora_adapter_id: Option<String>,
     ) -> Result<()> {
+        // Multi-LoRA is not wired into this stub executor: it has no
+        // worker process to assign an adapter on. Reject rather than
+        // silently drop the adapter id, since a real multi-process
+        // executor will need an equivalent of
+        // `Worker::set_request_lora_adapter`, not a feature this type can
+        // just ignore today.
+        if let Some(adapter_id) = lora_adapter_id {
+            anyhow::bail!(
+                "MultiProcExecutor does not support Multi-LoRA yet (requested adapter {adapter_id:?})"
+            );
+        }
         self.request_states.insert(
             request_id,
             MultiProcRequestState {

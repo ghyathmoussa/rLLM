@@ -15,6 +15,8 @@ pub mod layers;
 #[cfg(feature = "candle-backend")]
 pub mod llama;
 #[cfg(feature = "candle-backend")]
+pub mod lora;
+#[cfg(feature = "candle-backend")]
 pub mod qwen;
 #[cfg(feature = "candle-backend")]
 pub mod rope;

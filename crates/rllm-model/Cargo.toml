@@ -24,6 +24,7 @@ half = "2"
 
 [dev-dependencies]
 tempfile = "3"
+proptest.workspace = true
 
 [features]
 default = ["candle-backend"]

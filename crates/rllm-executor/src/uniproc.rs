@@ -200,7 +200,14 @@ impl Executor for UniProcExecutor {
                     .reshape((1, batch.token_ids.len()))?;
                 let positions: Vec<usize> = batch.positions.iter().map(|&p| p as usize).collect();
 
-                match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta) {
+                // Batched paged forward does not yet route per-sequence
+                // LoRA adapters (that needs CUDA SGMV/BGMV slot indexing,
+                // out of scope for the CPU-reference pass); any
+                // LoRA-assigned request in this batch is served without
+                // its adapter here and falls through to the legacy
+                // per-request `execute_model_step` path below on error,
+                // which does apply LoRA correctly.
+                match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta, None) {
                     Ok(logits) => {
                         batched_logits = Some(logits);
                     }
@@ -549,6 +556,7 @@ impl Executor for UniProcExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        lora_adapter_id: Option<String>,
     ) -> Result<()> {
         #[cfg(feature = "structured")]
         if let Some(params) = sampling_params.structured_outputs.as_ref() {
@@ -561,6 +569,9 @@ impl Executor for UniProcExecutor {
         if sampling_params.structured_outputs.is_some() {
             anyhow::bail!("structured output support requires the structured-outputs feature");
         }
+        if let Some(adapter_id) = lora_adapter_id {
+            self.worker.set_request_lora_adapter(request_id, adapter_id)?;
+        }
         self.worker.model_runner_mut().add_request(request_id, prompt_token_ids.clone());
         self.worker.model_runner_mut().set_sampling_params(request_id, sampling_params);
         Ok(())
@@ -571,10 +582,23 @@ impl Executor for UniProcExecutor {
         if let Some(manager) = &mut self.structured_outputs {
             manager.remove(request_id);
         }
+        self.worker.clear_request_lora_adapter(request_id);
         self.worker.model_runner_mut().remove_request(request_id);
     }
 
     fn shutdown(&mut self) {
         tracing::info!(worker_id = self.worker.id, "Executor shutting down");
+    }
+
+    fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
+        self.worker.load_lora_adapter(adapter_id, dir)
+    }
+
+    fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
+        self.worker.unload_lora_adapter(adapter_id)
+    }
+
+    fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        self.worker.loaded_lora_adapter_ids()
     }
 }

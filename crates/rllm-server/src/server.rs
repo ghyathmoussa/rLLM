@@ -155,6 +155,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models", get(list_models_handler))
         .route("/chat/completions", post(chat_completions_handler))
         .route("/completions", post(completions_handler))
+        .route("/messages", post(crate::anthropic::messages_handler))
+        .route("/messages/count_tokens", post(crate::anthropic::count_tokens_handler))
         .layer(ConcurrencyLimitLayer::new(state.max_concurrent_requests))
         .route_layer(from_fn_with_state(state.clone(), auth::auth_middleware));
 
@@ -1225,7 +1227,7 @@ pub(crate) async fn submit_and_collect(
     })
 }
 
-fn serialize_sse<T: Serialize>(v: &T) -> String {
+pub(crate) fn serialize_sse<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|e| {
         tracing::error!("SSE serialization failed: {}", e);
         r#"{"error":"internal serialization error"}"#.to_string()

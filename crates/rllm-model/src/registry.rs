@@ -14,11 +14,17 @@ pub trait Model: Send + Sync {
     }
 
     /// Legacy forward pass using per-request Candle KV cache tensors.
+    ///
+    /// `lora` is `None` for the base model, or carries one adapter's
+    /// weights to apply on top of every target `Linear` in the model (see
+    /// [`crate::lora::LoraBatchMeta`]). CPU-reference scope: one adapter
+    /// per call, matching this path's one-request-at-a-time caller.
     fn forward(
         &self,
         input_ids: &Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor>;
 
     /// Paged forward pass using global GPU KV cache and PagedAttention kernels.
@@ -32,12 +38,13 @@ pub trait Model: Send + Sync {
         positions: &[usize],
         gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         // Default: fall back to legacy forward (no paged attention).
         // Models that support PagedAttention should override this.
         let _ = (gpu_kv_cache, attn_meta);
         let mut kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; self.config().num_layers];
-        self.forward(input_ids, positions, &mut kv_cache)
+        self.forward(input_ids, positions, &mut kv_cache, lora)
     }
 }
 

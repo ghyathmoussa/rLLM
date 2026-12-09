@@ -411,8 +411,9 @@ impl Model for QwenForCausalLM {
         input_ids: &Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        self.model.forward(input_ids, positions, kv_cache)
+        self.model.forward(input_ids, positions, kv_cache, lora)
     }
 
     fn forward_paged(
@@ -421,8 +422,9 @@ impl Model for QwenForCausalLM {
         positions: &[usize],
         cache: &rllm_kernels::cache_ops::GpuKVCache,
         metadata: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        self.model.forward_paged(input_ids, positions, cache, metadata)
+        self.model.forward_paged(input_ids, positions, cache, metadata, lora)
     }
 }
 
@@ -438,7 +440,7 @@ impl CausalLM for QwenForCausalLM {
         let mut cache = (0..self.config.num_layers).map(|_| None).collect::<Vec<_>>();
         let input = Tensor::new(prompt, self.model.device())?.reshape((1, prompt.len()))?;
         let positions = (0..prompt.len()).collect::<Vec<_>>();
-        let mut logits = self.forward(&input, &positions, &mut cache)?;
+        let mut logits = self.forward(&input, &positions, &mut cache, None)?;
         while tokens.len() < max_tokens {
             let last = logits.narrow(1, logits.dim(1)? - 1, 1)?;
             let next = argmax(&last)?;
@@ -448,7 +450,7 @@ impl CausalLM for QwenForCausalLM {
             }
             let position = tokens.len() - 1;
             let input = Tensor::new(&[next], self.model.device())?.reshape((1, 1))?;
-            logits = self.forward(&input, &[position], &mut cache)?;
+            logits = self.forward(&input, &[position], &mut cache, None)?;
         }
         Ok(tokens)
     }
@@ -465,6 +467,26 @@ impl DenseMlp {
         let gate = self.gate.forward(hidden)?.silu()?;
         let up = self.up.forward(hidden)?;
         self.down.forward(&gate.broadcast_mul(&up)?).map_err(Into::into)
+    }
+
+    fn forward_lora(
+        &self,
+        hidden: &Tensor,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
+    ) -> Result<Tensor> {
+        let gate = self
+            .gate
+            .forward_lora(hidden, lora.and_then(|l| l.weights_for(layer_idx, "gate_proj")))?
+            .silu()?;
+        let up =
+            self.up.forward_lora(hidden, lora.and_then(|l| l.weights_for(layer_idx, "up_proj")))?;
+        self.down
+            .forward_lora(
+                &gate.broadcast_mul(&up)?,
+                lora.and_then(|l| l.weights_for(layer_idx, "down_proj")),
+            )
+            .map_err(Into::into)
     }
 
     fn quantized_count(&self) -> usize {
@@ -575,12 +597,23 @@ enum FeedForward {
 }
 
 impl FeedForward {
-    fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
+    /// Applies a LoRA adapter's delta on the dense backbone's
+    /// `gate/up/down_proj`. MoE routed experts are not LoRA targets (PEFT
+    /// adapters are trained against the dense backbone's module names),
+    /// so a MoE feed-forward ignores `lora`; pass `None` for the base
+    /// (non-LoRA) forward pass.
+    fn forward_lora(
+        &self,
+        hidden: &Tensor,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
+    ) -> Result<Tensor> {
         match self {
-            Self::Dense(mlp) => mlp.forward(hidden),
+            Self::Dense(mlp) => mlp.forward_lora(hidden, layer_idx, lora),
             Self::Moe(moe) => moe.forward(hidden),
         }
     }
+
     fn quantized_count(&self) -> usize {
         match self {
             Self::Dense(mlp) => mlp.quantized_count(),
@@ -597,21 +630,34 @@ struct QwenDecoderLayer {
 }
 
 impl QwenDecoderLayer {
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         hidden: &Tensor,
         positions: &[usize],
         cache: &mut Option<(Tensor, Tensor)>,
         rope: &RotaryEmbedding,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        let attention =
-            self.attention.forward(&self.input_norm.forward(hidden)?, positions, cache, rope)?;
+        let attention = self.attention.forward(
+            &self.input_norm.forward(hidden)?,
+            positions,
+            cache,
+            rope,
+            layer_idx,
+            lora,
+        )?;
         let hidden = (hidden + attention)?;
-        let feed_forward =
-            self.feed_forward.forward(&self.post_attention_norm.forward(&hidden)?)?;
+        let feed_forward = self.feed_forward.forward_lora(
+            &self.post_attention_norm.forward(&hidden)?,
+            layer_idx,
+            lora,
+        )?;
         (hidden + feed_forward).map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_paged(
         &self,
         hidden: &Tensor,
@@ -620,6 +666,7 @@ impl QwenDecoderLayer {
         metadata: &rllm_kernels::AttentionMetadata,
         layer: usize,
         rope: &RotaryEmbedding,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let attention = self.attention.forward_paged(
             &self.input_norm.forward(hidden)?,
@@ -628,10 +675,14 @@ impl QwenDecoderLayer {
             metadata,
             layer,
             rope,
+            lora,
         )?;
         let hidden = (hidden + attention)?;
-        let feed_forward =
-            self.feed_forward.forward(&self.post_attention_norm.forward(&hidden)?)?;
+        let feed_forward = self.feed_forward.forward_lora(
+            &self.post_attention_norm.forward(&hidden)?,
+            layer,
+            lora,
+        )?;
         (hidden + feed_forward).map_err(Into::into)
     }
 }
@@ -808,6 +859,7 @@ impl QwenModel {
         input_ids: &Tensor,
         positions: &[usize],
         cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         if cache.len() != self.layers.len() {
             anyhow::bail!(
@@ -819,7 +871,7 @@ impl QwenModel {
         let mut hidden = embedding_lookup(self.embed_tokens.weight()?, input_ids)?;
         for (layer, decoder) in self.layers.iter().enumerate() {
             hidden = decoder
-                .forward(&hidden, positions, &mut cache[layer], &self.rope)
+                .forward(&hidden, positions, &mut cache[layer], &self.rope, layer, lora)
                 .with_context(|| format!("Qwen layer {layer}"))?;
         }
         self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
@@ -831,11 +883,12 @@ impl QwenModel {
         positions: &[usize],
         cache: &rllm_kernels::cache_ops::GpuKVCache,
         metadata: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let mut hidden = embedding_lookup(self.embed_tokens.weight()?, input_ids)?;
         for (layer, decoder) in self.layers.iter().enumerate() {
             hidden = decoder
-                .forward_paged(&hidden, positions, cache, metadata, layer, &self.rope)
+                .forward_paged(&hidden, positions, cache, metadata, layer, &self.rope, lora)
                 .with_context(|| format!("Qwen layer {layer}"))?;
         }
         self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
@@ -1182,7 +1235,7 @@ mod tests {
                 QwenForCausalLM::from_weights(core(name), qwen, weights(architecture, false)?)?;
             let input = Tensor::new(&[[1u32, 2]], &Device::Cpu)?;
             let mut cache = vec![None];
-            let logits = model.forward(&input, &[0, 1], &mut cache)?;
+            let logits = model.forward(&input, &[0, 1], &mut cache, None)?;
             assert_eq!(logits.dims(), &[1, 2, 32]);
         }
         Ok(())
@@ -1202,7 +1255,7 @@ mod tests {
         let model = QwenForCausalLM::from_weights(config, qwen, checkpoint)?;
         let input = Tensor::new(&[[1u32, 2]], &Device::Cpu)?;
         let mut cache = vec![None];
-        let logits = model.forward(&input, &[0, 1], &mut cache)?;
+        let logits = model.forward(&input, &[0, 1], &mut cache, None)?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
         assert_eq!(logits.dtype(), DType::F32);
         Ok(())
@@ -1219,9 +1272,67 @@ mod tests {
                 QwenForCausalLM::from_weights(core(name), qwen, weights(architecture, true)?)?;
             let input = Tensor::new(&[[1u32]], &Device::Cpu)?;
             let mut cache = vec![None];
-            let logits = model.forward(&input, &[0], &mut cache)?;
+            let logits = model.forward(&input, &[0], &mut cache, None)?;
             assert_eq!(logits.dims(), &[1, 1, 32]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lora_adapter_changes_dense_qwen_forward_output() -> Result<()> {
+        use crate::lora::{LoadedLoraAdapter, LoraBatchMeta, LoraWeights};
+
+        let device = Device::Cpu;
+        let config = core("Qwen2ForCausalLM");
+        let qwen = QwenConfig::from_json(&qwen_json("Qwen2ForCausalLM", "qwen2", false))?;
+        let mut checkpoint = weights(QwenArchitecture::Qwen2, false)?;
+        // Randomize so the base forward is non-trivial; the all-zero fixture
+        // would make every layer's output zero regardless of LoRA.
+        for tensor in checkpoint.weights.values_mut() {
+            *tensor = Tensor::randn(0.0f32, 0.1f32, tensor.dims(), &device)?;
+        }
+        let model = QwenForCausalLM::from_weights(config.clone(), qwen, checkpoint)?;
+
+        let input = Tensor::new(&[[1u32, 2]], &device)?;
+        let mut base_cache = vec![None];
+        let base_logits = model.forward(&input, &[0, 1], &mut base_cache, None)?;
+
+        let rank = 4;
+        let hidden = config.hidden_size;
+        let q_out = config.num_attention_heads * config.head_dim;
+        let mut modules = HashMap::new();
+        modules.insert(
+            (0, "q_proj".to_string()),
+            LoraWeights {
+                a: Tensor::randn(0.0f32, 1.0f32, (rank, hidden), &device)?,
+                b: Tensor::randn(0.0f32, 1.0f32, (q_out, rank), &device)?,
+                scale: 10.0,
+            },
+        );
+        let adapter = LoadedLoraAdapter {
+            config: rllm_core::optimizations::LoraAdapterConfig {
+                adapter_id: "test-adapter".into(),
+                path: "/tmp/test-adapter".into(),
+                rank,
+                alpha: (rank as f64 * 10.0) as usize,
+                target_modules: vec!["q_proj".into()],
+            },
+            modules,
+        };
+        let lora_meta = LoraBatchMeta::single(adapter);
+
+        let mut lora_cache = vec![None];
+        let lora_logits = model.forward(&input, &[0, 1], &mut lora_cache, Some(&lora_meta))?;
+
+        assert_eq!(lora_logits.dims(), base_logits.dims());
+        let base_vals = base_logits.flatten_all()?.to_vec1::<f32>()?;
+        let lora_vals = lora_logits.flatten_all()?.to_vec1::<f32>()?;
+        let max_diff = base_vals
+            .iter()
+            .zip(lora_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-4, "LoRA adapter should perceptibly change the dense Qwen output");
         Ok(())
     }
 }

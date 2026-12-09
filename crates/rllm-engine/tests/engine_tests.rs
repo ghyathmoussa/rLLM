@@ -120,6 +120,7 @@ impl Executor for TestExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        _lora_adapter_id: Option<String>,
     ) -> anyhow::Result<()> {
         self.requests.insert(
             request_id,
@@ -163,6 +164,7 @@ impl Executor for FailingExecutor {
         _request_id: RequestId,
         _prompt_token_ids: Vec<u32>,
         _sampling_params: SamplingParams,
+        _lora_adapter_id: Option<String>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -222,6 +224,7 @@ fn make_request(prompt_len: usize, max_tokens: u32) -> InferenceRequest {
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     }
 }
 
@@ -547,6 +550,7 @@ impl Executor for ChunkAwareExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         _sampling_params: SamplingParams,
+        _lora_adapter_id: Option<String>,
     ) -> anyhow::Result<()> {
         self.computed.insert(request_id, (prompt_token_ids.len(), 0));
         Ok(())

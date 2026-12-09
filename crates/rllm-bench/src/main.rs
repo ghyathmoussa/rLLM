@@ -347,6 +347,7 @@ fn run_correctness() -> Result<()> {
             priority: 0,
             stream: false,
             cache_salt: None,
+            lora_adapter_id: None,
         };
         sched.add_request(req1);
 
@@ -366,6 +367,7 @@ fn run_correctness() -> Result<()> {
             priority: 0,
             stream: false,
             cache_salt: None,
+            lora_adapter_id: None,
         };
         sched.add_request(req2);
 

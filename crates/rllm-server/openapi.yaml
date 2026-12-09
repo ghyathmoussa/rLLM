@@ -139,12 +139,98 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /v1/messages:
+    post:
+      summary: Anthropic Messages API
+      description: >-
+        Anthropic-compatible message creation. Maps onto the same internal
+        path as /v1/chat/completions (chat template, structured outputs,
+        tool-call parsers, reasoning parsers). Implements the stable core of
+        the real API, not its full enterprise surface — see
+        docs/anthropic-api.md.
+      security:
+        - AnthropicApiKey: []
+      parameters:
+        - name: anthropic-version
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Accepted but not validated against a specific value.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessagesRequest'
+      responses:
+        '200':
+          description: Successful response. Returns JSON for standard requests or Anthropic-style named SSE events for streaming.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagesResponse'
+            text/event-stream:
+              description: >-
+                Named SSE events: message_start, content_block_start,
+                content_block_delta, content_block_stop, message_delta,
+                message_stop.
+              schema:
+                type: string
+        '400':
+          description: Bad request. Missing or invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnthropicErrorResponse'
+        '401':
+          description: Unauthorized. Invalid or missing API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnthropicErrorResponse'
+
+  /v1/messages/count_tokens:
+    post:
+      summary: Count tokens for a Messages request
+      description: >-
+        Renders the same chat template as /v1/messages and returns the
+        resulting token count without generating anything.
+      security:
+        - AnthropicApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CountTokensRequest'
+      responses:
+        '200':
+          description: Token count.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CountTokensResponse'
+        '400':
+          description: Bad request. Missing or invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnthropicErrorResponse'
+
 components:
   securitySchemes:
     BearerAuth:
       type: http
       scheme: bearer
       description: 'Pass the API key as a Bearer token in the Authorization header (e.g. "Authorization: Bearer <API_KEY>").'
+    AnthropicApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: >-
+        Pass the API key as x-api-key (Anthropic's convention). Both this
+        and Authorization: Bearer <API_KEY> are accepted on every route.
 
   schemas:
     HealthResponse:
@@ -788,3 +874,261 @@ components:
           nullable: true
           enum: [stop, length, content_filter, null]
           example: stop
+
+    AnthropicContentBlock:
+      type: object
+      required: [type]
+      description: >-
+        Discriminated on `type`. Request-only: `image`. Request and
+        response: `text`, `tool_use`, `tool_result`, `thinking`.
+      properties:
+        type:
+          type: string
+          enum: [text, image, tool_use, tool_result, thinking]
+        text:
+          type: string
+          description: For type text.
+        source:
+          type: object
+          additionalProperties: true
+          description: For type image.
+        id:
+          type: string
+          description: For type tool_use.
+        name:
+          type: string
+          description: For type tool_use.
+        input:
+          type: object
+          additionalProperties: true
+          description: For type tool_use.
+        tool_use_id:
+          type: string
+          description: For type tool_result.
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/AnthropicContentBlock'
+          description: For type tool_result.
+        is_error:
+          type: boolean
+          description: For type tool_result.
+        thinking:
+          type: string
+          description: For type thinking.
+        signature:
+          type: string
+          nullable: true
+          description: For type thinking (response only).
+
+    AnthropicMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [user, assistant]
+        content:
+          description: A plain string, or an array of content blocks.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/AnthropicContentBlock'
+
+    AnthropicTool:
+      type: object
+      required: [name, input_schema]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        input_schema:
+          type: object
+          additionalProperties: true
+          description: JSON Schema for the tool's input.
+
+    AnthropicToolChoice:
+      oneOf:
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: [auto, any]
+            disable_parallel_tool_use:
+              type: boolean
+              default: false
+        - type: object
+          required: [type, name]
+          properties:
+            type:
+              type: string
+              enum: [tool]
+            name:
+              type: string
+            disable_parallel_tool_use:
+              type: boolean
+              default: false
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: [none]
+
+    ThinkingConfig:
+      oneOf:
+        - type: object
+          required: [type, budget_tokens]
+          properties:
+            type:
+              type: string
+              enum: [enabled]
+            budget_tokens:
+              type: integer
+              minimum: 1024
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: [disabled]
+
+    MessagesRequest:
+      type: object
+      required: [model, max_tokens, messages]
+      properties:
+        model:
+          type: string
+          example: claude-3-haiku
+        max_tokens:
+          type: integer
+          example: 1024
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicMessage'
+        system:
+          description: A plain string, or an array of text content blocks.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/AnthropicContentBlock'
+        stream:
+          type: boolean
+          nullable: true
+          default: false
+        stop_sequences:
+          type: array
+          items:
+            type: string
+        temperature:
+          type: number
+          format: float
+          nullable: true
+        top_p:
+          type: number
+          format: float
+          nullable: true
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicTool'
+        tool_choice:
+          $ref: '#/components/schemas/AnthropicToolChoice'
+        thinking:
+          $ref: '#/components/schemas/ThinkingConfig'
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Accepted, not otherwise used.
+
+    MessagesResponse:
+      type: object
+      required: [id, type, role, model, content, usage]
+      properties:
+        id:
+          type: string
+          example: msg_01XFDUDYJgAACzvnptvVoYEL
+        type:
+          type: string
+          enum: [message]
+        role:
+          type: string
+          enum: [assistant]
+        model:
+          type: string
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicContentBlock'
+        stop_reason:
+          type: string
+          nullable: true
+          enum: [end_turn, max_tokens, stop_sequence, tool_use, null]
+        stop_sequence:
+          type: string
+          nullable: true
+        usage:
+          $ref: '#/components/schemas/AnthropicUsage'
+
+    AnthropicUsage:
+      type: object
+      required: [input_tokens, output_tokens]
+      properties:
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+
+    CountTokensRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicMessage'
+        system:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/AnthropicContentBlock'
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicTool'
+        thinking:
+          $ref: '#/components/schemas/ThinkingConfig'
+
+    CountTokensResponse:
+      type: object
+      required: [input_tokens]
+      properties:
+        input_tokens:
+          type: integer
+
+    AnthropicErrorResponse:
+      type: object
+      required: [type, error]
+      properties:
+        type:
+          type: string
+          enum: [error]
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type:
+              type: string
+              example: invalid_request_error
+            message:
+              type: string

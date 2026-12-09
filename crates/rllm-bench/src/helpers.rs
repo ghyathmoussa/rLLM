@@ -99,6 +99,7 @@ pub fn make_inference_request_with_params(
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     }
 }
 

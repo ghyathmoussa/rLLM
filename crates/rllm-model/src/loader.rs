@@ -115,7 +115,7 @@ pub fn load_weights_from_dir(
 }
 
 #[cfg(feature = "candle-backend")]
-fn load_safetensors_shard(
+pub(crate) fn load_safetensors_shard(
     shard_path: &Path,
     device: &Device,
 ) -> Result<(HashMap<String, candle_core::Tensor>, HashMap<String, QuantTensor>)> {
@@ -142,7 +142,7 @@ fn load_safetensors_shard(
 }
 
 #[cfg(feature = "candle-backend")]
-fn load_non_i8_view(
+pub(crate) fn load_non_i8_view(
     view: &TensorView<'_>,
     device: &Device,
 ) -> candle_core::Result<candle_core::Tensor> {

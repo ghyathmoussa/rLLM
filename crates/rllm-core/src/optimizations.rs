@@ -248,6 +248,17 @@ pub struct LoraAdapterConfig {
     pub path: String,
     pub rank: usize,
     pub alpha: usize,
+    /// PEFT `target_modules` (e.g. `q_proj`, `up_proj`) the adapter was
+    /// trained against. A module name applies to a `Linear` at any decoder
+    /// layer whose weight path ends with `.{name}`.
+    pub target_modules: Vec<String>,
+}
+
+impl LoraAdapterConfig {
+    /// LoRA scaling factor applied to `B @ (A @ x)`, as PEFT defines it.
+    pub fn scale(&self) -> f64 {
+        self.alpha as f64 / self.rank as f64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

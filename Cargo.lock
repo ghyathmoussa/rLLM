@@ -3301,6 +3301,7 @@ dependencies = [
  "float8 0.6.1",
  "half",
  "hf-hub",
+ "proptest",
  "rllm-core",
  "rllm-kernels",
  "rllm-quant",
@@ -3448,6 +3449,9 @@ dependencies = [
  "rllm-sampling",
  "rllm-scheduler",
  "rllm-tensor",
+ "safetensors 0.6.2",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tracing",
 ]

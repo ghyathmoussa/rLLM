@@ -723,6 +723,7 @@ mod tests {
             priority,
             stream: false,
             cache_salt: None,
+            lora_adapter_id: None,
         }
     }
 
