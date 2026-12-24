@@ -1,7 +1,7 @@
-use crate::method::{LinearMethod, QuantMethodFactory, WeightSource};
 use anyhow::{Context, Result};
-use candle_core::Tensor;
-use candle_core::quantized::QMatMul;
+use candle_core::{Tensor, quantized::QMatMul};
+
+use crate::method::{LinearMethod, QuantMethodFactory, WeightSource};
 
 pub struct GgufMethodFactory;
 
@@ -54,11 +54,14 @@ impl LinearMethod for GgufLinear {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use candle_core::{
+        Device, Tensor,
+        quantized::{GgmlDType, QTensor},
+    };
+
     use super::*;
-    use candle_core::quantized::{GgmlDType, QTensor};
-    use candle_core::{Device, Tensor};
-    use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[test]
     fn test_gguf_linear_construction_and_apply() -> Result<()> {

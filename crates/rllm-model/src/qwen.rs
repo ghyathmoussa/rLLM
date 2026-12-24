@@ -1,9 +1,13 @@
 use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result};
-use candle_core::quantized::gguf_file::{Content, Value};
-use candle_core::quantized::{GgmlDType, QTensor};
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{
+    D, DType, Device, Tensor,
+    quantized::{
+        GgmlDType, QTensor,
+        gguf_file::{Content, Value},
+    },
+};
 use candle_transformers::fused_moe::FusedMoeGGUF;
 use rllm_core::config::ModelConfig;
 use serde::Deserialize;

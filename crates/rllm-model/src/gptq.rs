@@ -410,11 +410,12 @@ fn cholesky(matrix: &[f64], n: usize) -> Result<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "candle-backend")]
+    use candle_core::{Device, Tensor};
+
     use super::*;
     #[cfg(feature = "candle-backend")]
     use crate::layers::dequantize_gptq;
-    #[cfg(feature = "candle-backend")]
-    use candle_core::{Device, Tensor};
 
     fn quantize_rtn(
         weights: &[f32],

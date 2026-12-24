@@ -1,6 +1,5 @@
 use anyhow::Result;
-use candle_core::Device;
-use candle_core::{D, DType, Tensor};
+use candle_core::{D, DType, Device, Tensor};
 use candle_transformers::models::deepseek2::DeepSeekV2RopeScaling;
 use serde::Deserialize;
 

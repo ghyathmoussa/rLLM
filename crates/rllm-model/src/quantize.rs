@@ -12,6 +12,8 @@ use candle_core::{DType, Device, Tensor};
 #[cfg(feature = "candle-backend")]
 use half::{bf16, f16};
 #[cfg(feature = "candle-backend")]
+use rllm_tokenizer::Tokenizer;
+#[cfg(feature = "candle-backend")]
 use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize_to_file};
 
 #[cfg(feature = "candle-backend")]
@@ -21,8 +23,6 @@ use crate::{
     llama::LlamaForCausalLM,
     loader::{WeightMap, load_weights_with_tied_detection, resolve_model_dir},
 };
-#[cfg(feature = "candle-backend")]
-use rllm_tokenizer::Tokenizer;
 
 #[cfg(feature = "candle-backend")]
 #[derive(Debug, Clone)]

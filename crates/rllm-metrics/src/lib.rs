@@ -6,15 +6,14 @@
 
 #[cfg(feature = "otel")]
 mod otel;
-#[cfg(feature = "otel")]
-pub use otel::{OtelConfig, OtelError, OtelGuard, init_otel_tracing};
-
 // Re-export the metrics facade macros so downstream crates only need
 // `rllm-metrics` as a dependency.
 pub use metrics::{
     counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+#[cfg(feature = "otel")]
+pub use otel::{OtelConfig, OtelError, OtelGuard, init_otel_tracing};
 
 /// Install the global Prometheus metrics recorder.
 ///
