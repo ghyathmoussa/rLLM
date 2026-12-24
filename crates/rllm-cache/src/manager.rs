@@ -83,6 +83,21 @@ impl KVCacheManager {
         prompt_tokens: &[u32],
         skip_prefix_cache: bool,
     ) -> PrefixCacheResult {
+        self.get_scoped_blocks(request_id, prompt_tokens, skip_prefix_cache, None, None)
+    }
+    pub fn get_scoped_blocks(
+        &mut self,
+        request_id: RequestId,
+        prompt_tokens: &[u32],
+        skip_prefix_cache: bool,
+        salt: Option<&str>,
+        adapter: Option<&str>,
+    ) -> PrefixCacheResult {
+        let scope = if salt.is_some() || adapter.is_some() {
+            Some(format!("{salt:?}/{adapter:?}"))
+        } else {
+            None
+        };
         if !self.enable_prefix_caching || skip_prefix_cache || prompt_tokens.is_empty() {
             return PrefixCacheResult { cached_block_ids: vec![], num_computed_tokens: 0 };
         }
@@ -94,7 +109,7 @@ impl KVCacheManager {
             self.hash_algorithm,
             prompt_tokens,
             block_size,
-            None, // cache_salt comes from request, but we don't store it here yet
+            scope.as_deref(),
         );
 
         // Find longest prefix hit by checking cached blocks one by one
@@ -401,6 +416,31 @@ mod tests {
         assert_eq!(mgr.usage().num_active_blocks, 0);
     }
 
+    #[test]
+    fn scoped_prefix_isolation() {
+        for algo in [PrefixHashAlgorithm::Sha256Cbor, PrefixHashAlgorithm::XxHash] {
+            let mut mgr = KVCacheManager::new(make_config(make_spec(4), 100), true, algo);
+            let id = RequestId::new();
+            let tokens = [1, 2, 3, 4];
+            mgr.get_scoped_blocks(id, &tokens, false, Some("tenant"), Some("a"));
+            mgr.allocate_slots(id, 4, 0).unwrap();
+            mgr.cache_blocks(id, 4);
+            mgr.free(id);
+            for (salt, adapter, hits) in [
+                (None, None, 0),
+                (Some("tenant"), None, 0),
+                (Some("tenant"), Some("b"), 0),
+                (Some("other"), Some("a"), 0),
+                (Some("tenant"), Some("a"), 4),
+            ] {
+                assert_eq!(
+                    mgr.get_scoped_blocks(RequestId::new(), &tokens, false, salt, adapter)
+                        .num_computed_tokens,
+                    hits
+                );
+            }
+        }
+    }
     #[test]
     fn multiple_requests_share_prefix_blocks() {
         let spec = make_spec(4);

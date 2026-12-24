@@ -964,7 +964,8 @@ impl LlamaAttention {
         let attn_output =
             attn_output.transpose(1, 2)?.reshape((bsz, seq_len, self.num_heads * self.head_dim))?;
 
-        self.o_proj.forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+        self.o_proj
+            .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1060,7 +1061,8 @@ impl LlamaAttention {
                 seq_len,
                 self.num_heads * self.head_dim,
             ))?;
-            self.o_proj.forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+            self.o_proj
+                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
         }
 
         // Non-CUDA fallback: use native attention
@@ -1096,7 +1098,8 @@ impl LlamaAttention {
                 self.num_heads * self.head_dim,
             ))?;
 
-            self.o_proj.forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+            self.o_proj
+                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
         }
     }
 

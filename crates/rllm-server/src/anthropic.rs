@@ -467,14 +467,7 @@ fn chat_response_to_messages_response(
     }
 }
 
-/// Maps rLLM's OpenAI-shaped finish reasons onto Anthropic's `stop_reason`
-/// values. Only the subset the plan calls for: `end_turn | max_tokens |
-/// stop_sequence | tool_use`. A matched custom stop string is reported as
-/// `end_turn` rather than `stop_sequence` — rLLM does not currently track
-/// *which* stop string matched down to the HTTP layer (`SamplingParams.stop`
-/// strings aren't threaded through `finish_reason`, only `stop_token_ids`
-/// are) — this is a known gap, not a silent approximation, and is called
-/// out in the docs.
+/// The HTTP handlers override this mapping when they match a stop string.
 fn finish_reason_to_anthropic_stop_reason(reason: &str) -> String {
     match reason {
         "tool_calls" => "tool_use",
@@ -543,7 +536,16 @@ pub(crate) async fn messages_handler(
         );
     }
 
-    let Some(runtime) = state.runtime() else {
+    let Some(runtime) = (match state.resolve_model(&chat_req.model) {
+        Ok(rt) => rt,
+        Err(e) => {
+            return anthropic_error_response(
+                axum::http::StatusCode::NOT_FOUND,
+                "not_found_error",
+                &e,
+            );
+        }
+    }) else {
         return anthropic_error_response(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
@@ -683,7 +685,12 @@ pub(crate) async fn messages_handler(
                 usage: completion.usage,
                 generation_time: Some(completion.generation_time),
             };
-            Json(chat_response_to_messages_response(&chat_response)).into_response()
+            let mut response = chat_response_to_messages_response(&chat_response);
+            if let Some(stop) = completion.matched_stop {
+                response.stop_reason = Some("stop_sequence".into());
+                response.stop_sequence = Some(stop);
+            }
+            Json(response).into_response()
         }
         Err(err) => {
             tracing::error!("anthropic messages error: {:?}", err);
@@ -696,6 +703,45 @@ pub(crate) async fn messages_handler(
     }
 }
 
+#[derive(Default)]
+struct ContentBlocks {
+    index: usize,
+    current: Option<&'static str>,
+}
+impl ContentBlocks {
+    fn close(&mut self) -> Option<Event> {
+        self.current.take()?;
+        let index = self.index;
+        self.index += 1;
+        Some(sse_event(
+            "content_block_stop",
+            &serde_json::json!({"type":"content_block_stop","index":index}),
+        ))
+    }
+    fn push(&mut self, thinking: Option<String>, text: Option<String>) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (kind, value) in [("thinking", thinking), ("text", text)] {
+            let Some(value) = value.filter(|v| !v.is_empty()) else { continue };
+            if self.current != Some(kind) {
+                events.extend(self.close());
+                self.current = Some(kind);
+                events.push(sse_event("content_block_start",&serde_json::json!({"type":"content_block_start","index":self.index,"content_block":{"type":kind,(kind):""}})));
+            }
+            events.push(sse_event("content_block_delta",&serde_json::json!({"type":"content_block_delta","index":self.index,"delta":{"type":format!("{kind}_delta"),(kind):value}})));
+        }
+        events
+    }
+}
+#[test]
+fn stream_switches_blocks_before_text() {
+    let mut blocks = ContentBlocks::default();
+    assert_eq!(blocks.push(Some("a".into()), None).len(), 2);
+    assert_eq!(blocks.push(Some("b".into()), Some("answer".into())).len(), 4);
+    assert_eq!(blocks.index, 1);
+    assert_eq!(blocks.current, Some("text"));
+    assert!(blocks.close().is_some());
+    assert!(blocks.close().is_none());
+}
 #[allow(clippy::too_many_arguments)]
 fn stream_messages_response(
     runtime: crate::server::ModelRuntime,
@@ -708,6 +754,8 @@ fn stream_messages_response(
     reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
 ) -> axum::response::Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>
 {
+    let input_tokens = token_ids.len();
+    let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
     let inference_req = rllm_core::request::InferenceRequest {
         request_id: rllm_core::ids::RequestId::new(),
         prompt: Some(prompt.clone()),
@@ -718,61 +766,87 @@ fn stream_messages_response(
         priority: 0,
         stream: true,
         cache_salt: None,
+        lora_adapter_id: runtime.adapter.clone(),
     };
 
+    let request_id = inference_req.request_id;
     let stream = async_stream::stream! {
         let id = generate_completion_id("msg");
 
         let Ok(mut receiver) = runtime.engine.add_request_stream(inference_req) else {
-            yield Ok(sse_event("error", &AnthropicErrorResponse {
-                response_type: "error".into(),
-                error: AnthropicErrorDetail {
-                    error_type: "api_error".into(),
-                    message: "failed to submit request to inference engine".into(),
+            yield Ok(sse_event(
+                "error",
+                &AnthropicErrorResponse {
+                    response_type: "error".into(),
+                    error: AnthropicErrorDetail {
+                        error_type: "api_error".into(),
+                        message: "failed to submit request to inference engine".into(),
+                    },
                 },
-            }));
+            ));
             return;
         };
 
-        yield Ok(sse_event("message_start", &serde_json::json!({
-            "type": "message_start",
-            "message": {
-                "id": id,
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 0, "output_tokens": 0},
-            },
-        })));
-        yield Ok(sse_event("content_block_start", &serde_json::json!({
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "text", "text": ""},
-        })));
-
-        let mut buffered_tool_token_ids = Vec::new();
+        yield Ok(sse_event(
+            "message_start",
+            &serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+                },
+            }),
+        ));
+        let mut blocks = ContentBlocks::default();
+        let mut tool_text = String::new();
+        let mut arguments = crate::tool_parser::ArgumentStream::default();
         let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
         let mut reasoning_text_so_far = String::new();
         let mut stop_reason = "end_turn".to_string();
         let mut output_tokens = 0u32;
-        let mut text_block_open = true;
 
         while let Some(output) = receiver.recv().await {
-            let mut chunk_text = String::new();
-            for completion in &output.outputs {
-                output_tokens = completion.token_ids.len() as u32;
-                if response_tools.is_some() {
-                    buffered_tool_token_ids.extend_from_slice(&completion.token_ids);
-                } else if !completion.token_ids.is_empty()
-                    && let Ok(text) = runtime.tokenizer.decode(completion.token_ids.clone(), true).await
-                {
-                    chunk_text.push_str(&text);
+            let Ok(chunk_text) = decoder.push(&runtime, &output).await else {
+                let _ = runtime.engine.abort_request(request_id);
+                yield Ok(sse_event(
+                    "error",
+                    &serde_json::json!({"type":"error","error":{"type":"api_error","message":"decode failed"}}),
+                ));
+                return;
+            };
+            if response_tools.is_some() {
+                tool_text.push_str(&chunk_text);
+                if let Some(delta) = arguments.update(
+                    &tool_text,
+                    response_tools.as_deref().unwrap_or_default(),
+                    crate::tool_call_parser_name(),
+                    response_tool_choice.as_ref(),
+                ) {
+                    if let Some(function) = delta.function {
+                        if let Some(name) = function.name {
+                            yield Ok(sse_event(
+                                "content_block_start",
+                                &serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":delta.id,"name":name,"input":{}}}),
+                            ));
+                        }
+                        yield Ok(sse_event(
+                            "content_block_delta",
+                            &serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":function.arguments}}),
+                        ));
+                    }
                 }
             }
-
+            let finished = output.finished || decoder.matched.is_some();
+            if finished && !output.finished {
+                let _ = runtime.engine.abort_request(request_id);
+            }
+            output_tokens = output.usage.completion_tokens;
             if let Some(reason) = output.outputs.first().and_then(|c| c.finish_reason) {
                 stop_reason = finish_reason_to_anthropic_stop_reason(
                     &crate::server::finish_reason_to_openai(reason),
@@ -788,29 +862,13 @@ fn stream_messages_response(
                     }
                     None => (Some(chunk_text), None),
                 };
-                if let Some(reasoning_text) = reasoning_delta {
-                    yield Ok(sse_event("content_block_delta", &serde_json::json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "thinking_delta", "thinking": reasoning_text},
-                    })));
-                }
-                if let Some(text) = content_delta {
-                    yield Ok(sse_event("content_block_delta", &serde_json::json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "text_delta", "text": text},
-                    })));
+                for event in blocks.push(reasoning_delta, content_delta) {
+                    yield Ok(event);
                 }
             }
-
-            if output.finished {
+            if finished {
                 if response_tools.is_some() {
-                    let buffered_tool_text = runtime
-                        .tokenizer
-                        .decode(buffered_tool_token_ids.clone(), true)
-                        .await
-                        .unwrap_or_default();
+                    let buffered_tool_text = std::mem::take(&mut tool_text);
                     let (reasoning_content, tool_source) = match &reasoning_parser {
                         Some(p) => {
                             let parsed = p.parse(&buffered_tool_text);
@@ -825,53 +883,64 @@ fn stream_messages_response(
                         response_tool_choice.as_ref(),
                     );
 
-                    if let Some(reasoning_text) = reasoning_content.filter(|t| !t.is_empty()) {
-                        yield Ok(sse_event("content_block_delta", &serde_json::json!({
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "thinking_delta", "thinking": reasoning_text},
-                        })));
+                    if arguments.started() {
+                        stop_reason = "tool_use".into();
+                        yield Ok(sse_event(
+                            "content_block_stop",
+                            &serde_json::json!({"type":"content_block_stop","index":0}),
+                        ));
+                        blocks.index = 1;
                     }
-                    if let Some(text) = parsed.content.filter(|t| !t.is_empty()) {
-                        yield Ok(sse_event("content_block_delta", &serde_json::json!({
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "text_delta", "text": text},
-                        })));
+                    let content = if arguments.started() && parsed.tool_calls.is_none() {
+                        None
+                    } else {
+                        parsed.content
+                    };
+                    for event in blocks.push(reasoning_content, content) {
+                        yield Ok(event);
                     }
-                    yield Ok(sse_event("content_block_stop", &serde_json::json!({
-                        "type": "content_block_stop", "index": 0,
-                    })));
-                    text_block_open = false;
-
+                    if let Some(event) = blocks.close() {
+                        yield Ok(event);
+                    }
                     if let Some(tool_calls) = parsed.tool_calls {
                         stop_reason = "tool_use".to_string();
-                        for (i, call) in tool_calls.iter().enumerate() {
-                            let index = i + 1;
+                        for (i, call) in
+                            tool_calls.iter().skip(usize::from(arguments.started())).enumerate()
+                        {
+                            let index = i + blocks.index;
                             let input: serde_json::Value =
                                 serde_json::from_str(&call.function.arguments)
                                     .unwrap_or(serde_json::json!({}));
-                            yield Ok(sse_event("content_block_start", &serde_json::json!({
-                                "type": "content_block_start",
-                                "index": index,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": call.id,
-                                    "name": call.function.name,
-                                    "input": {},
-                                },
-                            })));
-                            yield Ok(sse_event("content_block_delta", &serde_json::json!({
-                                "type": "content_block_delta",
-                                "index": index,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": serde_json::to_string(&input).unwrap_or_default(),
-                                },
-                            })));
-                            yield Ok(sse_event("content_block_stop", &serde_json::json!({
-                                "type": "content_block_stop", "index": index,
-                            })));
+                            yield Ok(sse_event(
+                                "content_block_start",
+                                &serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": index,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": call.id,
+                                        "name": call.function.name,
+                                        "input": {},
+                                    },
+                                }),
+                            ));
+                            yield Ok(sse_event(
+                                "content_block_delta",
+                                &serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": index,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": serde_json::to_string(&input).unwrap_or_default(),
+                                    },
+                                }),
+                            ));
+                            yield Ok(sse_event(
+                                "content_block_stop",
+                                &serde_json::json!({
+                                    "type": "content_block_stop", "index": index,
+                                }),
+                            ));
                         }
                     }
                 }
@@ -879,20 +948,27 @@ fn stream_messages_response(
             }
         }
 
-        if text_block_open {
-            yield Ok(sse_event("content_block_stop", &serde_json::json!({
-                "type": "content_block_stop", "index": 0,
-            })));
+        if let Some(event) = blocks.close() {
+            yield Ok(event);
         }
-        yield Ok(sse_event("message_delta", &serde_json::json!({
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-            "usage": {"output_tokens": output_tokens},
-        })));
+        if decoder.matched.is_some() {
+            stop_reason = "stop_sequence".into();
+        }
+        yield Ok(sse_event(
+            "message_delta",
+            &serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": decoder.matched},
+                "usage": {"output_tokens": output_tokens},
+            }),
+        ));
         yield Ok(sse_event("message_stop", &serde_json::json!({"type": "message_stop"})));
     };
 
-    axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+    axum::response::Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::default()
+            .event(sse_event("ping", &serde_json::json!({"type":"ping"}))),
+    )
 }
 
 fn sse_event<T: Serialize>(event: &'static str, data: &T) -> Event {
@@ -931,7 +1007,16 @@ pub(crate) async fn count_tokens_handler(
         }
     };
 
-    let Some(runtime) = state.runtime() else {
+    let Some(runtime) = (match state.resolve_model(&chat_req.model) {
+        Ok(rt) => rt,
+        Err(e) => {
+            return anthropic_error_response(
+                axum::http::StatusCode::NOT_FOUND,
+                "not_found_error",
+                &e,
+            );
+        }
+    }) else {
         return anthropic_error_response(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "api_error",

@@ -75,12 +75,20 @@ impl InferenceService for GrpcInferenceService {
         let now = now_timestamp();
         Ok(Response::new(pb::ModelListResponse {
             object: "list".to_string(),
-            data: vec![pb::ModelInfo {
-                id: self.state.model_name().to_string(),
-                object: "model".to_string(),
-                created: now,
-                owned_by: "rllm".to_string(),
-            }],
+            data: std::iter::once(self.state.model_name().to_owned())
+                .chain(
+                    self.state
+                        .runtime()
+                        .map(|r| r.engine.loaded_lora_adapter_ids())
+                        .unwrap_or_default(),
+                )
+                .map(|id| pb::ModelInfo {
+                    id,
+                    object: "model".to_string(),
+                    created: now,
+                    owned_by: "rllm".to_string(),
+                })
+                .collect(),
         }))
     }
 
@@ -110,7 +118,8 @@ impl InferenceService for GrpcInferenceService {
             )));
         }
 
-        let Some(runtime) = self.state.runtime() else {
+        let model = req.model.clone();
+        let Some(runtime) = self.state.resolve_model(&req.model).map_err(Status::not_found)? else {
             return Ok(Response::new(empty_chat_response(self.state.model_name(), started)));
         };
 
@@ -127,7 +136,7 @@ impl InferenceService for GrpcInferenceService {
             .record(started.elapsed().as_secs_f64());
 
         Ok(Response::new(chat_completion_response(
-            self.state.model_name(),
+            &model,
             completion,
             response_tools.as_deref(),
             reasoning_parser.as_deref(),
@@ -161,13 +170,14 @@ impl InferenceService for GrpcInferenceService {
             )));
         }
 
-        let model = self.state.model_name().to_string();
-        let runtime = self.state.runtime();
+        let model = req.model.clone();
+        let runtime = self.state.resolve_model(&req.model).map_err(Status::not_found)?;
         let response_tools = response_tools(&req);
         let response_tool_choice = req.tool_choice.clone();
         let reasoning_parser = self.state.reasoning_parser().cloned();
         let stream = try_stream! {
             if let Some(runtime) = runtime {
+                let mut decoder = crate::server::StreamText::new(openai::extract_stop_strings(&req.stop));
                 let mut receiver = start_chat_stream(runtime.clone(), req).await?;
                 let id = generate_completion_id("chatcmpl");
                 let created = now_timestamp();
@@ -190,37 +200,30 @@ impl InferenceService for GrpcInferenceService {
                 };
 
                 let elapsed_start = std::time::Instant::now();
-                let mut buffered_tool_token_ids = Vec::new();
+                let mut tool_text = String::new();
                 let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
                 let mut reasoning_text_so_far = String::new();
                 while let Some(output) = receiver.recv().await {
-                    let mut chunk_text = String::new();
-                    for completion in &output.outputs {
-                        if response_tools.is_some() {
-                            buffered_tool_token_ids.extend_from_slice(&completion.token_ids);
-                        } else if !completion.token_ids.is_empty() {
-                            let text = runtime
-                                .tokenizer
-                                .decode(completion.token_ids.clone(), true)
-                                .await
-                                .map_err(|e| Status::internal(format!("failed to decode output tokens: {e}")))?;
-                            chunk_text.push_str(&text);
-                        }
+                    let chunk_text = decoder.push(&runtime, &output).await.map_err(internal_status)?;
+                    let finished = output.finished || decoder.matched.is_some();
+                    if finished && !output.finished {
+                        let _ = runtime.engine.abort_request(output.request_id);
                     }
-
-                    let engine_finish_reason = output
-                        .outputs
-                        .first()
-                        .and_then(|completion| completion.finish_reason)
-                        .map(finish_reason_to_openai);
+                    if response_tools.is_some() {
+                        tool_text.push_str(&chunk_text);
+                    }
+                    let engine_finish_reason =
+                        decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
+                            output
+                                .outputs
+                                .first()
+                                .and_then(|c| c.finish_reason)
+                                .map(finish_reason_to_openai)
+                        });
 
                     if response_tools.is_some() {
-                        if output.finished {
-                            let buffered_tool_text = runtime
-                                .tokenizer
-                                .decode(buffered_tool_token_ids.clone(), true)
-                                .await
-                                .map_err(|e| Status::internal(format!("failed to decode tool call: {e}")))?;
+                        if finished {
+                            let buffered_tool_text = std::mem::take(&mut tool_text);
                             let (reasoning_content, tool_source) = match &reasoning_parser {
                                 Some(p) => {
                                     let parsed = p.parse(&buffered_tool_text);
@@ -270,7 +273,10 @@ impl InferenceService for GrpcInferenceService {
                             }
                             _ => ((!chunk_text.is_empty()).then_some(chunk_text), None),
                         };
-                        if content.is_some() || reasoning_content.is_some() || engine_finish_reason.is_some() {
+                        if content.is_some()
+                            || reasoning_content.is_some()
+                            || engine_finish_reason.is_some()
+                        {
                             yield pb::ChatCompletionChunk {
                                 id: id.clone(),
                                 object: "chat.completion.chunk".to_string(),
@@ -291,7 +297,7 @@ impl InferenceService for GrpcInferenceService {
                         }
                     }
 
-                    if output.finished {
+                    if finished {
                         break;
                     }
                 }
@@ -338,7 +344,8 @@ impl InferenceService for GrpcInferenceService {
             &req.response_format,
             &completion_request_to_sampling_params(&req),
         )?;
-        let Some(runtime) = self.state.runtime() else {
+        let model = req.model.clone();
+        let Some(runtime) = self.state.resolve_model(&req.model).map_err(Status::not_found)? else {
             return Ok(Response::new(empty_completion_response(self.state.model_name(), started)));
         };
 
@@ -352,7 +359,7 @@ impl InferenceService for GrpcInferenceService {
         rllm_metrics::histogram!("rllm_grpc_request_duration_seconds")
             .record(started.elapsed().as_secs_f64());
 
-        Ok(Response::new(completion_response(self.state.model_name(), completion)))
+        Ok(Response::new(completion_response(&model, completion)))
     }
 
     async fn stream_completion(
@@ -372,24 +379,24 @@ impl InferenceService for GrpcInferenceService {
             &req.response_format,
             &completion_request_to_sampling_params(&req),
         )?;
-        let model = self.state.model_name().to_string();
-        let runtime = self.state.runtime();
+        let model = req.model.clone();
+        let runtime = self.state.resolve_model(&req.model).map_err(Status::not_found)?;
         let stream = try_stream! {
             if let Some(runtime) = runtime {
                 let prompt = match &req.prompt {
                     PromptInput::Single(text) => text.clone(),
                     PromptInput::Multiple(items) => items.join("\n"),
                 };
-                let token_ids = runtime
-                    .tokenizer
-                    .encode(prompt.clone(), true)
-                    .await
-                    .map_err(|e| Status::internal(format!("failed to tokenize completion prompt: {e}")))?;
+                let token_ids =
+                    runtime.tokenizer.encode(prompt.clone(), true).await.map_err(|e| {
+                        Status::internal(format!("failed to tokenize completion prompt: {e}"))
+                    })?;
                 let sampling_params = completion_request_to_sampling_params(&req);
                 sampling_params
                     .validate()
                     .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
 
+                let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
                 let mut receiver = runtime
                     .engine
                     .add_request_stream(InferenceRequest {
@@ -402,6 +409,7 @@ impl InferenceService for GrpcInferenceService {
                         priority: 0,
                         stream: true,
                         cache_salt: None,
+                        lora_adapter_id: runtime.adapter.clone(),
                     })
                     .map_err(internal_status)?;
 
@@ -409,41 +417,30 @@ impl InferenceService for GrpcInferenceService {
                 let created = now_timestamp();
                 let elapsed_start = std::time::Instant::now();
                 while let Some(output) = receiver.recv().await {
-                    let mut chunk_text = String::new();
-                    for completion in &output.outputs {
-                        if !completion.token_ids.is_empty() {
-                            let text = runtime
-                                .tokenizer
-                                .decode(completion.token_ids.clone(), true)
-                                .await
-                                .map_err(|e| Status::internal(format!("failed to decode output tokens: {e}")))?;
-                            chunk_text.push_str(&text);
-                        }
+                    let chunk_text = decoder.push(&runtime, &output).await.map_err(internal_status)?;
+                    let finished = output.finished || decoder.matched.is_some();
+                    if finished && !output.finished {
+                        let _ = runtime.engine.abort_request(output.request_id);
                     }
-                    let finish_reason = output
-                        .outputs
-                        .first()
-                        .and_then(|completion| completion.finish_reason)
-                        .map(finish_reason_to_openai);
+
+                    let finish_reason = decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
+                        output.outputs.first().and_then(|c| c.finish_reason).map(finish_reason_to_openai)
+                    });
                     yield pb::CompletionChunk {
                         id: id.clone(),
                         object: "text_completion.chunk".to_string(),
                         created,
                         model: model.clone(),
-                        choices: vec![pb::CompletionChoice {
-                            index: 0,
-                            text: chunk_text,
-                            finish_reason,
-                        }],
+                        choices: vec![pb::CompletionChoice { index: 0, text: chunk_text, finish_reason }],
                         usage: Some(usage_to_proto(openai::UsageInfo {
                             prompt_tokens: output.usage.prompt_tokens,
                             completion_tokens: output.usage.completion_tokens,
                             total_tokens: output.usage.total_tokens,
                         })),
-                        finished: output.finished,
+                        finished,
                         generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
                     };
-                    if output.finished {
+                    if finished {
                         break;
                     }
                 }
@@ -458,11 +455,7 @@ impl InferenceService for GrpcInferenceService {
                         text: String::new(),
                         finish_reason: Some("stop".to_string()),
                     }],
-                    usage: Some(pb::UsageInfo {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                    }),
+                    usage: Some(pb::UsageInfo { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }),
                     finished: true,
                     generation_time: Some(started.elapsed().as_secs_f64()),
                 };
@@ -553,6 +546,7 @@ async fn start_chat_stream(
             priority: 0,
             stream: true,
             cache_salt: None,
+            lora_adapter_id: runtime.adapter.clone(),
         })
         .map_err(internal_status)
 }

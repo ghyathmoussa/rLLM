@@ -41,6 +41,7 @@ pub struct Worker {
     /// Per-request LoRA adapter assignment, set by the executor before
     /// calling `execute_model_step`/`forward_paged_batch`.
     request_lora: HashMap<RequestId, String>,
+    max_lora_rank: Option<usize>,
 }
 
 impl Worker {
@@ -61,12 +62,19 @@ impl Worker {
             #[cfg(feature = "candle-backend")]
             lora_adapters: HashMap::new(),
             request_lora: HashMap::new(),
+            max_lora_rank: None,
         }
     }
 
+    pub fn set_max_lora_rank(&mut self, rank: usize) {
+        self.max_lora_rank = Some(rank);
+    }
+    pub fn requires_per_request_forward(&self) -> bool {
+        self.max_lora_rank.is_some() || !self.request_lora.is_empty()
+    }
     /// Loads a PEFT LoRA adapter from `dir` (containing `adapter_config.json`
     /// and `adapter_model.safetensors`) and registers it under `adapter_id`,
-    /// replacing any adapter already registered under that id.
+    /// rejecting duplicate names.
     #[cfg(feature = "candle-backend")]
     pub fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
         let device = self
@@ -75,15 +83,56 @@ impl Worker {
             .map(|m| m.device().clone())
             .unwrap_or_else(|| candle_core::Device::Cpu);
         let adapter = rllm_model::lora::LoadedLoraAdapter::load(adapter_id, dir, &device)?;
+        anyhow::ensure!(!self.lora_adapters.contains_key(adapter_id), "duplicate adapter");
+        anyhow::ensure!(
+            adapter.config.rank <= self.max_lora_rank.unwrap_or(usize::MAX),
+            "adapter rank exceeds maximum"
+        );
+        let cfg = self.model_config();
+        anyhow::ensure!(
+            matches!(
+                cfg.architecture.as_str(),
+                "LlamaForCausalLM"
+                    | "MistralForCausalLM"
+                    | "Qwen2ForCausalLM"
+                    | "Qwen3ForCausalLM"
+                    | "llama"
+                    | "mistral"
+                    | "qwen2"
+                    | "qwen3"
+            ),
+            "LoRA is unsupported for {}",
+            cfg.architecture
+        );
+        let rank = adapter.config.rank;
+        anyhow::ensure!(rank > 0 && !adapter.modules.is_empty(), "empty or rank-zero adapter");
+        let hidden = cfg.hidden_size;
+        let q = cfg.num_attention_heads * cfg.head_dim;
+        for ((layer, name), weights) in &adapter.modules {
+            let (input, output) = match name.as_str() {
+                "q_proj" => (hidden, q),
+                "k_proj" | "v_proj" => (hidden, cfg.num_kv_heads * cfg.head_dim),
+                "o_proj" => (q, hidden),
+                "gate_proj" | "up_proj" => (hidden, cfg.intermediate_size),
+                "down_proj" => (cfg.intermediate_size, hidden),
+                _ => anyhow::bail!("unsupported projection {name}"),
+            };
+            anyhow::ensure!(
+                *layer < cfg.num_layers
+                    && weights.a.dims() == [rank, input]
+                    && weights.b.dims() == [output, rank],
+                "incompatible adapter weights for layer {layer} {name}"
+            );
+        }
         self.lora_adapters.insert(adapter_id.to_string(), std::sync::Arc::new(adapter));
         Ok(())
     }
 
-    /// Unregisters a loaded LoRA adapter. Requests still assigned to it
-    /// fall back to the base model on their next step.
+    /// Unregisters a loaded LoRA adapter. In-use adapters cannot be removed.
     #[cfg(feature = "candle-backend")]
     pub fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
-        self.lora_adapters.remove(adapter_id).is_some()
+        !self.request_lora.values().any(|id| id == adapter_id)
+            && self.lora_adapters.remove(adapter_id).is_some()
     }
 
     /// Lists the ids of all currently loaded LoRA adapters.
@@ -98,7 +147,11 @@ impl Worker {
     /// `load_lora_adapter`; an unknown id is rejected rather than silently
     /// falling back to the base model, since serving the wrong weights for
     /// a request is a correctness bug, not a degraded-but-safe fallback.
-    pub fn set_request_lora_adapter(&mut self, request_id: RequestId, adapter_id: String) -> Result<()> {
+    pub fn set_request_lora_adapter(
+        &mut self,
+        request_id: RequestId,
+        adapter_id: String,
+    ) -> Result<()> {
         #[cfg(feature = "candle-backend")]
         if !self.lora_adapters.contains_key(&adapter_id) {
             anyhow::bail!("LoRA adapter {adapter_id:?} is not loaded");
@@ -249,9 +302,8 @@ impl Worker {
             return Ok(None);
         };
         let lora_adapter = self.lora_batch_meta_for(request_id);
-        let lora_meta = lora_adapter
-            .map(rllm_model::lora::LoraBatchMeta::single_shared)
-            .unwrap_or_default();
+        let lora_meta =
+            lora_adapter.map(rllm_model::lora::LoraBatchMeta::single_shared).unwrap_or_default();
         let kv_cache = self
             .model_runner
             .get_kv_cache_mut(request_id)
@@ -701,6 +753,7 @@ mod tests {
             Some("adapter-a".to_string())
         );
 
+        assert!(!worker.unload_lora_adapter("adapter-a"));
         worker.clear_request_lora_adapter(&request_id);
         assert!(worker.lora_batch_meta_for(&request_id).is_none());
 

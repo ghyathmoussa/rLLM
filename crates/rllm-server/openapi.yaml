@@ -4,7 +4,7 @@ info:
   description: |
     OpenAI-compatible HTTP API for rLLM, a high-performance Rust Large Language Model (LLM) inference engine.
     Supports token streaming, continuous batching, and Prometheus metrics.
-  version: 0.1.0
+  version: 1.5.0
 servers:
   - url: /
     description: Current Server Host
@@ -43,6 +43,44 @@ paths:
                   # TYPE rllm_requests_total counter
                   rllm_requests_total 42
 
+  /v1/load_lora_adapter:
+    post:
+      summary: Load a server-configured LoRA adapter
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lora_name]
+              properties:
+                lora_name: {type: string}
+                lora_path: {type: string, description: Must match the configured path when loading}
+      responses:
+        '200': {description: Success}
+        '400': {description: Path mismatch}
+        '404': {description: Unknown adapter}
+        '409': {description: Adapter unavailable or in use}
+        '503': {description: Runtime unavailable}
+  /v1/unload_lora_adapter:
+    post:
+      summary: Unload a server-configured LoRA adapter
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lora_name]
+              properties:
+                lora_name: {type: string}
+                lora_path: {type: string, description: Must match the configured path when loading}
+      responses:
+        '200': {description: Success}
+        '400': {description: Path mismatch}
+        '404': {description: Unknown adapter}
+        '409': {description: Adapter unavailable or in use}
+        '503': {description: Runtime unavailable}
   /v1/models:
     get:
       summary: List models
@@ -286,6 +324,9 @@ components:
         - created
         - owned_by
       properties:
+        parent:
+          type: string
+          description: Base model name for an adapter
         id:
           type: string
           example: meta-llama/Llama-3.2-1B-Instruct
@@ -610,6 +651,15 @@ components:
           format: int64
           nullable: true
           example: 42
+        guided_json:
+          description: JSON Schema object or serialized schema
+        guided_regex:
+          type: string
+        guided_choice:
+          type: array
+          items: {type: string}
+        guided_grammar:
+          type: string
         structured_outputs:
           $ref: '#/components/schemas/StructuredOutputs'
         response_format:
@@ -815,6 +865,15 @@ components:
           format: int64
           nullable: true
 
+        guided_json:
+          description: JSON Schema object or serialized schema
+        guided_regex:
+          type: string
+        guided_choice:
+          type: array
+          items: {type: string}
+        guided_grammar:
+          type: string
         structured_outputs:
           $ref: '#/components/schemas/StructuredOutputs'
         response_format:

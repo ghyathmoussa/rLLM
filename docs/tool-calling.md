@@ -25,14 +25,20 @@ function) parses the entire response as bare JSON.
 |---|---|---|
 | `hermes` | Qwen2.5, Nous-Hermes, and other `<tool_call>` templates | `<tool_call>{"name":...,"arguments":...}</tool_call>` |
 | `mistral` | Mistral 7B/8x7B Instruct | `[TOOL_CALLS][{"name":...,"arguments":...}, ...]` |
+| `llama3_function` | Llama function templates | `<function=name>{"key":"value"}</function>` |
 | `llama3_json` | Llama 3.1/3.2/4 (JSON mode) | `<\|python_tag\|>{"name":...,"arguments":...}` (or no prefix at all) |
 | `pythonic` | Llama 3.2/4 (pythonic templates) | `[func(arg="val"), func2(x=1)]` |
 | `qwen3_coder` | Qwen3-Coder | `<tool_call><function=f><parameter=p>v</parameter></function></tool_call>` |
 | `deepseek_v3` | DeepSeek-V3 | special-token-delimited, arguments in a fenced `` ```json `` block |
 
-Each parser was built against vLLM's actual parser source, not assumed
-syntax — verify a new model's real output before picking a parser for it;
-the wrong parser silently returns the call as plain text.
+## Streaming
+
+OpenAI chat and Anthropic HTTP streams can emit arguments for the first
+call while generation continues. This requires a leading Hermes, Mistral,
+Llama JSON or constrained array call with `name` followed by an object
+in `arguments` or `parameters`. Other formats, prefixed prose, subsequent
+calls and gRPC tool calls use the completed output. Validate the final
+arguments before executing a tool.
 
 ## `tool_choice` enforcement
 
@@ -48,12 +54,9 @@ fallback's shape: an array of `{"name": ..., "parameters": ...}` objects
 (a single-element array for a named choice, respecting
 `parallel_tool_calls: false`).
 
-This enforcement only applies with the **default** tool-call parser (no
-`--tool-call-parser`). Every named parser above expects its own
-tag/marker syntax around the call, which the generic JSON-array schema
-would not satisfy — with a named parser configured, `tool_choice` is left
-to the model's own instruction following, same as without
-`--enable-auto-tool-choice`.
+With a named parser configured, required and named choices can also use the
+constrained JSON array. Native calls continue through the selected parser.
+For strict functions the generated schema disallows extra top-level parameters.
 
 ```bash
 cargo run --release -- serve Qwen/Qwen2.5-7B-Instruct --enable-auto-tool-choice

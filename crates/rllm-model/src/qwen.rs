@@ -64,7 +64,7 @@ impl QwenCapabilities {
             paged_attention: true,
             tensor_parallel: false,
             pipeline_parallel: false,
-            lora: false,
+            lora: !architecture.is_moe(),
             moe: architecture.is_moe(),
         }
     }

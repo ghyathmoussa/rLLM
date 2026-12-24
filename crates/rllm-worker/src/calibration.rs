@@ -106,11 +106,7 @@ fn int8_scale(absmax: f32) -> Result<f32> {
     if !absmax.is_finite() || absmax < 0.0 {
         anyhow::bail!("INT8 KV calibration produced invalid activation magnitude {absmax}");
     }
-    if absmax == 0.0 {
-        Ok(1.0)
-    } else {
-        Ok((absmax / 127.0).max(f32::MIN_POSITIVE))
-    }
+    if absmax == 0.0 { Ok(1.0) } else { Ok((absmax / 127.0).max(f32::MIN_POSITIVE)) }
 }
 
 #[cfg(not(feature = "candle-backend"))]

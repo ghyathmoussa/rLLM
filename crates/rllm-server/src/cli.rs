@@ -9,6 +9,19 @@ pub enum Cli {
 
 #[derive(Parser, Debug, Clone)]
 pub struct ServeArgs {
+    /// Serve PEFT adapters with per-request forward and no shared prefix reuse.
+    #[arg(long)]
+    pub enable_lora: bool,
+    /// Startup adapter names and directories, each supplied as name=path.
+    #[arg(long, requires = "enable_lora", num_args = 1..)]
+    pub lora_modules: Vec<String>,
+    /// Maximum distinct adapter names in the running batch.
+    #[arg(long, default_value_t = 1)]
+    pub max_loras: usize,
+    /// Maximum accepted PEFT adapter rank.
+    #[arg(long, default_value_t = 64)]
+    pub max_lora_rank: usize,
+
     /// Hugging Face model ID or local path
     pub model: String,
 
@@ -116,12 +129,12 @@ pub struct ServeArgs {
 
     /// Reasoning parser that extracts a `reasoning_content` field from model
     /// output. One of: deepseek_r1, qwen3, qwq (all `<think>...</think>`),
-    /// granite (plain-text markers). Omit to disable reasoning extraction.
+    /// mistral ([THINK] tags), granite (plain-text markers). Omit to disable reasoning extraction.
     #[arg(long)]
     pub reasoning_parser: Option<String>,
 
     /// Model-family tool-call parser. One of: hermes, mistral, llama3_json,
-    /// pythonic, qwen3_coder, deepseek_v3. Omit to use the original
+    /// llama3_function, pythonic, qwen3_coder, deepseek_v3. Omit to use the original
     /// multi-format heuristic (tries `<tool_call>`, `<|python_tag|>`, then
     /// bare JSON).
     #[arg(long)]

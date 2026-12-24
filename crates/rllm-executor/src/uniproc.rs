@@ -191,6 +191,7 @@ impl Executor for UniProcExecutor {
         #[cfg(feature = "candle-backend")]
         if batched_logits.is_none()
             && self.worker.has_loaded_model()
+            && !self.worker.requires_per_request_forward()
             && self.worker.gpu_kv_cache().is_some()
         {
             let device = self.worker.worker_model_device();
@@ -200,13 +201,6 @@ impl Executor for UniProcExecutor {
                     .reshape((1, batch.token_ids.len()))?;
                 let positions: Vec<usize> = batch.positions.iter().map(|&p| p as usize).collect();
 
-                // Batched paged forward does not yet route per-sequence
-                // LoRA adapters (that needs CUDA SGMV/BGMV slot indexing,
-                // out of scope for the CPU-reference pass); any
-                // LoRA-assigned request in this batch is served without
-                // its adapter here and falls through to the legacy
-                // per-request `execute_model_step` path below on error,
-                // which does apply LoRA correctly.
                 match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta, None) {
                     Ok(logits) => {
                         batched_logits = Some(logits);

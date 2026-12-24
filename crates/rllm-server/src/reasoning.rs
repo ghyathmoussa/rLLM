@@ -6,16 +6,7 @@
 //! surfaces that section as a separate `reasoning_content` field rather than
 //! mixing it into `content`, which is what every parser here produces.
 //!
-//! This module intentionally covers only the two formats verified against
-//! vLLM's `vllm/reasoning/` parsers: the shared `<think>` tag convention
-//! (`deepseek_r1`, `qwen3`, and `qwq`, which are all aliases of the same
-//! parser — none of these models' chat templates nest or rename the tag) and
-//! Granite's plain-text markers (`granite`). Other vLLM-supported families
-//! (Mistral, GLM-4.5, Hunyuan-A13B, newer Granite-4 "thinking" templates)
-//! use different conventions that were not independently verified while
-//! building this, so they are not claimed here; add them as separate
-//! parsers once confirmed against the real chat template/tokenizer.
-//!
+//! Mistral uses the same streaming state machine with [THINK] tags.
 //! ## Streaming note
 //! vLLM's `<think>`-tag parsers treat text with *no* end tag as reasoning
 //! that keeps accumulating forever (on the theory that a model mid-thought
@@ -63,14 +54,15 @@ pub trait ReasoningStreamState: Send {
 /// Looks up a parser by its vLLM-compatible `--reasoning-parser` name.
 pub fn parser_by_name(name: &str) -> Option<Box<dyn ReasoningParser>> {
     match name {
-        "deepseek_r1" | "qwen3" | "qwq" => Some(Box::new(ThinkTagParser)),
+        "deepseek_r1" | "qwen3" | "qwq" => Some(Box::new(ThinkTagParser(THINK_START, THINK_END))),
+        "mistral" => Some(Box::new(ThinkTagParser("[THINK]", "[/THINK]"))),
         "granite" => Some(Box::new(GraniteParser)),
         _ => None,
     }
 }
 
 /// Names accepted by [`parser_by_name`], for CLI validation/help text.
-pub const PARSER_NAMES: &[&str] = &["deepseek_r1", "qwen3", "qwq", "granite"];
+pub const PARSER_NAMES: &[&str] = &["deepseek_r1", "qwen3", "qwq", "granite", "mistral"];
 
 // ── `<think>...</think>` tag parser ─────────────────────────────────────
 
@@ -81,20 +73,20 @@ const THINK_END: &str = "</think>";
 /// optionally preceded by the model's own `enable_thinking`/prompt-level
 /// decision to skip thinking entirely (in which case there is no start tag
 /// at all, and the output is ordinary content).
-struct ThinkTagParser;
+struct ThinkTagParser(&'static str, &'static str);
 
 impl ReasoningParser for ThinkTagParser {
     fn parse(&self, text: &str) -> ParsedReasoning {
         // The start tag must be a prefix, not just appear somewhere in the
         // text — otherwise a model quoting the literal tag in its answer
         // would misfire as reasoning.
-        let Some(after_start) = text.strip_prefix(THINK_START) else {
+        let Some(after_start) = text.strip_prefix(self.0) else {
             return ParsedReasoning { reasoning_content: None, content: non_empty(text) };
         };
-        match after_start.find(THINK_END) {
+        match after_start.find(self.1) {
             Some(end) => {
                 let reasoning = &after_start[..end];
-                let rest = &after_start[end + THINK_END.len()..];
+                let rest = &after_start[end + self.1.len()..];
                 ParsedReasoning {
                     reasoning_content: non_empty(reasoning.trim()),
                     content: non_empty(rest.trim_start()),
@@ -107,7 +99,7 @@ impl ReasoningParser for ThinkTagParser {
     }
 
     fn new_stream_state(&self) -> Box<dyn ReasoningStreamState> {
-        Box::new(ThinkTagStreamState::default())
+        Box::new(ThinkTagStreamState { start: self.0, end: self.1, ..Default::default() })
     }
 }
 
@@ -118,6 +110,8 @@ impl ReasoningParser for ThinkTagParser {
 /// its own.
 #[derive(Default)]
 struct ThinkTagStreamState {
+    start: &'static str,
+    end: &'static str,
     /// `None` until enough text has accumulated to rule the `<think>`
     /// prefix in or out.
     started: Option<bool>,
@@ -133,12 +127,11 @@ impl ReasoningStreamState for ThinkTagStreamState {
             // Hold back until the accumulated text is long enough to rule
             // the start tag in or out, so a `<think>` tag split across
             // several small deltas is still recognized.
-            if accumulated_text.len() < THINK_START.len()
-                && THINK_START.starts_with(accumulated_text)
+            if accumulated_text.len() < self.start.len() && self.start.starts_with(accumulated_text)
             {
                 return ReasoningDelta::default();
             }
-            self.started = Some(accumulated_text.starts_with(THINK_START));
+            self.started = Some(accumulated_text.starts_with(self.start));
             if self.started == Some(false) {
                 // Not thinking: everything held back (and from here on) is
                 // plain content.
@@ -148,7 +141,7 @@ impl ReasoningStreamState for ThinkTagStreamState {
                 return delta;
             }
             // Thinking: the start tag itself is consumed, not emitted.
-            self.emitted = THINK_START.len();
+            self.emitted = self.start.len();
         }
         if self.started == Some(false) || self.ended {
             let delta = ReasoningDelta {
@@ -161,11 +154,11 @@ impl ReasoningStreamState for ThinkTagStreamState {
         // Thinking, not yet ended: search the unclassified tail for
         // `</think>`, which may only complete on a later call.
         let unclassified = &accumulated_text[self.emitted..];
-        match unclassified.find(THINK_END) {
+        match unclassified.find(self.end) {
             Some(rel_end) => {
                 let end = self.emitted + rel_end;
                 let reasoning = &accumulated_text[self.emitted..end];
-                let content = &accumulated_text[end + THINK_END.len()..];
+                let content = &accumulated_text[end + self.end.len()..];
                 self.ended = true;
                 self.emitted = accumulated_text.len();
                 ReasoningDelta {
@@ -175,7 +168,7 @@ impl ReasoningStreamState for ThinkTagStreamState {
             }
             None => {
                 // Hold back a suffix that could still grow into `</think>`.
-                let safe_len = self.emitted + longest_non_suffix_match(unclassified, &[THINK_END]);
+                let safe_len = self.emitted + longest_non_suffix_match(unclassified, &[self.end]);
                 let delta = ReasoningDelta {
                     reasoning_content: non_empty(&accumulated_text[self.emitted..safe_len]),
                     ..Default::default()
@@ -320,7 +313,7 @@ fn longest_non_suffix_match(text: &str, markers: &[&str]) -> usize {
     let max_marker_len = markers.iter().map(|m| m.len()).max().unwrap_or(0);
     let hold_from = text.len().saturating_sub(max_marker_len.saturating_sub(1));
     for start in hold_from..=text.len() {
-        let suffix = &text[start..];
+        let Some(suffix) = text.get(start..) else { continue };
         if markers.iter().any(|m| m.starts_with(suffix)) {
             return start;
         }
@@ -369,7 +362,7 @@ mod tests {
 
     #[test]
     fn think_tag_splits_reasoning_and_content() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let out = p.parse("<think>hmm, let's see</think>The answer is 4.");
         assert_eq!(out.reasoning_content, Some("hmm, let's see".into()));
         assert_eq!(out.content, Some("The answer is 4.".into()));
@@ -377,7 +370,7 @@ mod tests {
 
     #[test]
     fn think_tag_no_start_tag_is_plain_content() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let out = p.parse("The answer is 4.");
         assert_eq!(out.reasoning_content, None);
         assert_eq!(out.content, Some("The answer is 4.".into()));
@@ -385,7 +378,7 @@ mod tests {
 
     #[test]
     fn think_tag_truncated_without_end_is_all_reasoning() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let out = p.parse("<think>still thinking about it");
         assert_eq!(out.reasoning_content, Some("still thinking about it".into()));
         assert_eq!(out.content, None);
@@ -393,7 +386,7 @@ mod tests {
 
     #[test]
     fn think_tag_empty_reasoning_is_none() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let out = p.parse("<think></think>answer");
         assert_eq!(out.reasoning_content, None);
         assert_eq!(out.content, Some("answer".into()));
@@ -401,7 +394,7 @@ mod tests {
 
     #[test]
     fn think_tag_trims_single_newline_after_close() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let out = p.parse("<think>x</think>\n\nanswer");
         assert_eq!(out.content, Some("answer".into()));
     }
@@ -426,8 +419,17 @@ mod tests {
     }
 
     #[test]
+    fn mistral_streaming() {
+        let p = parser_by_name("mistral").unwrap();
+        let text = "[THINK]考[/THINK]answer";
+        let deltas = stream_all(p.as_ref(), &bytes(text));
+        assert_eq!(join_reasoning(&deltas), "考");
+        assert_eq!(join_content(&deltas), "answer");
+        assert_eq!(p.parse(text).content.as_deref(), Some("answer"));
+    }
+    #[test]
     fn think_tag_streaming_byte_by_byte_matches_non_streaming() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let full = "<think>reasoning here</think>final answer";
         let deltas = stream_all(&p, &bytes(full));
         assert_eq!(join_reasoning(&deltas), "reasoning here");
@@ -436,7 +438,7 @@ mod tests {
 
     #[test]
     fn think_tag_streaming_without_thinking_is_passthrough() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let full = "just a normal answer, no thinking";
         let deltas = stream_all(&p, &bytes(full));
         assert_eq!(join_reasoning(&deltas), "");
@@ -445,7 +447,7 @@ mod tests {
 
     #[test]
     fn think_tag_streaming_split_mid_start_tag() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         // Split exactly in the middle of "<think>" across two chunks.
         let deltas = stream_all(&p, &["<thi", "nk>abc</think>done"]);
         assert_eq!(join_reasoning(&deltas), "abc");
@@ -454,7 +456,7 @@ mod tests {
 
     #[test]
     fn think_tag_streaming_split_mid_end_tag() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let deltas = stream_all(&p, &["<think>abc</th", "ink>done"]);
         assert_eq!(join_reasoning(&deltas), "abc");
         assert_eq!(join_content(&deltas), "done");
@@ -462,7 +464,7 @@ mod tests {
 
     #[test]
     fn think_tag_streaming_text_that_looks_like_a_prefix_but_isnt() {
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         // Starts with "<th" (a prefix of "<think>") but diverges.
         let deltas = stream_all(&p, &["<thought> not a think tag"]);
         assert_eq!(join_reasoning(&deltas), "");
@@ -474,7 +476,7 @@ mod tests {
         // Everything after the first chunk's "<think>" arrives in one
         // single delta that contains both "</think>" and trailing content —
         // the think-tag analogue of the Granite single-delta case above.
-        let p = ThinkTagParser;
+        let p = ThinkTagParser(THINK_START, THINK_END);
         let deltas = stream_all(&p, &["<think>", "abc</think>done"]);
         assert_eq!(join_reasoning(&deltas), "abc");
         assert_eq!(join_content(&deltas), "done");

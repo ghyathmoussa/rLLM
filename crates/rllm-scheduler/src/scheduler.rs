@@ -49,6 +49,7 @@ pub struct Scheduler {
     requests: HashMap<RequestId, SchedulerRequest>,
     waiting: RequestQueue,
     running: Vec<RequestId>,
+    max_loras: usize,
     finished: HashSet<RequestId>,
     kv_cache_manager: KVCacheManager,
     total_preemptions: usize,
@@ -99,6 +100,7 @@ impl Scheduler {
             requests: HashMap::new(),
             waiting: RequestQueue::new(policy),
             running: Vec::new(),
+            max_loras: usize::MAX,
             finished: HashSet::new(),
             kv_cache_manager: KVCacheManager::new(
                 kv_cache_config,
@@ -130,6 +132,7 @@ impl Scheduler {
             requests: HashMap::new(),
             waiting: RequestQueue::new(policy),
             running: Vec::new(),
+            max_loras: usize::MAX,
             finished: HashSet::new(),
             kv_cache_manager,
             total_preemptions: 0,
@@ -422,6 +425,9 @@ impl Scheduler {
         total_decode
     }
 
+    pub fn set_max_loras(&mut self, n: usize) {
+        self.max_loras = n.max(1);
+    }
     /// Schedule waiting requests (prefill phase).
     ///
     /// Returns the number of prefill tokens scheduled.
@@ -445,6 +451,16 @@ impl Scheduler {
                 None => break,
             };
 
+            if let Some(id) = self.requests[&request_id].request.lora_adapter_id.as_ref() {
+                let active: std::collections::HashSet<_> = self
+                    .running
+                    .iter()
+                    .filter_map(|r| self.requests.get(r)?.request.lora_adapter_id.as_ref())
+                    .collect();
+                if active.len() >= self.max_loras && !active.contains(id) {
+                    break;
+                }
+            }
             // Check prefix cache first (requires mutable borrow of kv_cache_manager)
             let num_cached = if self.enable_prefix_caching
                 && self
@@ -463,10 +479,12 @@ impl Scheduler {
                     .get(&request_id)
                     .map(|r| r.request.sampling_params.skip_reading_prefix_cache)
                     .unwrap_or(false);
-                let result = self.kv_cache_manager.get_computed_blocks(
+                let result = self.kv_cache_manager.get_scoped_blocks(
                     request_id,
                     &prompt_tokens,
                     skip_cache,
+                    self.requests[&request_id].request.cache_salt.as_deref(),
+                    self.requests[&request_id].request.lora_adapter_id.as_deref(),
                 );
                 let cached = result.num_computed_tokens;
                 self.prefix_cache_lookups += 1;
@@ -600,8 +618,13 @@ impl Scheduler {
                 None => continue,
             };
 
-            let result =
-                self.kv_cache_manager.get_computed_blocks(request_id, &prompt_tokens, skip_cache);
+            let result = self.kv_cache_manager.get_scoped_blocks(
+                request_id,
+                &prompt_tokens,
+                skip_cache,
+                self.requests[&request_id].request.cache_salt.as_deref(),
+                self.requests[&request_id].request.lora_adapter_id.as_deref(),
+            );
             self.prefix_cache_lookups += 1;
             if result.num_computed_tokens > 0 {
                 self.prefix_cache_hits += 1;

@@ -1,21 +1,7 @@
 //! Model-family tool-call parsers, selected with `--tool-call-parser`.
 //!
-//! Each format below was verified against vLLM's actual parser source
-//! (`vllm/tool_parsers/*.py` and, for `llama3_json`, the pre-restructure
-//! `vllm/entrypoints/openai/tool_parsers/llama_tool_parser.py`) rather than
-//! from memory, the same discipline used for the reasoning parsers.
-//!
-//! When `--tool-call-parser` is not set, the server keeps its original,
-//! more permissive heuristic (`openai::parse_chat_output`): try `<tool_call>`
-//! tags, then `<|python_tag|>`, then fall back to parsing the entire
-//! response as bare JSON. That default is untouched by this module so
-//! existing behavior and tests are unaffected. The parsers here are each
-//! intentionally narrower and model-specific, matching one real format
-//! exactly instead of guessing across several.
-//!
-//! None of these parsers attempt partial/streaming extraction; the server
-//! buffers a tool-calling response until it is complete (same as before)
-//! and calls [`ToolCallParser::extract`] once, same as the default path.
+//! ArgumentStream supports a leading JSON call in HTTP streams. The
+//! family parsers handle complete outputs, including subsequent calls.
 
 use std::collections::HashSet;
 
@@ -42,6 +28,7 @@ pub fn parser_by_name(name: &str) -> Option<Box<dyn ToolCallParser>> {
     match name {
         "hermes" => Some(Box::new(HermesParser)),
         "mistral" => Some(Box::new(MistralParser)),
+        "llama3_function" => Some(Box::new(LlamaFunction)),
         "llama3_json" => Some(Box::new(Llama3JsonParser)),
         "pythonic" => Some(Box::new(PythonicParser)),
         "qwen3_coder" => Some(Box::new(Qwen3CoderParser)),
@@ -51,8 +38,15 @@ pub fn parser_by_name(name: &str) -> Option<Box<dyn ToolCallParser>> {
 }
 
 /// Names accepted by [`parser_by_name`], for CLI validation/help text.
-pub const PARSER_NAMES: &[&str] =
-    &["hermes", "mistral", "llama3_json", "pythonic", "qwen3_coder", "deepseek_v3"];
+pub const PARSER_NAMES: &[&str] = &[
+    "hermes",
+    "mistral",
+    "llama3_json",
+    "llama3_function",
+    "pythonic",
+    "qwen3_coder",
+    "deepseek_v3",
+];
 
 fn allowed_names(tools: &[ChatCompletionTool]) -> HashSet<&str> {
     tools.iter().map(|tool| tool.function.name.as_str()).collect()
@@ -176,6 +170,31 @@ impl ToolCallParser for MistralParser {
 /// objects with `name` and `arguments` (or `parameters`, which some Llama
 /// checkpoints use instead).
 struct Llama3JsonParser;
+struct LlamaFunction;
+impl ToolCallParser for LlamaFunction {
+    fn extract(&self, text: &str, tools: &[ChatCompletionTool]) -> ExtractedToolCalls {
+        let Some((name, body)) = text
+            .trim()
+            .strip_prefix("<function=")
+            .and_then(|s| s.strip_suffix("</function>"))
+            .and_then(|s| s.split_once('>'))
+        else {
+            return no_calls(text);
+        };
+        if !allowed_names(tools).contains(name)
+            || !matches!(
+                serde_json::from_str::<serde_json::Value>(body),
+                Ok(serde_json::Value::Object(_))
+            )
+        {
+            return no_calls(text);
+        }
+        ExtractedToolCalls {
+            content: None,
+            tool_calls: Some(vec![build_tool_call(name.to_owned(), body.trim().to_owned())]),
+        }
+    }
+}
 
 impl ToolCallParser for Llama3JsonParser {
     fn extract(&self, text: &str, tools: &[ChatCompletionTool]) -> ExtractedToolCalls {
@@ -695,6 +714,93 @@ impl ToolCallParser for DeepseekV3Parser {
     }
 }
 
+/// The leading call may stream before the outer wrapper closes. The final
+/// parser still handles any following calls and non-JSON formats.
+#[derive(Default)]
+pub(crate) struct ArgumentStream {
+    emitted: usize,
+}
+
+impl ArgumentStream {
+    pub fn started(&self) -> bool {
+        self.emitted > 0
+    }
+
+    pub fn update(
+        &mut self,
+        text: &str,
+        tools: &[ChatCompletionTool],
+        parser: Option<&str>,
+        choice: Option<&crate::openai::ToolChoice>,
+    ) -> Option<crate::openai::ToolCallDelta> {
+        use crate::openai::{FunctionCallDelta, ToolCallDelta, ToolChoice, ToolChoiceMode};
+        let text = text.trim_start();
+        let forced = matches!(
+            choice,
+            Some(ToolChoice::Named(_) | ToolChoice::Mode(ToolChoiceMode::Required))
+        );
+        let body = if forced && text.starts_with('[') {
+            &text[1..]
+        } else {
+            match parser {
+                None | Some("hermes") => text.strip_prefix("<tool_call>")?,
+                Some("mistral") => {
+                    text.strip_prefix("[TOOL_CALLS]")?.trim_start().strip_prefix('[')?
+                }
+                Some("llama3_json") => text.strip_prefix("<|python_tag|>").unwrap_or(text),
+                _ => return None,
+            }
+        };
+        let name_field = body
+            .trim_start()
+            .strip_prefix('{')?
+            .trim_start()
+            .strip_prefix("\"name\"")?
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        let mut names = serde_json::Deserializer::from_str(name_field).into_iter::<String>();
+        let name = names.next()?.ok()?;
+        if !tools.iter().any(|t| t.function.name == name)
+            || matches!(choice,Some(ToolChoice::Named(c)) if c.function.name!=name)
+        {
+            return None;
+        }
+        let field = name_field[names.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
+        let args = field
+            .strip_prefix("\"arguments\"")
+            .or_else(|| field.strip_prefix("\"parameters\""))?
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        if !args.starts_with('{') {
+            return None;
+        }
+        let mut values =
+            serde_json::Deserializer::from_str(args).into_iter::<serde::de::IgnoredAny>();
+        let end = match values.next()? {
+            Ok(_) => values.byte_offset(),
+            Err(e) if e.is_eof() => args.len(),
+            Err(_) => return None,
+        };
+        if end <= self.emitted {
+            return None;
+        }
+        let first = !self.started();
+        let arguments = args[self.emitted..end].to_owned();
+        self.emitted = end;
+        Some(ToolCallDelta {
+            index: 0,
+            id: first.then(generate_tool_call_id),
+            tool_type: first.then(|| "function".into()),
+            function: Some(FunctionCallDelta {
+                name: first.then_some(name),
+                arguments: Some(arguments),
+            }),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +855,40 @@ mod tests {
         assert!(out.tool_calls.is_none());
     }
 
+    #[test]
+    fn streamed_arguments_stop_at_object_boundary() {
+        let args = r#"{"city":"東京}","nested":{"x":2}}"#;
+        let text = format!(r#"<tool_call>{{"name":"get_time","arguments":{args}}}</tool_call>"#);
+        let mut stream = ArgumentStream::default();
+        let mut result = String::new();
+        let mut chunks = 0;
+        for (i, c) in text.char_indices() {
+            if let Some(delta) =
+                stream.update(&text[..i + c.len_utf8()], &tools(), Some("hermes"), None)
+            {
+                assert_eq!(delta.id.is_some(), chunks == 0);
+                chunks += 1;
+                result.push_str(&delta.function.unwrap().arguments.unwrap());
+            }
+        }
+        assert!(chunks > 1);
+        assert_eq!(result, args);
+    }
+    #[test]
+    fn llama_function_checks_arguments() {
+        assert!(
+            LlamaFunction
+                .extract("<function=get_time>{}</function>", &tools())
+                .tool_calls
+                .is_some()
+        );
+        assert!(
+            LlamaFunction
+                .extract("<function=get_time>[]</function>", &tools())
+                .tool_calls
+                .is_none()
+        );
+    }
     #[test]
     fn mistral_parses_bot_token_array() {
         let parser = MistralParser;

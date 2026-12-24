@@ -115,6 +115,7 @@ fn acceptance_prefix_caching() {
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     };
     sched.add_request(req1);
     let out1 = sched.step();
@@ -133,6 +134,7 @@ fn acceptance_prefix_caching() {
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     };
     sched.add_request(req2);
     let out2 = sched.step();

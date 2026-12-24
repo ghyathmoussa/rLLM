@@ -378,6 +378,8 @@ pub struct ModelListResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub id: String,
     pub object: String,
     pub created: u64,
@@ -477,17 +479,10 @@ pub fn enable_auto_tool_choice() -> bool {
 /// is `"required"` or names a specific function, returns a JSON Schema that
 /// constrains the model's output to the shape the bare-JSON tool-call
 /// fallback expects: an array of `{"name": ..., "parameters": ...}` objects
-/// (or, for a named choice, a single-element array naming just that
-/// function). Mirrors vLLM's `get_json_schema_from_tools`.
-///
-/// Only applies with the default tool-call parser (no `--tool-call-parser`):
-/// every named parser (hermes, qwen3_coder, deepseek_v3, ...) expects its own
-/// tag/marker syntax around the call, which this generic JSON-array shape
-/// would not satisfy. With a named parser configured, `tool_choice`
-/// enforcement is left to the model's own instruction following, same as
-/// without `--enable-auto-tool-choice`.
+/// restricted to the selected function for named choices. The response
+/// parser recognizes this array before trying model-native syntax.
 fn tool_choice_json_schema(req: &ChatCompletionRequest) -> Option<serde_json::Value> {
-    if !enable_auto_tool_choice() || crate::tool_call_parser_name().is_some() {
+    if !enable_auto_tool_choice() {
         return None;
     }
     let tools = req.tools.as_deref()?;
@@ -500,7 +495,7 @@ fn tool_choice_json_schema(req: &ChatCompletionRequest) -> Option<serde_json::Va
         }
         Some(ToolChoice::Named(choice)) => {
             let tool = tools.iter().find(|tool| tool.function.name == choice.function.name)?;
-            Some(tools_json_schema(std::slice::from_ref(tool), Some(true)))
+            Some(tools_json_schema(std::slice::from_ref(tool), req.parallel_tool_calls))
         }
         _ => None,
     }
@@ -513,12 +508,15 @@ fn tools_json_schema(
     let any_of: Vec<serde_json::Value> = tools
         .iter()
         .map(|tool| {
-            let parameters = tool
+            let mut parameters = tool
                 .function
                 .parameters
                 .clone()
                 .filter(|params| params.is_object())
                 .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            if tool.function.strict == Some(true) {
+                parameters["additionalProperties"] = false.into();
+            }
             serde_json::json!({
                 "properties": {
                     "name": {"type": "string", "enum": [tool.function.name]},
@@ -814,7 +812,7 @@ fn request_structured_outputs(
     })
 }
 
-fn extract_stop_strings(stop: &Option<StopSequence>) -> Vec<String> {
+pub(crate) fn extract_stop_strings(stop: &Option<StopSequence>) -> Vec<String> {
     match stop {
         Some(StopSequence::Single(s)) => vec![s.clone()],
         Some(StopSequence::Multiple(v)) => v.clone(),
@@ -838,6 +836,15 @@ pub fn parse_chat_output_with_parser(
     let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
         return ParsedChatOutput { content: Some(text.to_string()), tool_calls: None };
     };
+    if enable_auto_tool_choice()
+        && matches!(
+            tool_choice,
+            Some(ToolChoice::Mode(ToolChoiceMode::Required) | ToolChoice::Named(_))
+        )
+        && text.trim_start().starts_with('[')
+    {
+        return parse_chat_output_inner(text, tools, true);
+    }
     match parser_name.and_then(crate::tool_parser::parser_by_name) {
         Some(parser) => {
             let extracted = parser.extract(text, tools);

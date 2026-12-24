@@ -41,6 +41,7 @@ What rLLM provides:
 
 - **OpenAI-compatible API** – Drop-in replacement for existing OpenAI client code
 - **Structured outputs** – JSON Schema, XSD-constrained XML, regex, choice, and Lark/EBNF grammars via pluggable XGrammar and Guidance (llguidance) backends ([guide](docs/structured-outputs.md))
+- **LoRA adapters** – Select a configured PEFT adapter by model name ([guide](docs/multi-lora.md)).
 - **Reasoning outputs** – Splits `<think>`-style and plain-text thinking sections into a separate `reasoning_content` field ([guide](docs/reasoning-outputs.md))
 - **Tool calling** – Per-model-family parsers (hermes, mistral, llama3_json, pythonic, qwen3_coder, deepseek_v3), `tool_choice` enforcement via structured outputs, multi-part message content, and the `developer` role ([guide](docs/tool-calling.md))
 - **Anthropic Messages API** – `/v1/messages` and `/v1/messages/count_tokens`, sharing the same chat-template/structured-outputs/tool-parser/reasoning-parser backend as the OpenAI-compatible API ([guide](docs/anthropic-api.md))

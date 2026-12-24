@@ -25,6 +25,7 @@ feature existed.
 | `deepseek_r1` | DeepSeek-R1 (and its distills) | `<think>...</think>` |
 | `qwen3` | Qwen3 | `<think>...</think>` |
 | `qwq` | QwQ-32B | `<think>...</think>` |
+| `mistral` | Mistral | `[THINK]...[/THINK]` |
 | `granite` | IBM Granite 3.x | `Here is my thought process: ... Here is my response: ...` |
 
 `deepseek_r1`, `qwen3`, and `qwq` are the same parser under three names —
@@ -33,7 +34,7 @@ it. `granite` recognizes both the full and contracted (`Here's`) marker
 forms some quantized Granite checkpoints emit.
 
 This list intentionally does **not** cover every reasoning model vLLM
-supports (e.g. Mistral's reasoning mode, GLM-4.5, Hunyuan-A13B, or newer
+supports (e.g. GLM-4.5, Hunyuan-A13B, or newer
 Granite-4 "thinking" templates). Those use conventions that weren't
 independently confirmed while building this; add a parser for them once you
 have a verified sample of that model's actual output, by implementing

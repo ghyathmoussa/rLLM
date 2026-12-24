@@ -98,27 +98,26 @@ impl LoadedLoraAdapter {
     /// since nothing in the forward pass would look them up anyway; this
     /// is reported as a warning, not a load failure, since a partially
     /// applicable adapter is still useful for the modules it does cover.
-    pub fn load(adapter_id: &str, dir: &std::path::Path, device: &candle_core::Device) -> Result<Self> {
+    pub fn load(
+        adapter_id: &str,
+        dir: &std::path::Path,
+        device: &candle_core::Device,
+    ) -> Result<Self> {
         let config_path = dir.join("adapter_config.json");
         let config_json = std::fs::read_to_string(&config_path).map_err(|e| {
-            candle_core::Error::Msg(format!(
-                "reading {}: {e}",
-                config_path.display()
-            ))
+            candle_core::Error::Msg(format!("reading {}: {e}", config_path.display()))
         })?;
         let parsed: serde_json::Value = serde_json::from_str(&config_json).map_err(|e| {
             candle_core::Error::Msg(format!("parsing {}: {e}", config_path.display()))
         })?;
-        let rank = parsed
-            .get("r")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                candle_core::Error::Msg(format!("{}: missing integer field \"r\"", config_path.display()))
-            })? as usize;
-        let alpha = parsed
-            .get("lora_alpha")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
+        let rank = parsed.get("r").and_then(serde_json::Value::as_u64).ok_or_else(|| {
+            candle_core::Error::Msg(format!(
+                "{}: missing integer field \"r\"",
+                config_path.display()
+            ))
+        })? as usize;
+        let alpha =
+            parsed.get("lora_alpha").and_then(serde_json::Value::as_u64).ok_or_else(|| {
                 candle_core::Error::Msg(format!(
                     "{}: missing integer field \"lora_alpha\"",
                     config_path.display()
@@ -180,8 +179,7 @@ impl LoadedLoraAdapter {
             modules.insert(key, LoraWeights { a, b, scale });
         }
         if !b_by_key.is_empty() {
-            let orphaned: Vec<String> =
-                b_by_key.keys().map(|(l, m)| format!("{l}.{m}")).collect();
+            let orphaned: Vec<String> = b_by_key.keys().map(|(l, m)| format!("{l}.{m}")).collect();
             return Err(candle_core::Error::Msg(format!(
                 "adapter {adapter_id}: lora_B with no matching lora_A: {}",
                 orphaned.join(", ")
@@ -212,9 +210,7 @@ fn parse_lora_tensor_name(name: &str) -> Option<(usize, String, bool)> {
     let layers_pos = segments.iter().position(|&s| s == "layers")?;
     let layer_idx: usize = segments.get(layers_pos + 1)?.parse().ok()?;
 
-    let lora_pos = segments
-        .iter()
-        .position(|&s| s == "lora_A" || s == "lora_B")?;
+    let lora_pos = segments.iter().position(|&s| s == "lora_A" || s == "lora_B")?;
     let is_a = segments[lora_pos] == "lora_A";
     let module = segments.get(lora_pos.checked_sub(1)?)?.to_string();
     Some((layer_idx, module, is_a))
@@ -259,9 +255,7 @@ impl LoraBatchMeta {
     /// layer 3's `"q_proj"`), or `None` if no adapter is active or it
     /// doesn't target this module at this layer.
     pub fn weights_for(&self, layer_idx: usize, target_module: &str) -> Option<&LoraWeights> {
-        self.adapter
-            .as_ref()
-            .and_then(|a| a.modules.get(&(layer_idx, target_module.to_string())))
+        self.adapter.as_ref().and_then(|a| a.modules.get(&(layer_idx, target_module.to_string())))
     }
 
     pub fn is_active(&self) -> bool {
@@ -275,7 +269,12 @@ mod tests {
 
     use super::*;
 
-    fn make_weights(rank: usize, in_features: usize, out_features: usize, scale: f64) -> LoraWeights {
+    fn make_weights(
+        rank: usize,
+        in_features: usize,
+        out_features: usize,
+        scale: f64,
+    ) -> LoraWeights {
         let device = Device::Cpu;
         let a_data: Vec<f32> = (0..rank * in_features).map(|i| (i as f32) * 0.01).collect();
         let b_data: Vec<f32> = (0..out_features * rank).map(|i| (i as f32) * 0.02).collect();
@@ -472,8 +471,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_fake_adapter(dir.path(), 4, 8, &["q_proj", "v_proj"], &[]);
 
-        let adapter =
-            LoadedLoraAdapter::load("my-adapter", dir.path(), &Device::Cpu).unwrap();
+        let adapter = LoadedLoraAdapter::load("my-adapter", dir.path(), &Device::Cpu).unwrap();
 
         assert_eq!(adapter.config.adapter_id, "my-adapter");
         assert_eq!(adapter.config.rank, 4);
@@ -503,8 +501,16 @@ mod tests {
             4,
             &["q_proj"],
             &[
-                ("base_model.model.model.embed_tokens.lora_embedding_A.weight", extra_a, vec![4, 8]),
-                ("base_model.model.model.embed_tokens.lora_embedding_B.weight", extra_b, vec![8, 4]),
+                (
+                    "base_model.model.model.embed_tokens.lora_embedding_A.weight",
+                    extra_a,
+                    vec![4, 8],
+                ),
+                (
+                    "base_model.model.model.embed_tokens.lora_embedding_B.weight",
+                    extra_b,
+                    vec![8, 4],
+                ),
             ],
         );
 
@@ -536,7 +542,10 @@ mod tests {
         let view = TensorView::new(Dtype::F32, vec![4, 8], &a_bytes).unwrap();
         let metadata: Option<HashMap<String, String>> = None;
         serialize_to_file(
-            vec![("base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".to_string(), view)],
+            vec![(
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                view,
+            )],
             metadata,
             &dir.path().join("adapter_model.safetensors"),
         )
