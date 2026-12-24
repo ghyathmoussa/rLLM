@@ -103,6 +103,8 @@ fn purchase_order_schema() {
     c.bad(r#"<purchaseOrder><items/><shipTo><name>A</name><zip>1</zip></shipTo></purchaseOrder>"#);
     // bad date
     c.bad(r#"<purchaseOrder orderDate="1999-13-20"><shipTo><name>A</name><zip>1</zip></shipTo><items/></purchaseOrder>"#);
+    c.bad(r#"<purchaseOrder orderDate="1999-02-30"><shipTo><name>A</name><zip>1</zip></shipTo><items/></purchaseOrder>"#);
+    c.bad(r#"<purchaseOrder orderDate="0000-01-01"><shipTo><name>A</name><zip>1</zip></shipTo><items/></purchaseOrder>"#);
     // unescaped ampersand / unclosed tag
     c.bad(
         r#"<purchaseOrder><shipTo><name>A & B</name><zip>1</zip></shipTo><items/></purchaseOrder>"#,
@@ -244,6 +246,36 @@ fn rejects_external_references() {
     let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
       <xs:include schemaLocation="other.xsd"/></xs:schema>"#;
     assert!(xsd_to_ebnf(xsd, None).is_err());
+}
+
+#[test]
+fn rejects_unsupported_constraints_instead_of_dropping_them() {
+    for component in [
+        r#"<xs:key name="k"><xs:selector xpath="."/><xs:field xpath="@id"/></xs:key>"#,
+        r#"<xs:anyAttribute processContents="skip"/>"#,
+        r#"<xs:assert test="@id"/>"#,
+        r#"<xs:restriction base="xs:string"><xs:whiteSpace value="collapse"/></xs:restriction>"#,
+    ] {
+        let xsd = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="r"><xs:complexType>{component}</xs:complexType></xs:element>
+            </xs:schema>"#
+        );
+        assert!(xsd_to_ebnf(&xsd, None).is_err(), "component was silently accepted: {component}");
+    }
+}
+
+#[test]
+fn list_allows_empty_value_and_nillable_one_is_true() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="items"><xs:simpleType><xs:list itemType="xs:int"/></xs:simpleType></xs:element>
+        <xs:element name="nil" type="xs:string" nillable="1"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let c = Checker::new(xsd, None);
+    c.ok(r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><items/><nil xsi:nil="true"/></r>"#);
+    c.ok(r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><items>1 -2</items><nil>v</nil></r>"#);
 }
 
 #[test]

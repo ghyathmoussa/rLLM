@@ -158,12 +158,28 @@ impl ModelRunner {
     /// For prefill requests, selects the prompt token slice starting at
     /// `num_computed_tokens`. For decode requests, uses the last generated token.
     pub fn build_tensors(&mut self, scheduler_output: &SchedulerOutput) -> Result<InputBatch> {
-        // Clean up finished and preempted requests.
+        // Clean up finished requests. A preempted request stays registered but
+        // its generated history is folded into the prompt and its KV state is
+        // reset so the scheduler can safely prefill it again.
         for rid in &scheduler_output.finished {
             self.remove_request(rid);
         }
         for rid in &scheduler_output.preempted {
-            self.remove_request(rid);
+            if let Some(state) = self.request_states.get_mut(rid) {
+                state.prompt_token_ids.append(&mut state.generated_token_ids);
+                state.num_computed_tokens = 0;
+                #[cfg(feature = "candle-backend")]
+                state.kv_cache.iter_mut().for_each(|layer| *layer = None);
+                self.cached_logits.remove(rid);
+            }
+        }
+
+        // A fully cached prompt has no token rows in this batch, but the next
+        // decode position still starts after its cached prefix.
+        for rid in &scheduler_output.scheduled_cached {
+            if let Some(state) = self.request_states.get_mut(rid) {
+                state.num_computed_tokens = state.prompt_token_ids.len();
+            }
         }
 
         if scheduler_output.num_scheduled() == 0 {
@@ -867,6 +883,33 @@ mod tests {
         assert_eq!(batch.num_prefill_tokens, 35);
         assert_eq!(batch.num_decode_tokens, 0);
         assert_eq!(batch.num_seqs, 3);
+    }
+
+    #[test]
+    fn preemption_preserves_adapter_request_context_for_recompute() {
+        let mut runner = ModelRunner::new(test_model_config(), 16);
+        let request_id = RequestId::new();
+        runner.add_request(request_id, vec![3, 4]);
+        runner.advance_computed(&request_id, 2).unwrap();
+        runner.store_generated_token(&request_id, 9).unwrap();
+
+        let mut preempt = SchedulerOutput::empty();
+        preempt.preempted.push(request_id);
+        assert_eq!(runner.build_tensors(&preempt).unwrap().num_seqs, 0);
+        let state = &runner.request_states[&request_id];
+        assert_eq!(state.prompt_token_ids, vec![3, 4, 9]);
+        assert!(state.generated_token_ids.is_empty());
+        assert_eq!(state.num_computed_tokens, 0);
+
+        let resumed = make_scheduler_output(
+            vec![request_id],
+            Vec::new(),
+            HashMap::from([(request_id, 3)]),
+            HashMap::new(),
+        );
+        let batch = runner.build_tensors(&resumed).unwrap();
+        assert_eq!(batch.token_ids, vec![3, 4, 9]);
+        assert_eq!(batch.request_ids, vec![request_id]);
     }
 
     // ── Test 1b: Chunked prefill continuation is built as prefill ──

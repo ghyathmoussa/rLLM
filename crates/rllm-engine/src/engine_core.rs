@@ -65,7 +65,19 @@ impl EngineCore {
     ///
     /// Tokenizes the prompt if token IDs are not already provided,
     /// registers with the scheduler and executor.
-    pub fn add_request(&mut self, request: InferenceRequest) -> Result<()> {
+    pub fn add_request(&mut self, mut request: InferenceRequest) -> Result<()> {
+        if let Some(adapter_id) = request.lora_adapter_id.as_deref()
+            && let Some(namespace) = self.executor.lora_cache_namespace(adapter_id)
+        {
+            let user_salt = request.cache_salt.take().unwrap_or_default();
+            request.cache_salt = Some(format!(
+                "rllm-lora-cache-v1:{}:{}:{}:{}",
+                namespace.len(),
+                namespace,
+                user_salt.len(),
+                user_salt
+            ));
+        }
         let request_id = request.request_id;
         request.sampling_params.validate()?;
         let token_ids = request.token_ids.clone().unwrap_or_default();
@@ -111,6 +123,15 @@ impl EngineCore {
     pub fn step(&mut self) -> Vec<RequestOutput> {
         // 1. Schedule.
         let scheduler_output = self.scheduler.step();
+
+        // A preempted sequence has lost its KV blocks. Fold already-generated
+        // tokens into the prompt being replayed so its next prefill rebuilds
+        // the exact continuation context before decoding resumes.
+        for request_id in &scheduler_output.preempted {
+            if let Some(request) = self.requests.get(request_id) {
+                self.scheduler.append_recompute_tokens(*request_id, &request.generated_token_ids);
+            }
+        }
 
         if scheduler_output.num_scheduled() == 0 {
             return vec![];

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(feature = "candle-backend")]
+use std::collections::VecDeque;
 
 use anyhow::Result;
 use rllm_cache::spec::{KVCacheConfig, KVCacheSpec};
@@ -38,10 +40,26 @@ pub struct Worker {
     /// `load_lora_adapter`/`unload_lora_adapter`.
     #[cfg(feature = "candle-backend")]
     lora_adapters: HashMap<String, std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>>,
+    #[cfg(feature = "candle-backend")]
+    lora_adapter_paths: HashMap<String, std::path::PathBuf>,
+    #[cfg(feature = "candle-backend")]
+    lora_fingerprints: HashMap<String, [u8; 32]>,
+    #[cfg(feature = "candle-backend")]
+    lora_generations: HashMap<String, u64>,
+    #[cfg(feature = "candle-backend")]
+    next_lora_generation: u64,
+    #[cfg(feature = "candle-backend")]
+    lora_cpu_lru: VecDeque<String>,
+    #[cfg(feature = "candle-backend")]
+    lora_gpu_adapters: HashMap<String, std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>>,
+    #[cfg(feature = "candle-backend")]
+    lora_gpu_lru: VecDeque<String>,
     /// Per-request LoRA adapter assignment, set by the executor before
     /// calling `execute_model_step`/`forward_paged_batch`.
     request_lora: HashMap<RequestId, String>,
     max_lora_rank: Option<usize>,
+    max_loras: usize,
+    max_cpu_loras: usize,
 }
 
 impl Worker {
@@ -61,29 +79,61 @@ impl Worker {
             cuda_graphs: crate::model_runner::CudaGraphCapture::new(),
             #[cfg(feature = "candle-backend")]
             lora_adapters: HashMap::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_adapter_paths: HashMap::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_fingerprints: HashMap::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_generations: HashMap::new(),
+            #[cfg(feature = "candle-backend")]
+            next_lora_generation: 1,
+            #[cfg(feature = "candle-backend")]
+            lora_cpu_lru: VecDeque::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_gpu_adapters: HashMap::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_gpu_lru: VecDeque::new(),
             request_lora: HashMap::new(),
             max_lora_rank: None,
+            max_loras: 1,
+            max_cpu_loras: 8,
         }
     }
 
     pub fn set_max_lora_rank(&mut self, rank: usize) {
         self.max_lora_rank = Some(rank);
     }
-    pub fn requires_per_request_forward(&self) -> bool {
-        self.max_lora_rank.is_some() || !self.request_lora.is_empty()
+    pub fn set_lora_limits(
+        &mut self,
+        max_loras: usize,
+        max_lora_rank: usize,
+        max_cpu_loras: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            max_loras > 0 && max_lora_rank > 0 && max_cpu_loras > 0,
+            "LoRA limits must be positive"
+        );
+        anyhow::ensure!(max_cpu_loras >= max_loras, "max_cpu_loras must be at least max_loras");
+        self.max_loras = max_loras;
+        self.max_cpu_loras = max_cpu_loras;
+        self.max_lora_rank = Some(max_lora_rank);
+        Ok(())
     }
-    /// Loads a PEFT LoRA adapter from `dir` (containing `adapter_config.json`
-    /// and `adapter_model.safetensors`) and registers it under `adapter_id`,
-    /// rejecting duplicate names.
+    pub fn requires_per_request_forward(&self) -> bool {
+        false
+    }
+    /// Validates and registers a PEFT adapter. Adapter weights are held in a
+    /// bounded CPU LRU and copied to a bounded execution-device LRU on demand.
     #[cfg(feature = "candle-backend")]
     pub fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
-        let device = self
-            .candle_model
-            .as_ref()
-            .map(|m| m.device().clone())
-            .unwrap_or_else(|| candle_core::Device::Cpu);
-        let adapter = rllm_model::lora::LoadedLoraAdapter::load(adapter_id, dir, &device)?;
-        anyhow::ensure!(!self.lora_adapters.contains_key(adapter_id), "duplicate adapter");
+        anyhow::ensure!(!self.lora_adapter_paths.contains_key(adapter_id), "duplicate adapter");
+        let fingerprint = Self::adapter_fingerprint(dir)?;
+        let adapter =
+            rllm_model::lora::LoadedLoraAdapter::load(adapter_id, dir, &candle_core::Device::Cpu)?;
+        anyhow::ensure!(
+            fingerprint == Self::adapter_fingerprint(dir)?,
+            "adapter files changed while registering {adapter_id}"
+        );
         anyhow::ensure!(
             adapter.config.rank <= self.max_lora_rank.unwrap_or(usize::MAX),
             "adapter rank exceeds maximum"
@@ -124,21 +174,65 @@ impl Worker {
                 "incompatible adapter weights for layer {layer} {name}"
             );
         }
+        anyhow::ensure!(
+            self.evictable_cpu_adapter().is_some() || self.lora_adapters.len() < self.max_cpu_loras,
+            "all CPU LoRA cache entries are active; increase max_cpu_loras or wait for requests to finish"
+        );
+        self.lora_adapter_paths.insert(adapter_id.to_string(), dir.to_path_buf());
+        self.lora_fingerprints.insert(adapter_id.to_string(), fingerprint);
+        self.lora_generations.insert(adapter_id.to_string(), self.next_lora_generation);
+        self.next_lora_generation = self.next_lora_generation.wrapping_add(1).max(1);
         self.lora_adapters.insert(adapter_id.to_string(), std::sync::Arc::new(adapter));
+        self.touch_cpu_lora(adapter_id);
+        self.trim_cpu_lora_cache();
         Ok(())
+    }
+
+    #[cfg(not(feature = "candle-backend"))]
+    pub fn load_lora_adapter(&mut self, _adapter_id: &str, _dir: &std::path::Path) -> Result<()> {
+        anyhow::bail!("LoRA loading requires the candle-backend feature")
     }
 
     /// Unregisters a loaded LoRA adapter. In-use adapters cannot be removed.
     #[cfg(feature = "candle-backend")]
     pub fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
-        !self.request_lora.values().any(|id| id == adapter_id)
-            && self.lora_adapters.remove(adapter_id).is_some()
+        if self.request_lora.values().any(|id| id == adapter_id) {
+            return false;
+        }
+        let removed = self.lora_adapter_paths.remove(adapter_id).is_some();
+        self.lora_fingerprints.remove(adapter_id);
+        self.lora_generations.remove(adapter_id);
+        self.lora_adapters.remove(adapter_id);
+        self.lora_gpu_adapters.remove(adapter_id);
+        self.lora_cpu_lru.retain(|id| id != adapter_id);
+        self.lora_gpu_lru.retain(|id| id != adapter_id);
+        removed
+    }
+
+    #[cfg(not(feature = "candle-backend"))]
+    pub fn unload_lora_adapter(&mut self, _adapter_id: &str) -> bool {
+        false
     }
 
     /// Lists the ids of all currently loaded LoRA adapters.
     #[cfg(feature = "candle-backend")]
     pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
-        self.lora_adapters.keys().cloned().collect()
+        self.lora_adapter_paths.keys().cloned().collect()
+    }
+
+    #[cfg(feature = "candle-backend")]
+    pub fn lora_cache_namespace(&self, adapter_id: &str) -> Option<String> {
+        self.lora_generations.get(adapter_id).map(|generation| format!("{adapter_id}@{generation}"))
+    }
+
+    #[cfg(not(feature = "candle-backend"))]
+    pub fn lora_cache_namespace(&self, _adapter_id: &str) -> Option<String> {
+        None
+    }
+
+    #[cfg(not(feature = "candle-backend"))]
+    pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Assigns a request to serve with a specific LoRA adapter's weights on
@@ -153,7 +247,7 @@ impl Worker {
         adapter_id: String,
     ) -> Result<()> {
         #[cfg(feature = "candle-backend")]
-        if !self.lora_adapters.contains_key(&adapter_id) {
+        if !self.lora_adapter_paths.contains_key(&adapter_id) {
             anyhow::bail!("LoRA adapter {adapter_id:?} is not loaded");
         }
         self.request_lora.insert(request_id, adapter_id);
@@ -168,11 +262,144 @@ impl Worker {
 
     #[cfg(feature = "candle-backend")]
     fn lora_batch_meta_for(
-        &self,
+        &mut self,
         request_id: &RequestId,
     ) -> Option<std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>> {
-        let adapter_id = self.request_lora.get(request_id)?;
-        self.lora_adapters.get(adapter_id).cloned()
+        let adapter_id = self.request_lora.get(request_id)?.clone();
+        self.adapter_for_execution(&adapter_id).ok()
+    }
+
+    /// Construct token-level LoRA routing for the flattened request order
+    /// used by `InputBatch` and paged attention.
+    #[cfg(feature = "candle-backend")]
+    pub fn lora_batch_meta_for_batch(
+        &mut self,
+        request_ids: &[RequestId],
+        tokens_per_seq: &[usize],
+    ) -> Result<rllm_model::lora::LoraBatchMeta> {
+        anyhow::ensure!(
+            request_ids.len() == tokens_per_seq.len(),
+            "LoRA batch sequence metadata mismatch"
+        );
+        let mut adapter_ids = Vec::new();
+        let mut adapter_slots = HashMap::new();
+        let mut token_slots = Vec::with_capacity(tokens_per_seq.iter().sum());
+        for (&request_id, &token_count) in request_ids.iter().zip(tokens_per_seq) {
+            let slot = if let Some(adapter_id) = self.request_lora.get(&request_id).cloned() {
+                let slot = if let Some(&slot) = adapter_slots.get(&adapter_id) {
+                    slot
+                } else {
+                    let slot = adapter_ids.len();
+                    adapter_slots.insert(adapter_id.clone(), slot);
+                    adapter_ids.push(self.adapter_for_execution(&adapter_id)?);
+                    slot
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            token_slots.extend(std::iter::repeat_n(slot, token_count));
+        }
+        anyhow::ensure!(
+            adapter_ids.len() <= self.max_loras,
+            "batch has {} LoRA adapters, max_loras is {}",
+            adapter_ids.len(),
+            self.max_loras
+        );
+        if adapter_ids.is_empty() {
+            Ok(rllm_model::lora::LoraBatchMeta::none())
+        } else {
+            Ok(rllm_model::lora::LoraBatchMeta::mixed(adapter_ids, token_slots))
+        }
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn touch_cpu_lora(&mut self, adapter_id: &str) {
+        self.lora_cpu_lru.retain(|id| id != adapter_id);
+        self.lora_cpu_lru.push_back(adapter_id.to_string());
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn evictable_cpu_adapter(&self) -> Option<String> {
+        self.lora_cpu_lru.front().cloned()
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn trim_cpu_lora_cache(&mut self) {
+        while self.lora_adapters.len() > self.max_cpu_loras {
+            let Some(id) = self.evictable_cpu_adapter() else { break };
+            self.lora_adapters.remove(&id);
+            self.lora_cpu_lru.retain(|entry| entry != &id);
+        }
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn adapter_for_execution(
+        &mut self,
+        adapter_id: &str,
+    ) -> Result<std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>> {
+        if !self.lora_adapter_paths.contains_key(adapter_id) {
+            anyhow::bail!("LoRA adapter {adapter_id:?} is not loaded");
+        }
+        if let Some(adapter) = self.lora_gpu_adapters.get(adapter_id).cloned() {
+            self.lora_gpu_lru.retain(|id| id != adapter_id);
+            self.lora_gpu_lru.push_back(adapter_id.to_string());
+            return Ok(adapter);
+        }
+        let cpu_adapter = if let Some(adapter) = self.lora_adapters.get(adapter_id).cloned() {
+            adapter
+        } else {
+            let path = self.lora_adapter_paths[adapter_id].clone();
+            anyhow::ensure!(
+                self.lora_fingerprints.get(adapter_id).copied()
+                    == Some(Self::adapter_fingerprint(&path)?),
+                "adapter files changed after registration for {adapter_id}; unload and reload it to create a new cache generation"
+            );
+            let adapter = std::sync::Arc::new(rllm_model::lora::LoadedLoraAdapter::load(
+                adapter_id,
+                &path,
+                &candle_core::Device::Cpu,
+            )?);
+            self.lora_adapters.insert(adapter_id.to_string(), adapter.clone());
+            self.touch_cpu_lora(adapter_id);
+            self.trim_cpu_lora_cache();
+            adapter
+        };
+        let device = self
+            .candle_model
+            .as_ref()
+            .map(|m| m.device().clone())
+            .unwrap_or_else(|| candle_core::Device::Cpu);
+        if matches!(device, candle_core::Device::Cpu) {
+            self.touch_cpu_lora(adapter_id);
+            return Ok(cpu_adapter);
+        }
+        while self.lora_gpu_adapters.len() >= self.max_loras {
+            let candidate = self.lora_gpu_lru.front().cloned();
+            let Some(candidate) = candidate else {
+                anyhow::bail!("all GPU LoRA slots are active; max_loras is {}", self.max_loras);
+            };
+            self.lora_gpu_adapters.remove(&candidate);
+            self.lora_gpu_lru.retain(|id| id != &candidate);
+        }
+        let adapter = std::sync::Arc::new(cpu_adapter.to_device(&device)?);
+        self.lora_gpu_adapters.insert(adapter_id.to_string(), adapter.clone());
+        self.lora_gpu_lru.push_back(adapter_id.to_string());
+        Ok(adapter)
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn adapter_fingerprint(dir: &std::path::Path) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for name in ["adapter_config.json", "adapter_model.safetensors"] {
+            let bytes = std::fs::read(dir.join(name))?;
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        Ok(hasher.finalize().into())
     }
 
     /// Initialize the CUDA device for this worker.
@@ -298,12 +525,12 @@ impl Worker {
         input_tokens: &[u32],
         positions: &[usize],
     ) -> Result<Option<candle_core::Tensor>> {
-        let Some(model) = &self.candle_model else {
-            return Ok(None);
-        };
         let lora_adapter = self.lora_batch_meta_for(request_id);
         let lora_meta =
             lora_adapter.map(rllm_model::lora::LoraBatchMeta::single_shared).unwrap_or_default();
+        let Some(model) = &self.candle_model else {
+            return Ok(None);
+        };
         let kv_cache = self
             .model_runner
             .get_kv_cache_mut(request_id)
@@ -390,7 +617,9 @@ impl Worker {
         // Always keep at least this many blocks or refuse to start.
         const MIN_GPU_BLOCKS: usize = 256;
 
-        let free = self.determine_available_memory()?;
+        let mut free = self.determine_available_memory()?;
+        let lora_reserve = self.lora_gpu_reservation_bytes();
+        free = free.saturating_sub(lora_reserve);
 
         // When we can read the total too, bound the whole process to
         // `utilization * total`; otherwise fall back to `utilization * free`.
@@ -419,6 +648,7 @@ impl Worker {
             bytes_per_block,
             mem_blocks,
             max_blocks,
+            lora_reserve_bytes = lora_reserve,
             chosen_blocks = num_blocks,
             "Profiled KV cache size"
         );
@@ -433,6 +663,36 @@ impl Worker {
         }
 
         Ok(num_blocks)
+    }
+
+    /// Conservative adapter-slot reservation used while sizing the KV cache.
+    /// LoRA tensors are staged in fp32 today, so four bytes per scalar bounds
+    /// the GPU copy even when the source checkpoint uses a narrower dtype.
+    fn lora_gpu_reservation_bytes(&self) -> usize {
+        let rank = self.max_lora_rank.unwrap_or(0);
+        if rank == 0 || self.max_loras == 0 {
+            return 0;
+        }
+        let cfg = &self.model_config;
+        let hidden = cfg.hidden_size;
+        let q = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+        let kv = cfg.num_kv_heads.saturating_mul(cfg.head_dim);
+        let intermediate = cfg.intermediate_size;
+        let per_layer = rank
+            .saturating_mul(2usize.saturating_mul(hidden).saturating_add(2usize.saturating_mul(kv)))
+            .saturating_add(rank.saturating_mul(
+                2usize.saturating_mul(q).saturating_add(2usize.saturating_mul(hidden)),
+            ))
+            .saturating_add(rank.saturating_mul(
+                2usize.saturating_mul(hidden).saturating_add(2usize.saturating_mul(intermediate)),
+            ))
+            .saturating_add(rank.saturating_mul(
+                2usize.saturating_mul(intermediate).saturating_add(2usize.saturating_mul(hidden)),
+            ));
+        per_layer
+            .saturating_mul(cfg.num_layers)
+            .saturating_mul(self.max_loras)
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     /// Initialize the physical KV cache from a config.
@@ -744,6 +1004,7 @@ mod tests {
         write_fake_adapter(dir.path());
 
         worker.load_lora_adapter("adapter-a", dir.path()).unwrap();
+        let first_generation = worker.lora_cache_namespace("adapter-a").unwrap();
         assert_eq!(worker.loaded_lora_adapter_ids(), vec!["adapter-a".to_string()]);
 
         let request_id = rllm_core::ids::RequestId::new();
@@ -760,6 +1021,69 @@ mod tests {
         assert!(worker.unload_lora_adapter("adapter-a"));
         assert!(worker.loaded_lora_adapter_ids().is_empty());
         assert!(!worker.unload_lora_adapter("adapter-a"), "already unloaded");
+        worker.load_lora_adapter("adapter-a", dir.path()).unwrap();
+        assert_ne!(first_generation, worker.lora_cache_namespace("adapter-a").unwrap());
+    }
+
+    #[test]
+    fn cpu_adapter_lru_reloads_active_adapter_from_registered_path() {
+        let mut worker = Worker::new(0, toy_config(), Device::cpu(), 16);
+        worker.set_lora_limits(1, 64, 1).unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        write_fake_adapter(first.path());
+        write_fake_adapter(second.path());
+        worker.load_lora_adapter("adapter-a", first.path()).unwrap();
+        let request_id = rllm_core::ids::RequestId::new();
+        worker.set_request_lora_adapter(request_id, "adapter-a".into()).unwrap();
+        worker.load_lora_adapter("adapter-b", second.path()).unwrap();
+
+        assert_eq!(worker.loaded_lora_adapter_ids().len(), 2);
+        assert_eq!(worker.lora_adapters.len(), 1, "CPU cache remains bounded");
+        assert!(worker.lora_adapters.contains_key("adapter-b"));
+        let meta = worker.lora_batch_meta_for_batch(&[request_id], &[2]).unwrap();
+        assert!(meta.is_active(), "evicted adapter is reloaded from its registered path");
+        assert_eq!(worker.lora_adapters.len(), 1);
+    }
+
+    #[test]
+    fn evicted_adapter_rejects_changed_source_files() {
+        let mut worker = Worker::new(0, toy_config(), Device::cpu(), 16);
+        worker.set_lora_limits(1, 64, 1).unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        write_fake_adapter(first.path());
+        write_fake_adapter(second.path());
+        worker.load_lora_adapter("adapter-a", first.path()).unwrap();
+        worker.load_lora_adapter("adapter-b", second.path()).unwrap();
+        let request_id = rllm_core::ids::RequestId::new();
+        worker.set_request_lora_adapter(request_id, "adapter-a".into()).unwrap();
+
+        let config_path = first.path().join("adapter_config.json");
+        let mut config = std::fs::read(&config_path).unwrap();
+        config.push(b' ');
+        std::fs::write(config_path, config).unwrap();
+        let result = worker.lora_batch_meta_for_batch(&[request_id], &[1]);
+        assert!(result.unwrap_err().to_string().contains("changed after registration"));
+    }
+
+    #[test]
+    fn lora_shape_validation_accepts_llama_and_dense_qwen_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_adapter(dir.path());
+        for architecture in ["LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"] {
+            let mut config = toy_config();
+            config.architecture = architecture.into();
+            let mut worker = Worker::new(0, config, Device::cpu(), 16);
+            worker.load_lora_adapter("valid", dir.path()).unwrap();
+        }
+
+        let mut config = toy_config();
+        config.architecture = "Qwen3ForCausalLM".into();
+        config.num_attention_heads = 3;
+        config.head_dim = 4;
+        let mut worker = Worker::new(0, config, Device::cpu(), 16);
+        assert!(worker.load_lora_adapter("wrong-shape", dir.path()).is_err());
     }
 
     #[test]

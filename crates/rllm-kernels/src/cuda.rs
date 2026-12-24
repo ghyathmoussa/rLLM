@@ -90,7 +90,67 @@ mod ffi {
             num_groups: i64,
             group_size: i64,
         ) -> c_int;
+
+        pub fn rllm_lora_shrink_f16(
+            x: *const u16,
+            a: *const u16,
+            slots: *const u32,
+            z: *mut u16,
+            m: i64,
+            in_features: i64,
+            rank: i64,
+            stream: usize,
+        ) -> c_int;
+
+        pub fn rllm_lora_expand_f16(
+            z: *const u16,
+            b: *const u16,
+            slots: *const u32,
+            out: *mut u16,
+            m: i64,
+            out_features: i64,
+            rank: i64,
+            stream: usize,
+        ) -> c_int;
     }
+}
+
+/// Apply the SGMV shrink stage for slot-routed LoRA rows.
+///
+/// `a` is `[slots, rank, in_features]`, `x` is `[m, in_features]`, and
+/// `z` is `[m, rank]`. A token slot of `u32::MAX` writes a zero row.
+#[cfg(has_cuda)]
+pub unsafe fn lora_shrink_f16(
+    x: *const u16,
+    a: *const u16,
+    slots: *const u32,
+    z: *mut u16,
+    m: i64,
+    in_features: i64,
+    rank: i64,
+    stream: usize,
+) -> Result<(), CudaKernelError> {
+    let rc = unsafe { ffi::rllm_lora_shrink_f16(x, a, slots, z, m, in_features, rank, stream) };
+    check(rc)
+}
+
+/// Apply the BGMV expand stage for slot-routed LoRA rows.
+///
+/// `b` is `[slots, out_features, rank]`, `z` is `[m, rank]`, and the output
+/// is `[m, out_features]` containing only the additive LoRA update.
+#[cfg(has_cuda)]
+pub unsafe fn lora_expand_f16(
+    z: *const u16,
+    b: *const u16,
+    slots: *const u32,
+    out: *mut u16,
+    m: i64,
+    out_features: i64,
+    rank: i64,
+    stream: usize,
+) -> Result<(), CudaKernelError> {
+    let rc = unsafe { ffi::rllm_lora_expand_f16(z, b, slots, out, m, out_features, rank, stream) };
+    check(rc)
 }
 
 /// Error returned by CUDA kernel launches.
@@ -378,6 +438,34 @@ mod stubs {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn lora_shrink_f16(
+        _x: *const u16,
+        _a: *const u16,
+        _slots: *const u32,
+        _z: *mut u16,
+        _m: i64,
+        _in_features: i64,
+        _rank: i64,
+        _stream: usize,
+    ) -> Result<(), CudaKernelError> {
+        Err(CudaKernelError::NotAvailable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_expand_f16(
+        _z: *const u16,
+        _b: *const u16,
+        _slots: *const u32,
+        _out: *mut u16,
+        _m: i64,
+        _out_features: i64,
+        _rank: i64,
+        _stream: usize,
+    ) -> Result<(), CudaKernelError> {
+        Err(CudaKernelError::NotAvailable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gptq_gemm_f16(
         _x: *const u16,
         _qweight: *const i32,
@@ -486,6 +574,38 @@ mod tests {
             let mut buf = [0u8; 16];
             let result = block_copy_sync(buf.as_ptr(), buf.as_mut_ptr(), 16);
             assert!(result.is_err());
+        }
+
+        #[test]
+        fn lora_kernels_return_not_available_without_cuda() {
+            let buf = [0u16; 4];
+            let slots = [0u32; 1];
+            assert!(
+                lora_shrink_f16(
+                    buf.as_ptr(),
+                    buf.as_ptr(),
+                    slots.as_ptr(),
+                    buf.as_ptr() as *mut u16,
+                    1,
+                    2,
+                    1,
+                    0
+                )
+                .is_err()
+            );
+            assert!(
+                lora_expand_f16(
+                    buf.as_ptr(),
+                    buf.as_ptr(),
+                    slots.as_ptr(),
+                    buf.as_ptr() as *mut u16,
+                    1,
+                    2,
+                    1,
+                    0
+                )
+                .is_err()
+            );
         }
 
         #[test]
@@ -655,6 +775,49 @@ mod tests {
                 gpu_free(d_dst).unwrap();
             }
             assert_eq!(src, dst);
+        }
+
+        #[test]
+        fn lora_sgmv_bgmv_correctness_for_mixed_slots() {
+            // A has slots [1, 0] and [0, 1]; B scales each slot by 2 and 3.
+            let x = [
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(2.0),
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(2.0),
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(2.0),
+            ];
+            let a = [
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(1.0),
+            ];
+            let b = [f32_to_f16_bits(2.0), f32_to_f16_bits(3.0)];
+            let slots = [0u32, 1, u32::MAX];
+            let d_x = unsafe { upload_u16(&x) };
+            let d_a = unsafe { upload_u16(&a) };
+            let d_b = unsafe { upload_u16(&b) };
+            let d_slots = unsafe { upload_u32(&slots) };
+            let d_z = unsafe { gpu_alloc(3 * std::mem::size_of::<u16>()).unwrap() as *mut u16 };
+            let d_out = unsafe { gpu_alloc(3 * std::mem::size_of::<u16>()).unwrap() as *mut u16 };
+            unsafe {
+                lora_shrink_f16(d_x, d_a, d_slots, d_z, 3, 2, 1, 0).unwrap();
+                lora_expand_f16(d_z, d_b, d_slots, d_out, 3, 1, 1, 0).unwrap();
+            }
+            let got = unsafe { download_u16(d_out, 3) };
+            assert!((f16_bits_to_f32(got[0]) - 2.0).abs() < 0.01);
+            assert!((f16_bits_to_f32(got[1]) - 6.0).abs() < 0.01);
+            assert_eq!(f16_bits_to_f32(got[2]), 0.0);
+            unsafe {
+                gpu_free(d_x as *mut u8).unwrap();
+                gpu_free(d_a as *mut u8).unwrap();
+                gpu_free(d_b as *mut u8).unwrap();
+                gpu_free(d_slots as *mut u8).unwrap();
+                gpu_free(d_z as *mut u8).unwrap();
+                gpu_free(d_out as *mut u8).unwrap();
+            }
         }
 
         #[test]

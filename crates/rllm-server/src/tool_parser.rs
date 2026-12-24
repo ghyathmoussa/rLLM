@@ -719,11 +719,19 @@ impl ToolCallParser for DeepseekV3Parser {
 #[derive(Default)]
 pub(crate) struct ArgumentStream {
     emitted: usize,
+    emitted_calls: usize,
 }
 
 impl ArgumentStream {
     pub fn started(&self) -> bool {
-        self.emitted > 0
+        self.emitted > 0 || self.emitted_calls > 0
+    }
+
+    /// Number of complete calls already sent as streaming deltas.  The final
+    /// response parser uses this to avoid replaying calls that arrived before
+    /// the model's final token.
+    pub fn emitted_call_count(&self) -> usize {
+        self.emitted_calls
     }
 
     pub fn update(
@@ -739,40 +747,84 @@ impl ArgumentStream {
             choice,
             Some(ToolChoice::Named(_) | ToolChoice::Mode(ToolChoiceMode::Required))
         );
-        let body = if forced && text.starts_with('[') {
+        let text = if forced && parser != Some("pythonic") && text.starts_with('[') {
             &text[1..]
         } else {
-            match parser {
+            text
+        };
+
+        // Pythonic syntax does not expose JSON arguments until a call closes;
+        // emit each completed call once.  Qwen3-Coder is similar: parameter
+        // values are XML text and must not be re-emitted as a growing JSON
+        // object while the value is still arriving.  We still stream as soon
+        // as each complete call's closing marker is seen, including multiple
+        // calls in one response.
+        if matches!(parser, Some("pythonic" | "qwen3_coder")) {
+            let complete = if parser == Some("qwen3_coder") {
+                text.matches("</function>").count()
+            } else {
+                usize::MAX
+            };
+            let extracted = parser_by_name(parser.unwrap()).map(|p| p.extract(text, tools))?;
+            let calls = extracted.tool_calls?;
+            let limit = calls.len().min(complete);
+            if self.emitted_calls >= limit {
+                return None;
+            }
+            let index = self.emitted_calls;
+            let call = &calls[index];
+            self.emitted_calls += 1;
+            return Some(crate::openai::ToolCallDelta {
+                index: index as u32,
+                id: Some(call.id.clone()),
+                tool_type: Some(call.tool_type.clone()),
+                function: Some(crate::openai::FunctionCallDelta {
+                    name: Some(call.function.name.clone()),
+                    arguments: Some(call.function.arguments.clone()),
+                }),
+            });
+        }
+        let (name, args) = if let Some(function) = text.strip_prefix("<function=") {
+            let (name, body) = function.split_once('>')?;
+            (name.to_owned(), body.trim_start())
+        } else if let Some(call) = text.strip_prefix("<｜tool▁call▁begin｜>") {
+            let (name, body) = call.split_once("<｜tool▁sep｜>")?;
+            let body = body.split_once("```json")?.1.trim_start();
+            (name.trim().to_owned(), body.trim_start_matches(['\n', '\r']))
+        } else {
+            let body = match parser {
                 None | Some("hermes") => text.strip_prefix("<tool_call>")?,
                 Some("mistral") => {
                     text.strip_prefix("[TOOL_CALLS]")?.trim_start().strip_prefix('[')?
                 }
                 Some("llama3_json") => text.strip_prefix("<|python_tag|>").unwrap_or(text),
                 _ => return None,
-            }
+            };
+            let name_field = body
+                .trim_start()
+                .strip_prefix('{')?
+                .trim_start()
+                .strip_prefix("\"name\"")?
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start();
+            let mut names = serde_json::Deserializer::from_str(name_field).into_iter::<String>();
+            let name = names.next()?.ok()?;
+            let field =
+                name_field[names.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
+            let args = field
+                .strip_prefix("\"arguments\"")
+                .or_else(|| field.strip_prefix("\"parameters\""))?
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start();
+            (name, args)
         };
-        let name_field = body
-            .trim_start()
-            .strip_prefix('{')?
-            .trim_start()
-            .strip_prefix("\"name\"")?
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
-        let mut names = serde_json::Deserializer::from_str(name_field).into_iter::<String>();
-        let name = names.next()?.ok()?;
         if !tools.iter().any(|t| t.function.name == name)
             || matches!(choice,Some(ToolChoice::Named(c)) if c.function.name!=name)
         {
             return None;
         }
-        let field = name_field[names.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
-        let args = field
-            .strip_prefix("\"arguments\"")
-            .or_else(|| field.strip_prefix("\"parameters\""))?
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
         if !args.starts_with('{') {
             return None;
         }
@@ -789,6 +841,7 @@ impl ArgumentStream {
         let first = !self.started();
         let arguments = args[self.emitted..end].to_owned();
         self.emitted = end;
+        self.emitted_calls = self.emitted_calls.max(1);
         Some(ToolCallDelta {
             index: 0,
             id: first.then(generate_tool_call_id),
@@ -873,6 +926,36 @@ mod tests {
         }
         assert!(chunks > 1);
         assert_eq!(result, args);
+    }
+
+    #[test]
+    fn streams_llama_function_json_arguments() {
+        let text = "<function=get_time>{\"timezone\":\"UTC\"}</function>";
+        let mut stream = ArgumentStream::default();
+        let mut emitted = String::new();
+        for (i, ch) in text.char_indices() {
+            if let Some(delta) =
+                stream.update(&text[..i + ch.len_utf8()], &tools(), Some("llama3_function"), None)
+            {
+                emitted.push_str(&delta.function.unwrap().arguments.unwrap());
+            }
+        }
+        assert_eq!(emitted, r#"{"timezone":"UTC"}"#);
+    }
+
+    #[test]
+    fn streams_deepseek_fenced_json_arguments() {
+        let text = "<｜tool▁call▁begin｜>get_time<｜tool▁sep｜>UTC\n```json\n{\"timezone\":\"UTC\"}\n```<｜tool▁call▁end｜>";
+        let mut stream = ArgumentStream::default();
+        let mut emitted = String::new();
+        for (i, ch) in text.char_indices() {
+            if let Some(delta) =
+                stream.update(&text[..i + ch.len_utf8()], &tools(), Some("deepseek_v3"), None)
+            {
+                emitted.push_str(&delta.function.unwrap().arguments.unwrap());
+            }
+        }
+        assert_eq!(emitted, r#"{"timezone":"UTC"}"#);
     }
     #[test]
     fn llama_function_checks_arguments() {
@@ -967,6 +1050,40 @@ mod tests {
     }
 
     #[test]
+    fn streams_pythonic_calls_once_when_list_closes() {
+        let text = r#"[get_weather(city="Tokyo"), get_time(timezone="JST")]"#;
+        let mut stream = ArgumentStream::default();
+        let mut deltas = Vec::new();
+        for i in 1..=text.len() {
+            if let Some(delta) = stream.update(&text[..i], &tools(), Some("pythonic"), None) {
+                deltas.push(delta);
+            }
+        }
+        assert_eq!(deltas.len(), 1, "a complete Python list is emitted atomically");
+        assert_eq!(deltas[0].index, 0);
+        assert_eq!(stream.emitted_call_count(), 1);
+        let parsed = PythonicParser.extract(text, &tools()).tool_calls.unwrap();
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn streams_each_completed_qwen_call_and_waits_for_second_close() {
+        let text = "<function=get_time><parameter=timezone>UTC</parameter></function><function=get_weather><parameter=city>Paris</parameter></function>";
+        let mut stream = ArgumentStream::default();
+        let mut deltas = Vec::new();
+        for i in 1..=text.len() {
+            if let Some(delta) = stream.update(&text[..i], &tools(), Some("qwen3_coder"), None) {
+                deltas.push(delta);
+            }
+        }
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].index, 0);
+        assert_eq!(deltas[1].index, 1);
+        assert_eq!(stream.emitted_call_count(), 2);
+        assert!(deltas[0].function.as_ref().unwrap().arguments.as_deref().unwrap().contains("UTC"));
+    }
+
+    #[test]
     fn qwen3_coder_parses_function_and_parameters() {
         let parser = Qwen3CoderParser;
         let out = parser.extract(
@@ -1008,6 +1125,17 @@ mod tests {
             serde_json::from_str(&out.tool_calls.unwrap()[0].function.arguments).unwrap();
         assert_eq!(args["value"], serde_json::json!(21.5));
         assert_eq!(args["enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn qwen3_coder_recovers_multiple_calls_and_unclosed_last_call() {
+        let parser = Qwen3CoderParser;
+        let text = "<tool_call><function=get_time><parameter=timezone>UTC</parameter></function>\n<function=get_weather><parameter=city>Paris</parameter>";
+        let out = parser.extract(text, &tools());
+        let calls = out.tool_calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "get_time");
+        assert_eq!(calls[1].function.name, "get_weather");
     }
 
     #[test]

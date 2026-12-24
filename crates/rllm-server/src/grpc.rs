@@ -201,6 +201,7 @@ impl InferenceService for GrpcInferenceService {
 
                 let elapsed_start = std::time::Instant::now();
                 let mut tool_text = String::new();
+                let mut arguments = crate::tool_parser::ArgumentStream::default();
                 let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
                 let mut reasoning_text_so_far = String::new();
                 while let Some(output) = receiver.recv().await {
@@ -211,6 +212,30 @@ impl InferenceService for GrpcInferenceService {
                     }
                     if response_tools.is_some() {
                         tool_text.push_str(&chunk_text);
+                        if let Some(delta) = arguments.update(
+                            &tool_text,
+                            response_tools.as_deref().unwrap_or_default(),
+                            crate::tool_call_parser_name(),
+                            response_tool_choice.as_ref(),
+                        ) {
+                            yield pb::ChatCompletionChunk {
+                                id: id.clone(),
+                                object: "chat.completion.chunk".to_string(),
+                                created,
+                                model: model.clone(),
+                                choices: vec![pb::ChunkChoice {
+                                    index: 0,
+                                    delta: Some(pb::ChunkDelta {
+                                        role: None,
+                                        content: None,
+                                        reasoning_content: None,
+                                        tool_calls: vec![tool_call_delta_to_proto(&delta)],
+                                    }),
+                                    finish_reason: None,
+                                }],
+                                generation_time: None,
+                            };
+                        }
                     }
                     let engine_finish_reason =
                         decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
@@ -237,7 +262,8 @@ impl InferenceService for GrpcInferenceService {
                                 crate::tool_call_parser_name(),
                                 response_tool_choice.as_ref(),
                             );
-                            let has_tool_calls = parsed.tool_calls.is_some();
+                            let has_tool_calls = arguments.started() || parsed.tool_calls.is_some();
+                            let emitted = arguments.emitted_call_count();
                             yield pb::ChatCompletionChunk {
                                 id: id.clone(),
                                 object: "chat.completion.chunk".to_string(),
@@ -247,13 +273,26 @@ impl InferenceService for GrpcInferenceService {
                                     index: 0,
                                     delta: Some(pb::ChunkDelta {
                                         role: None,
-                                        content: parsed.content,
+                                        // A tool parser may have emitted a
+                                        // complete prefix before generation
+                                        // ends, while the final extraction can
+                                        // still fail on a truncated call. Do
+                                        // not leak the native tool syntax as
+                                        // assistant text in that case.
+                                        content: if arguments.started()
+                                            && parsed.tool_calls.is_none()
+                                        {
+                                            None
+                                        } else {
+                                            parsed.content
+                                        },
                                         reasoning_content,
-                                        tool_calls: parsed
-                                            .tool_calls
-                                            .as_deref()
-                                            .map(tool_call_deltas_to_proto)
-                                            .unwrap_or_default(),
+                                        tool_calls: parsed.tool_calls.as_deref().map(|calls| {
+                                            tool_calls_to_delta_proto(
+                                                &calls[emitted.min(calls.len())..],
+                                                emitted as u32,
+                                            )
+                                        }).unwrap_or_default(),
                                     }),
                                     finish_reason: if has_tool_calls {
                                         Some("tool_calls".to_string())
@@ -797,12 +836,27 @@ fn tool_calls_to_proto(calls: &[openai::ToolCall]) -> Vec<pb::ToolCall> {
         .collect()
 }
 
-fn tool_call_deltas_to_proto(calls: &[openai::ToolCall]) -> Vec<pb::ToolCallDelta> {
+fn tool_call_delta_to_proto(call: &openai::ToolCallDelta) -> pb::ToolCallDelta {
+    pb::ToolCallDelta {
+        index: call.index,
+        id: call.id.clone(),
+        r#type: call.tool_type.clone(),
+        function: call.function.as_ref().map(|function| pb::FunctionCallDelta {
+            name: function.name.clone(),
+            arguments: function.arguments.clone(),
+        }),
+    }
+}
+
+fn tool_calls_to_delta_proto(
+    calls: &[openai::ToolCall],
+    index_offset: u32,
+) -> Vec<pb::ToolCallDelta> {
     calls
         .iter()
         .enumerate()
         .map(|(index, call)| pb::ToolCallDelta {
-            index: index as u32,
+            index: index_offset + index as u32,
             id: Some(call.id.clone()),
             r#type: Some(call.tool_type.clone()),
             function: Some(pb::FunctionCallDelta {
@@ -1165,5 +1219,22 @@ mod tests {
         assert!(matches!(mapped.tool_choice, Some(openai::ToolChoice::Named(_))));
         assert_eq!(mapped.messages[1].tool_calls.as_ref().unwrap()[0].id, "call_weather");
         assert_eq!(mapped.parallel_tool_calls, Some(false));
+    }
+
+    #[test]
+    fn streamed_tool_delta_maps_index_and_partial_arguments() {
+        let delta = openai::ToolCallDelta {
+            index: 2,
+            id: Some("call_2".into()),
+            tool_type: Some("function".into()),
+            function: Some(openai::FunctionCallDelta {
+                name: Some("get_weather".into()),
+                arguments: Some(r#"{"city":"Pa"}"#.into()),
+            }),
+        };
+        let mapped = tool_call_delta_to_proto(&delta);
+        assert_eq!(mapped.index, 2);
+        assert_eq!(mapped.id.as_deref(), Some("call_2"));
+        assert_eq!(mapped.function.unwrap().arguments.as_deref(), Some(r#"{"city":"Pa"}"#));
     }
 }

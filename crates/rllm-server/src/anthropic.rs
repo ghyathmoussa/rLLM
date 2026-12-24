@@ -269,6 +269,15 @@ fn to_openai_chat_request(
         return Err("messages must not be empty".into());
     }
 
+    if let Some(ThinkingConfig::Enabled { budget_tokens }) = &req.thinking {
+        if *budget_tokens < 1024 {
+            return Err("thinking.budget_tokens must be at least 1024".into());
+        }
+        if *budget_tokens >= req.max_tokens {
+            return Err("thinking.budget_tokens must be less than max_tokens".into());
+        }
+    }
+
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = &req.system {
         let text = system.as_text();
@@ -320,6 +329,14 @@ fn to_openai_chat_request(
         _ => None,
     };
 
+    let chat_template_kwargs = req.thinking.as_ref().map(|thinking| {
+        let enabled = matches!(thinking, ThinkingConfig::Enabled { .. });
+        serde_json::Map::from_iter([(
+            "enable_thinking".to_string(),
+            serde_json::Value::Bool(enabled),
+        )])
+    });
+
     Ok(crate::openai::ChatCompletionRequest {
         model: req.model.clone(),
         messages,
@@ -340,7 +357,7 @@ fn to_openai_chat_request(
         tools,
         tool_choice,
         parallel_tool_calls,
-        chat_template_kwargs: None,
+        chat_template_kwargs,
     })
 }
 
@@ -494,7 +511,7 @@ fn anthropic_error_response(
 
 // ── Handlers ───────────────────────────────────────────────────────────────
 
-#[tracing::instrument(skip(state), name = "http_anthropic_messages")]
+#[tracing::instrument(skip(state, req), name = "http_anthropic_messages")]
 pub(crate) async fn messages_handler(
     State(state): State<AppState>,
     Json(req): Json<MessagesRequest>,
@@ -527,7 +544,7 @@ pub(crate) async fn messages_handler(
         );
     }
 
-    let sampling_params = crate::openai::chat_request_to_sampling_params(&chat_req);
+    let mut sampling_params = crate::openai::chat_request_to_sampling_params(&chat_req);
     if let Err(error) = crate::openai::validate_request_sampling_params(&sampling_params) {
         return anthropic_error_response(
             axum::http::StatusCode::BAD_REQUEST,
@@ -552,6 +569,43 @@ pub(crate) async fn messages_handler(
             "model runtime is not loaded",
         );
     };
+
+    let reasoning_parser = state.reasoning_parser().cloned();
+    if let Some(ThinkingConfig::Enabled { budget_tokens }) = &req.thinking {
+        let Some((start_tag, end_tag)) = reasoning_parser.as_ref().and_then(|p| p.budget_tags())
+        else {
+            return anthropic_error_response(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "thinking.budget_tokens requires a configured tagged reasoning parser (qwen3, qwq, deepseek_r1, or mistral)",
+            );
+        };
+        let start_ids = match runtime.tokenizer.encode(start_tag.to_string(), false).await {
+            Ok(ids) if ids.len() == 1 => ids,
+            _ => {
+                return anthropic_error_response(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "configured reasoning start tag must map to one tokenizer token",
+                );
+            }
+        };
+        let end_ids = match runtime.tokenizer.encode(end_tag.to_string(), false).await {
+            Ok(ids) if ids.len() == 1 => ids,
+            _ => {
+                return anthropic_error_response(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "configured reasoning end tag must map to one tokenizer token",
+                );
+            }
+        };
+        sampling_params.reasoning_budget = Some(rllm_core::request::ReasoningBudget {
+            start_token_id: start_ids[0],
+            end_token_id: end_ids[0],
+            max_tokens: *budget_tokens,
+        });
+    }
 
     let messages = match messages_for_chat_template(&chat_req) {
         Ok(messages) => messages,
@@ -621,7 +675,6 @@ pub(crate) async fn messages_handler(
         chat_req.tools.clone()
     };
     let response_tool_choice = chat_req.tool_choice.clone();
-    let reasoning_parser = state.reasoning_parser().cloned();
     let model = req.model.clone();
 
     if req.stream.unwrap_or(false) {
@@ -832,12 +885,12 @@ fn stream_messages_response(
                         if let Some(name) = function.name {
                             yield Ok(sse_event(
                                 "content_block_start",
-                                &serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":delta.id,"name":name,"input":{}}}),
+                                &serde_json::json!({"type":"content_block_start","index":delta.index,"content_block":{"type":"tool_use","id":delta.id,"name":name,"input":{}}}),
                             ));
                         }
                         yield Ok(sse_event(
                             "content_block_delta",
-                            &serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":function.arguments}}),
+                            &serde_json::json!({"type":"content_block_delta","index":delta.index,"delta":{"type":"input_json_delta","partial_json":function.arguments}}),
                         ));
                     }
                 }
@@ -885,11 +938,14 @@ fn stream_messages_response(
 
                     if arguments.started() {
                         stop_reason = "tool_use".into();
-                        yield Ok(sse_event(
-                            "content_block_stop",
-                            &serde_json::json!({"type":"content_block_stop","index":0}),
-                        ));
-                        blocks.index = 1;
+                        let emitted = arguments.emitted_call_count();
+                        for index in 0..emitted {
+                            yield Ok(sse_event(
+                                "content_block_stop",
+                                &serde_json::json!({"type":"content_block_stop","index":index}),
+                            ));
+                        }
+                        blocks.index = emitted;
                     }
                     let content = if arguments.started() && parsed.tool_calls.is_none() {
                         None
@@ -905,7 +961,7 @@ fn stream_messages_response(
                     if let Some(tool_calls) = parsed.tool_calls {
                         stop_reason = "tool_use".to_string();
                         for (i, call) in
-                            tool_calls.iter().skip(usize::from(arguments.started())).enumerate()
+                            tool_calls.iter().skip(arguments.emitted_call_count()).enumerate()
                         {
                             let index = i + blocks.index;
                             let input: serde_json::Value =
@@ -975,7 +1031,7 @@ fn sse_event<T: Serialize>(event: &'static str, data: &T) -> Event {
     Event::default().event(event).data(serialize_sse(data))
 }
 
-#[tracing::instrument(skip(state), name = "http_anthropic_count_tokens")]
+#[tracing::instrument(skip(state, req), name = "http_anthropic_count_tokens")]
 pub(crate) async fn count_tokens_handler(
     State(state): State<AppState>,
     Json(req): Json<CountTokensRequest>,
@@ -1100,6 +1156,29 @@ mod tests {
         assert_eq!(chat_req.messages[0].role, "user");
         assert_eq!(chat_req.messages[0].content.as_ref().unwrap().as_text(), "Hello");
         assert_eq!(chat_req.max_tokens, Some(100));
+    }
+
+    #[test]
+    fn validates_enabled_thinking_budget() {
+        let mut req = basic_request();
+        req.max_tokens = 2048;
+        req.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 1024 });
+        assert!(to_openai_chat_request(&req).is_ok());
+        req.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 2048 });
+        assert!(to_openai_chat_request(&req).unwrap_err().contains("less than max_tokens"));
+        req.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 100 });
+        assert!(to_openai_chat_request(&req).unwrap_err().contains("at least 1024"));
+    }
+
+    #[test]
+    fn maps_thinking_disabled_to_chat_template_kwarg() {
+        let mut req = basic_request();
+        req.thinking = Some(ThinkingConfig::Disabled);
+        let mapped = to_openai_chat_request(&req).unwrap();
+        assert_eq!(
+            mapped.chat_template_kwargs.unwrap().get("enable_thinking"),
+            Some(&serde_json::Value::Bool(false))
+        );
     }
 
     #[test]

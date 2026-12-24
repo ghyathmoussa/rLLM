@@ -82,6 +82,22 @@ pub const SUPPORTED_TARGET_MODULES: &[&str] =
 
 #[cfg(feature = "candle-backend")]
 impl LoadedLoraAdapter {
+    /// Copy adapter tensors to another device while preserving metadata.
+    pub fn to_device(&self, device: &candle_core::Device) -> Result<Self> {
+        let mut modules = HashMap::with_capacity(self.modules.len());
+        for (key, weights) in &self.modules {
+            modules.insert(
+                key.clone(),
+                LoraWeights {
+                    a: weights.a.to_device(device)?,
+                    b: weights.b.to_device(device)?,
+                    scale: weights.scale,
+                },
+            );
+        }
+        Ok(Self { config: self.config.clone(), modules })
+    }
+
     /// Loads a PEFT LoRA adapter from a directory containing
     /// `adapter_config.json` and `adapter_model.safetensors`.
     ///
@@ -123,6 +139,12 @@ impl LoadedLoraAdapter {
                     config_path.display()
                 ))
             })? as usize;
+        if rank == 0 {
+            return Err(candle_core::Error::Msg(format!(
+                "{}: LoRA rank `r` must be greater than zero",
+                config_path.display()
+            )));
+        }
         let target_modules: Vec<String> = parsed
             .get("target_modules")
             .and_then(serde_json::Value::as_array)
@@ -152,9 +174,19 @@ impl LoadedLoraAdapter {
             let tensor = crate::loader::load_non_i8_view(&view, device)?;
             let key = (layer_idx, module);
             if is_a {
-                a_by_key.insert(key, tensor);
+                if a_by_key.insert(key.clone(), tensor).is_some() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "adapter {adapter_id}: duplicate lora_A tensor for {}.{}",
+                        key.0, key.1
+                    )));
+                }
             } else {
-                b_by_key.insert(key, tensor);
+                if b_by_key.insert(key.clone(), tensor).is_some() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "adapter {adapter_id}: duplicate lora_B tensor for {}.{}",
+                        key.0, key.1
+                    )));
+                }
             }
         }
 
@@ -176,6 +208,16 @@ impl LoadedLoraAdapter {
                     key.0, key.1
                 )));
             };
+            if a.dims().len() != 2 || b.dims().len() != 2 || a.dim(0)? != rank || b.dim(1)? != rank
+            {
+                return Err(candle_core::Error::Msg(format!(
+                    "adapter {adapter_id}: {}.{} tensors must have shapes [r, in] and [out, r] with r={rank}; got {:?} and {:?}",
+                    key.0,
+                    key.1,
+                    a.dims(),
+                    b.dims()
+                )));
+            }
             modules.insert(key, LoraWeights { a, b, scale });
         }
         if !b_by_key.is_empty() {
@@ -183,6 +225,11 @@ impl LoadedLoraAdapter {
             return Err(candle_core::Error::Msg(format!(
                 "adapter {adapter_id}: lora_B with no matching lora_A: {}",
                 orphaned.join(", ")
+            )));
+        }
+        if modules.is_empty() {
+            return Err(candle_core::Error::Msg(format!(
+                "adapter {adapter_id}: no supported layer LoRA tensors found"
             )));
         }
 
@@ -231,35 +278,317 @@ fn parse_lora_tensor_name(name: &str) -> Option<(usize, String, bool)> {
 #[cfg(feature = "candle-backend")]
 #[derive(Debug, Clone, Default)]
 pub struct LoraBatchMeta {
-    adapter: Option<std::sync::Arc<LoadedLoraAdapter>>,
+    adapters: Vec<std::sync::Arc<LoadedLoraAdapter>>,
+    /// One adapter slot per flattened token row. `None` means the base
+    /// model for that token. When absent, slot 0 applies to every row.
+    token_slots: Option<Vec<Option<usize>>>,
 }
 
 #[cfg(feature = "candle-backend")]
 impl LoraBatchMeta {
     pub fn none() -> Self {
-        Self { adapter: None }
+        Self { adapters: Vec::new(), token_slots: None }
     }
 
     pub fn single(adapter: LoadedLoraAdapter) -> Self {
-        Self { adapter: Some(std::sync::Arc::new(adapter)) }
+        Self { adapters: vec![std::sync::Arc::new(adapter)], token_slots: None }
     }
 
     /// Like [`Self::single`], taking an already-shared adapter (avoids
     /// cloning tensors when the caller holds the adapter in a registry,
     /// e.g. `Worker`'s loaded-adapters map).
     pub fn single_shared(adapter: std::sync::Arc<LoadedLoraAdapter>) -> Self {
-        Self { adapter: Some(adapter) }
+        Self { adapters: vec![adapter], token_slots: None }
+    }
+
+    /// Build token-level routing for a flattened paged batch. `token_slots`
+    /// must contain one entry per row in the model input; each entry selects
+    /// an element of `adapters`, or `None` for the base model.
+    pub fn mixed(
+        adapters: Vec<std::sync::Arc<LoadedLoraAdapter>>,
+        token_slots: Vec<Option<usize>>,
+    ) -> Self {
+        Self { adapters, token_slots: Some(token_slots) }
     }
 
     /// The adapter's weights for a decoder layer's target module (e.g.
     /// layer 3's `"q_proj"`), or `None` if no adapter is active or it
     /// doesn't target this module at this layer.
     pub fn weights_for(&self, layer_idx: usize, target_module: &str) -> Option<&LoraWeights> {
-        self.adapter.as_ref().and_then(|a| a.modules.get(&(layer_idx, target_module.to_string())))
+        if self.token_slots.is_some() || self.adapters.len() != 1 {
+            return None;
+        }
+        self.adapters[0].modules.get(&(layer_idx, target_module.to_string()))
     }
 
     pub fn is_active(&self) -> bool {
-        self.adapter.is_some()
+        !self.adapters.is_empty()
+    }
+
+    /// Compute additive LoRA output for an input with flattened token rows.
+    /// Rows are grouped by adapter slot in the reference implementation;
+    /// this is correct for mixed batches and leaves room for SGMV/BGMV to
+    /// replace the per-row loop on CUDA.
+    pub fn delta_for(
+        &self,
+        x: &Tensor,
+        layer_idx: usize,
+        target_module: &str,
+    ) -> Result<Option<Tensor>> {
+        if self.adapters.is_empty() {
+            return Ok(None);
+        }
+        let dims = x.dims();
+        let Some(&in_features) = dims.last() else {
+            return Err(candle_core::Error::Msg(
+                "LoRA input must have at least one dimension".into(),
+            ));
+        };
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        let slots = self.token_slots.as_deref();
+        if let Some(slots) = slots {
+            if slots.len() != rows {
+                return Err(candle_core::Error::Msg(format!(
+                    "LoRA token routing has {} slots for {rows} input rows",
+                    slots.len()
+                )));
+            }
+        }
+        let first_weights = self
+            .adapters
+            .iter()
+            .find_map(|adapter| adapter.modules.get(&(layer_idx, target_module.to_string())));
+        let Some(first_weights) = first_weights else {
+            return Ok(None);
+        };
+        if first_weights.a.dim(1)? != in_features {
+            return Err(candle_core::Error::Msg(format!(
+                "LoRA input width {in_features} does not match {}.{} width {}",
+                layer_idx,
+                target_module,
+                first_weights.a.dim(1)?
+            )));
+        }
+        let out_features = first_weights.b.dim(0)?;
+        #[cfg(has_cuda)]
+        if matches!(x.device(), candle_core::Device::Cuda(_))
+            && x.dtype() == candle_core::DType::F16
+            && rows > 0
+        {
+            return self.cuda_delta_for(
+                x,
+                layer_idx,
+                target_module,
+                rows,
+                in_features,
+                out_features,
+            );
+        }
+        let flat = x.reshape((rows, in_features))?;
+        let mut deltas = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let slot = slots.map_or(Some(0), |s| s[row]);
+            let delta = match slot
+                .and_then(|slot| self.adapters.get(slot))
+                .and_then(|adapter| adapter.modules.get(&(layer_idx, target_module.to_string())))
+            {
+                Some(weights) => {
+                    if weights.a.dim(1)? != in_features || weights.b.dim(0)? != out_features {
+                        return Err(candle_core::Error::Msg(format!(
+                            "incompatible mixed LoRA shapes for {}.{}",
+                            layer_idx, target_module
+                        )));
+                    }
+                    weights.delta(&flat.narrow(0, row, 1)?)?
+                }
+                None => Tensor::zeros((1, out_features), x.dtype(), x.device())?,
+            };
+            deltas.push(delta);
+        }
+        let refs: Vec<&Tensor> = deltas.iter().collect();
+        Ok(Some(Tensor::cat(&refs, 0)?.reshape({
+            let mut shape = dims[..dims.len() - 1].to_vec();
+            shape.push(out_features);
+            shape
+        })?))
+    }
+
+    #[cfg(has_cuda)]
+    fn cuda_delta_for(
+        &self,
+        x: &Tensor,
+        layer_idx: usize,
+        target_module: &str,
+        rows: usize,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<Option<Tensor>> {
+        let slot_count = self.adapters.len();
+        let max_rank = self
+            .adapters
+            .iter()
+            .filter_map(|adapter| {
+                adapter
+                    .modules
+                    .get(&(layer_idx, target_module.to_string()))
+                    .map(|weights| weights.a.dims()[0])
+            })
+            .max()
+            .unwrap_or(0);
+        if max_rank == 0 {
+            return Ok(None);
+        }
+
+        let mut a_slots = Vec::with_capacity(slot_count);
+        let mut b_slots = Vec::with_capacity(slot_count);
+        for adapter in &self.adapters {
+            let weights = adapter.modules.get(&(layer_idx, target_module.to_string()));
+            let (a, b) = if let Some(weights) = weights {
+                let rank = weights.a.dim(0)?;
+                let a = weights.a.to_device(x.device())?.to_dtype(candle_core::DType::F16)?;
+                let b = (weights.b.to_device(x.device())?.to_dtype(candle_core::DType::F16)?
+                    * weights.scale)?;
+                let a_pad = Tensor::zeros(
+                    (max_rank - rank, in_features),
+                    candle_core::DType::F16,
+                    x.device(),
+                )?;
+                let b_pad = Tensor::zeros(
+                    (out_features, max_rank - rank),
+                    candle_core::DType::F16,
+                    x.device(),
+                )?;
+                (Tensor::cat(&[&a, &a_pad], 0)?, Tensor::cat(&[&b, &b_pad], 1)?)
+            } else {
+                (
+                    Tensor::zeros((max_rank, in_features), candle_core::DType::F16, x.device())?,
+                    Tensor::zeros((out_features, max_rank), candle_core::DType::F16, x.device())?,
+                )
+            };
+            a_slots.push(a.reshape((1, max_rank, in_features))?);
+            b_slots.push(b.reshape((1, out_features, max_rank))?);
+        }
+        let a_refs: Vec<&Tensor> = a_slots.iter().collect();
+        let b_refs: Vec<&Tensor> = b_slots.iter().collect();
+        let packed_a = Tensor::cat(&a_refs, 0)?.flatten_all()?;
+        let packed_b = Tensor::cat(&b_refs, 0)?.flatten_all()?;
+        let packed = Tensor::cat(&[&packed_a, &packed_b], 0)?.contiguous()?;
+        let slots =
+            self.token_slots.as_ref().map_or_else(|| vec![Some(0); rows], |slots| slots.clone());
+        if slots.len() != rows {
+            return Err(candle_core::Error::Msg(format!(
+                "LoRA token routing has {} slots for {rows} input rows",
+                slots.len()
+            )));
+        }
+        let slots: Vec<u32> = slots
+            .into_iter()
+            .map(|slot| match slot {
+                Some(slot) if slot < slot_count => u32::try_from(slot)
+                    .map_err(|_| candle_core::Error::Msg("LoRA slot id exceeds u32".into())),
+                Some(slot) => Err(candle_core::Error::Msg(format!("invalid LoRA slot {slot}"))),
+                None => Ok(u32::MAX),
+            })
+            .collect::<Result<_>>()?;
+        let slot_tensor = Tensor::from_vec(slots, rows, x.device())?;
+        let x_flat = x.reshape((rows, in_features))?.contiguous()?;
+        let op = LoraCudaSgmv { rows, in_features, out_features, rank: max_rank, slot_count };
+        let delta = x_flat.apply_op3_no_bwd(&packed, &slot_tensor, &op)?;
+        let mut shape = x.dims()[..x.dims().len() - 1].to_vec();
+        shape.push(out_features);
+        Ok(Some(delta.reshape(shape)?))
+    }
+}
+
+#[cfg(has_cuda)]
+struct LoraCudaSgmv {
+    rows: usize,
+    in_features: usize,
+    out_features: usize,
+    rank: usize,
+    slot_count: usize,
+}
+
+#[cfg(has_cuda)]
+impl candle_core::CustomOp3 for LoraCudaSgmv {
+    fn name(&self) -> &'static str {
+        "rllm-lora-sgmv-bgmv"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _x: &candle_core::CpuStorage,
+        _xl: &candle_core::Layout,
+        _packed: &candle_core::CpuStorage,
+        _pl: &candle_core::Layout,
+        _slots: &candle_core::CpuStorage,
+        _sl: &candle_core::Layout,
+    ) -> Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        Err(candle_core::Error::Msg("LoRA CUDA op was dispatched on CPU".into()))
+    }
+
+    fn cuda_fwd(
+        &self,
+        x: &candle_core::CudaStorage,
+        xl: &candle_core::Layout,
+        packed: &candle_core::CudaStorage,
+        pl: &candle_core::Layout,
+        slots: &candle_core::CudaStorage,
+        sl: &candle_core::Layout,
+    ) -> Result<(candle_core::CudaStorage, candle_core::Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+        if !xl.is_contiguous() || !pl.is_contiguous() || !sl.is_contiguous() {
+            return Err(candle_core::Error::Msg("LoRA CUDA inputs must be contiguous".into()));
+        }
+        let device = x.device.clone();
+        let stream = device.cuda_stream();
+        let x_slice = x.as_cuda_slice::<half::f16>()?;
+        let x_slice = x_slice.slice(xl.start_offset()..xl.start_offset() + xl.shape().elem_count());
+        let packed_slice = packed.as_cuda_slice::<half::f16>()?;
+        let packed_slice =
+            packed_slice.slice(pl.start_offset()..pl.start_offset() + pl.shape().elem_count());
+        let slots_slice = slots.as_cuda_slice::<u32>()?;
+        let slots_slice =
+            slots_slice.slice(sl.start_offset()..sl.start_offset() + sl.shape().elem_count());
+        let mut z = unsafe { device.alloc::<half::f16>(self.rows * self.rank)? };
+        let mut output = unsafe { device.alloc::<half::f16>(self.rows * self.out_features)? };
+        let (x_ptr, _gx) = x_slice.device_ptr(&stream);
+        let (packed_ptr, _gp) = packed_slice.device_ptr(&stream);
+        let (slots_ptr, _gs) = slots_slice.device_ptr(&stream);
+        let (z_ptr, _gz) = z.device_ptr_mut(&stream);
+        let (out_ptr, _go) = output.device_ptr_mut(&stream);
+        let cu_stream = stream.cu_stream() as usize;
+        let a_len = self.slot_count * self.rank * self.in_features;
+        let a_ptr = packed_ptr as *const u16;
+        let b_ptr = (packed_ptr as *const u16).wrapping_add(a_len);
+        unsafe {
+            rllm_kernels::cuda::lora_shrink_f16(
+                x_ptr as *const u16,
+                a_ptr,
+                slots_ptr,
+                z_ptr as *mut u16,
+                self.rows as i64,
+                self.in_features as i64,
+                self.rank as i64,
+                cu_stream,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            rllm_kernels::cuda::lora_expand_f16(
+                z_ptr as *const u16,
+                b_ptr,
+                slots_ptr,
+                out_ptr as *mut u16,
+                self.rows as i64,
+                self.out_features as i64,
+                self.rank as i64,
+                cu_stream,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        }
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(output, device),
+            (self.rows, self.out_features).into(),
+        ))
     }
 }
 
@@ -411,6 +740,28 @@ mod tests {
         assert!(empty.weights_for(0, "q_proj").is_none());
     }
 
+    #[test]
+    fn mixed_token_slots_apply_the_selected_adapter_per_row() {
+        let mk = |id: &str, scale: f64| LoadedLoraAdapter {
+            config: LoraAdapterConfig {
+                adapter_id: id.into(),
+                path: String::new(),
+                rank: 1,
+                alpha: 1,
+                target_modules: vec!["q_proj".into()],
+            },
+            modules: HashMap::from([((0, "q_proj".into()), make_weights(1, 2, 1, scale))]),
+        };
+        let meta = LoraBatchMeta::mixed(
+            vec![std::sync::Arc::new(mk("a", 1.0)), std::sync::Arc::new(mk("b", 3.0))],
+            vec![Some(0), Some(1), None],
+        );
+        let x = Tensor::new(&[[1f32, 2.0], [1.0, 2.0], [1.0, 2.0]], &Device::Cpu).unwrap();
+        let delta = meta.delta_for(&x, 0, "q_proj").unwrap().unwrap().to_vec2::<f32>().unwrap();
+        assert!((delta[1][0] - 3.0 * delta[0][0]).abs() < 1e-5);
+        assert_eq!(delta[2][0], 0.0, "base-model row must have no LoRA delta");
+    }
+
     fn write_fake_adapter(
         dir: &std::path::Path,
         rank: usize,
@@ -553,6 +904,18 @@ mod tests {
 
         let result = LoadedLoraAdapter::load("broken", dir.path(), &Device::Cpu);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rank_zero_is_rejected_before_scaling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("adapter_config.json"),
+            r#"{"r":0,"lora_alpha":8,"target_modules":["q_proj"]}"#,
+        )
+        .unwrap();
+        let result = LoadedLoraAdapter::load("zero-rank", dir.path(), &Device::Cpu);
+        assert!(result.unwrap_err().to_string().contains("rank `r` must be greater than zero"));
     }
 
     #[test]

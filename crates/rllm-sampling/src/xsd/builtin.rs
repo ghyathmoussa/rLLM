@@ -95,15 +95,31 @@ fn define_common(b: &mut EbnfBuilder) {
         return;
     }
     b.define("xs-digits", "[0-9]+");
-    b.define("xs-year", "\"-\"? ([1-9] [0-9]{3,} | \"0\" [0-9]{3})");
+    // XML Schema has no year zero.  The first branch covers years with five
+    // or more digits; the three alternatives cover 0001..0999.
+    b.define(
+        "xs-year",
+        "\"-\"? ([1-9] [0-9]{3,} | \"0\" ( [0-9]{2} [1-9] | [0-9] [1-9] [0-9] | [1-9] [0-9]{2} ))",
+    );
     b.define("xs-month", "\"0\" [1-9] | \"1\" [0-2]");
     b.define("xs-day", "\"0\" [1-9] | [12] [0-9] | \"3\" [01]");
+    // Keep full dates in the calendar-valid subset.  Leap day is omitted
+    // because checking Gregorian leap years would require a larger value
+    // grammar; omission remains safe (it cannot admit an invalid date).
+    b.define(
+        "xs-date-month-day",
+        "(\"0\" [13578] | \"1\" [02]) \"-\" xs-day | (\"0\" [469] | \"1\" [1]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [0]) | \"02-\" (\"0\" [1-9] | [12] [0-8])",
+    );
     b.define("xs-hour", "[01] [0-9] | \"2\" [0-3]");
     b.define("xs-minute", "[0-5] [0-9]");
     b.define("xs-second", "[0-5] [0-9] (\".\" [0-9]+)?");
     b.define("xs-tz", "\"Z\" | [+\\-] ((\"0\" [0-9] | \"1\" [0-3]) \":\" [0-5] [0-9] | \"14:00\")");
     b.define("xs-time-body", "xs-hour \":\" xs-minute \":\" xs-second");
-    b.define("xs-date-body", "xs-year \"-\" xs-month \"-\" xs-day");
+    b.define("xs-date-body", "xs-year \"-\" xs-date-month-day");
+    b.define(
+        "xs-gmonth-day",
+        "(\"0\" [13578] | \"1\" [02]) \"-\" xs-day | (\"0\" [469] | \"1\" [1]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [0]) | \"02-\" (\"0\" [1-9] | [12] [0-9])",
+    );
     b.define(
         "xs-ncname",
         "[A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD] [A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040\\-]*",
@@ -181,7 +197,7 @@ pub fn builtin_rule(b: &mut EbnfBuilder, name: &str, ctx: Ctx) -> Option<String>
         "date" => ("xs-date".into(), "xs-date-body xs-tz?".into()),
         "gYearMonth" => ("xs-gyearmonth".into(), "xs-year \"-\" xs-month xs-tz?".into()),
         "gYear" => ("xs-gyear".into(), "xs-year xs-tz?".into()),
-        "gMonthDay" => ("xs-gmonthday".into(), "\"--\" xs-month \"-\" xs-day xs-tz?".into()),
+        "gMonthDay" => ("xs-gmonthday".into(), "\"--\" xs-gmonth-day xs-tz?".into()),
         "gDay" => ("xs-gday".into(), "\"---\" xs-day xs-tz?".into()),
         "gMonth" => ("xs-gmonth".into(), "\"--\" xs-month xs-tz?".into()),
         "hexBinary" => ("xs-hexbinary".into(), "([0-9a-fA-F]{2})*".into()),

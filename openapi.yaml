@@ -1050,6 +1050,7 @@ components:
             budget_tokens:
               type: integer
               minimum: 1024
+              description: Requires max_tokens to be greater than this value and a configured tagged reasoning parser (qwen3, qwq, deepseek_r1, or mistral).
         - type: object
           required: [type]
           properties:
