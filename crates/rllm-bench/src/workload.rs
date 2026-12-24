@@ -124,6 +124,7 @@ impl SyntheticWorkload {
                 priority: 0,
                 stream: false,
                 cache_salt: None,
+                lora_adapter_id: None,
             });
         }
 

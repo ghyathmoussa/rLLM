@@ -90,6 +90,13 @@ message ChatCompletionRequest {
   repeated ChatCompletionTool tools = 13;
   optional ToolChoice tool_choice = 14;
   optional bool parallel_tool_calls = 15;
+  // JSON-encoded `structured_outputs` object (same shape as the HTTP API).
+  optional string structured_outputs_json = 16;
+  // JSON-encoded OpenAI `response_format` object.
+  optional string response_format_json = 17;
+  // JSON-encoded object merged into the chat template's Jinja context
+  // (e.g. {"enable_thinking": false}).
+  optional string chat_template_kwargs_json = 18;
 }
 
 message ChatCompletionResponse {
@@ -112,6 +119,7 @@ message ChatResponseMessage {
   string role = 1;
   optional string content = 2;
   repeated ToolCall tool_calls = 3;
+  optional string reasoning_content = 4;
 }
 
 message ChatCompletionChunk {
@@ -145,6 +153,7 @@ message ChunkDelta {
   optional string role = 1;
   optional string content = 2;
   repeated ToolCallDelta tool_calls = 3;
+  optional string reasoning_content = 4;
 }
 
 message CompletionRequest {
@@ -159,6 +168,10 @@ message CompletionRequest {
   optional float presence_penalty = 9;
   optional float frequency_penalty = 10;
   optional uint64 seed = 11;
+  // JSON-encoded `structured_outputs` object (same shape as the HTTP API).
+  optional string structured_outputs_json = 12;
+  // JSON-encoded OpenAI `response_format` object.
+  optional string response_format_json = 13;
 }
 
 message CompletionResponse {

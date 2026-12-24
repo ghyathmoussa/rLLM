@@ -36,6 +36,7 @@ default = []
 cuda = ["rllm-server/cuda", "rllm-model/cuda"]
 candle-backend = ["rllm-server/candle-backend", "rllm-model/candle-backend"]
 structured-outputs = ["rllm-server/structured-outputs"]
+guidance = ["rllm-server/guidance"]
 otel = ["dep:rllm-metrics", "rllm-metrics/otel"]
 
 [[example]]
@@ -67,7 +68,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.85"
@@ -82,7 +83,10 @@ thiserror = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: JSON Schema property order is significant for constrained
+# decoding (XGrammar emits properties in schema order), and llguidance enables
+# it anyway, so keep behaviour independent of build features.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -106,6 +110,8 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls", "ureq"] }
 safetensors = "0.6"
 minijinja = { version = "2", features = ["json"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 
 # Candle tensor framework
 candle-core = "0.9"
@@ -161,6 +167,10 @@ libc = "0.2"
 
 # Structured decoding
 xgrammar = { version = "0.5.0", default-features = false }
+roxmltree = "0.21"
+llguidance = { version = "1.9", default-features = false, features = ["lark", "rayon", "ahash"] }
+toktrie_hf_tokenizers = "1.9"
+regex-syntax = "0.8"
 dlpark = "0.6.0"
 
 # Hashing
@@ -169,18 +179,18 @@ ciborium = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Internal crates
-rllm-core = { path = "crates/rllm-core", version = "0.1.5" }
-rllm-quant = { path = "crates/rllm-quant", version = "0.1.5", default-features = false }
-rllm-tokenizer = { path = "crates/rllm-tokenizer", version = "0.1.5" }
-rllm-model = { path = "crates/rllm-model", version = "0.1.5" }
-rllm-kernels = { path = "crates/rllm-kernels", version = "0.1.5" }
-rllm-tensor = { path = "crates/rllm-tensor", version = "0.1.5" }
-rllm-cache = { path = "crates/rllm-cache", version = "0.1.5" }
-rllm-scheduler = { path = "crates/rllm-scheduler", version = "0.1.5" }
-rllm-sampling = { path = "crates/rllm-sampling", version = "0.1.5" }
-rllm-worker = { path = "crates/rllm-worker", version = "0.1.5" }
-rllm-executor = { path = "crates/rllm-executor", version = "0.1.5" }
-rllm-engine = { path = "crates/rllm-engine", version = "0.1.5" }
-rllm-server = { path = "crates/rllm-server", version = "0.1.5" }
-rllm-bench = { path = "crates/rllm-bench", version = "0.1.5" }
-rllm-metrics = { path = "crates/rllm-metrics", version = "0.1.5" }
+rllm-core = { path = "crates/rllm-core", version = "1.5.0" }
+rllm-quant = { path = "crates/rllm-quant", version = "1.5.0", default-features = false }
+rllm-tokenizer = { path = "crates/rllm-tokenizer", version = "1.5.0" }
+rllm-model = { path = "crates/rllm-model", version = "1.5.0" }
+rllm-kernels = { path = "crates/rllm-kernels", version = "1.5.0" }
+rllm-tensor = { path = "crates/rllm-tensor", version = "1.5.0" }
+rllm-cache = { path = "crates/rllm-cache", version = "1.5.0" }
+rllm-scheduler = { path = "crates/rllm-scheduler", version = "1.5.0" }
+rllm-sampling = { path = "crates/rllm-sampling", version = "1.5.0" }
+rllm-worker = { path = "crates/rllm-worker", version = "1.5.0" }
+rllm-executor = { path = "crates/rllm-executor", version = "1.5.0" }
+rllm-engine = { path = "crates/rllm-engine", version = "1.5.0" }
+rllm-server = { path = "crates/rllm-server", version = "1.5.0" }
+rllm-bench = { path = "crates/rllm-bench", version = "1.5.0" }
+rllm-metrics = { path = "crates/rllm-metrics", version = "1.5.0" }

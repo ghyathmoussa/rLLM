@@ -9,8 +9,12 @@ pub struct SchedulerOutput {
     pub scheduled_new: Vec<RequestId>,
     /// Requests scheduled with prefix cache hits.
     pub scheduled_cached: Vec<RequestId>,
-    /// Requests continuing from a previous step (decode).
+    /// Requests continuing from a previous step (decode, or the next prompt
+    /// chunk when listed in `continuing_prefill`).
     pub scheduled_running: Vec<RequestId>,
+    /// Subset of `scheduled_running` that is still prefilling its prompt
+    /// (chunked prefill continuation), not decoding.
+    pub continuing_prefill: Vec<RequestId>,
     /// Number of tokens scheduled per request this step.
     pub num_scheduled_tokens: HashMap<RequestId, usize>,
     /// Per-request block tables (logical block IDs).
@@ -31,6 +35,7 @@ impl SchedulerOutput {
             scheduled_new: Vec::new(),
             scheduled_cached: Vec::new(),
             scheduled_running: Vec::new(),
+            continuing_prefill: Vec::new(),
             num_scheduled_tokens: HashMap::new(),
             block_tables: HashMap::new(),
             token_budget_used: 0,

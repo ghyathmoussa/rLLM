@@ -24,6 +24,9 @@ cudarc = { workspace = true, optional = true }
 
 [dev-dependencies]
 rllm-core.workspace = true
+tempfile = "3"
+safetensors.workspace = true
+serde_json.workspace = true
 
 [features]
 default = ["candle-backend"]

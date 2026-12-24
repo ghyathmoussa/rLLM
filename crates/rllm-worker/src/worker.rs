@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use rllm_cache::spec::{KVCacheConfig, KVCacheSpec};
-use rllm_core::config::ModelConfig;
+use rllm_core::{config::ModelConfig, ids::RequestId};
 use rllm_kernels::cache_ops::GpuKVCache;
 #[cfg(feature = "candle-backend")]
 use rllm_model::ModelRunner as CandleModelRunner;
@@ -32,6 +34,14 @@ pub struct Worker {
     gpu_kv_cache: Option<GpuKVCache>,
     /// CUDA graph replay/capture manager.
     pub cuda_graphs: crate::model_runner::CudaGraphCapture,
+    /// Loaded LoRA adapters, by adapter id. CPU-held; see
+    /// `load_lora_adapter`/`unload_lora_adapter`.
+    #[cfg(feature = "candle-backend")]
+    lora_adapters: HashMap<String, std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>>,
+    /// Per-request LoRA adapter assignment, set by the executor before
+    /// calling `execute_model_step`/`forward_paged_batch`.
+    request_lora: HashMap<RequestId, String>,
+    max_lora_rank: Option<usize>,
 }
 
 impl Worker {
@@ -49,7 +59,120 @@ impl Worker {
             candle_model: None,
             gpu_kv_cache: None,
             cuda_graphs: crate::model_runner::CudaGraphCapture::new(),
+            #[cfg(feature = "candle-backend")]
+            lora_adapters: HashMap::new(),
+            request_lora: HashMap::new(),
+            max_lora_rank: None,
         }
+    }
+
+    pub fn set_max_lora_rank(&mut self, rank: usize) {
+        self.max_lora_rank = Some(rank);
+    }
+    pub fn requires_per_request_forward(&self) -> bool {
+        self.max_lora_rank.is_some() || !self.request_lora.is_empty()
+    }
+    /// Loads a PEFT LoRA adapter from `dir` (containing `adapter_config.json`
+    /// and `adapter_model.safetensors`) and registers it under `adapter_id`,
+    /// rejecting duplicate names.
+    #[cfg(feature = "candle-backend")]
+    pub fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
+        let device = self
+            .candle_model
+            .as_ref()
+            .map(|m| m.device().clone())
+            .unwrap_or_else(|| candle_core::Device::Cpu);
+        let adapter = rllm_model::lora::LoadedLoraAdapter::load(adapter_id, dir, &device)?;
+        anyhow::ensure!(!self.lora_adapters.contains_key(adapter_id), "duplicate adapter");
+        anyhow::ensure!(
+            adapter.config.rank <= self.max_lora_rank.unwrap_or(usize::MAX),
+            "adapter rank exceeds maximum"
+        );
+        let cfg = self.model_config();
+        anyhow::ensure!(
+            matches!(
+                cfg.architecture.as_str(),
+                "LlamaForCausalLM"
+                    | "MistralForCausalLM"
+                    | "Qwen2ForCausalLM"
+                    | "Qwen3ForCausalLM"
+                    | "llama"
+                    | "mistral"
+                    | "qwen2"
+                    | "qwen3"
+            ),
+            "LoRA is unsupported for {}",
+            cfg.architecture
+        );
+        let rank = adapter.config.rank;
+        anyhow::ensure!(rank > 0 && !adapter.modules.is_empty(), "empty or rank-zero adapter");
+        let hidden = cfg.hidden_size;
+        let q = cfg.num_attention_heads * cfg.head_dim;
+        for ((layer, name), weights) in &adapter.modules {
+            let (input, output) = match name.as_str() {
+                "q_proj" => (hidden, q),
+                "k_proj" | "v_proj" => (hidden, cfg.num_kv_heads * cfg.head_dim),
+                "o_proj" => (q, hidden),
+                "gate_proj" | "up_proj" => (hidden, cfg.intermediate_size),
+                "down_proj" => (cfg.intermediate_size, hidden),
+                _ => anyhow::bail!("unsupported projection {name}"),
+            };
+            anyhow::ensure!(
+                *layer < cfg.num_layers
+                    && weights.a.dims() == [rank, input]
+                    && weights.b.dims() == [output, rank],
+                "incompatible adapter weights for layer {layer} {name}"
+            );
+        }
+        self.lora_adapters.insert(adapter_id.to_string(), std::sync::Arc::new(adapter));
+        Ok(())
+    }
+
+    /// Unregisters a loaded LoRA adapter. In-use adapters cannot be removed.
+    #[cfg(feature = "candle-backend")]
+    pub fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
+        !self.request_lora.values().any(|id| id == adapter_id)
+            && self.lora_adapters.remove(adapter_id).is_some()
+    }
+
+    /// Lists the ids of all currently loaded LoRA adapters.
+    #[cfg(feature = "candle-backend")]
+    pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        self.lora_adapters.keys().cloned().collect()
+    }
+
+    /// Assigns a request to serve with a specific LoRA adapter's weights on
+    /// every subsequent `execute_model_step`/`forward_paged_batch` call,
+    /// until the request is removed. The adapter must already be loaded via
+    /// `load_lora_adapter`; an unknown id is rejected rather than silently
+    /// falling back to the base model, since serving the wrong weights for
+    /// a request is a correctness bug, not a degraded-but-safe fallback.
+    pub fn set_request_lora_adapter(
+        &mut self,
+        request_id: RequestId,
+        adapter_id: String,
+    ) -> Result<()> {
+        #[cfg(feature = "candle-backend")]
+        if !self.lora_adapters.contains_key(&adapter_id) {
+            anyhow::bail!("LoRA adapter {adapter_id:?} is not loaded");
+        }
+        self.request_lora.insert(request_id, adapter_id);
+        Ok(())
+    }
+
+    /// Removes a request's LoRA adapter assignment, if any (the request
+    /// will be served with the base model from then on).
+    pub fn clear_request_lora_adapter(&mut self, request_id: &RequestId) {
+        self.request_lora.remove(request_id);
+    }
+
+    #[cfg(feature = "candle-backend")]
+    fn lora_batch_meta_for(
+        &self,
+        request_id: &RequestId,
+    ) -> Option<std::sync::Arc<rllm_model::lora::LoadedLoraAdapter>> {
+        let adapter_id = self.request_lora.get(request_id)?;
+        self.lora_adapters.get(adapter_id).cloned()
     }
 
     /// Initialize the CUDA device for this worker.
@@ -178,6 +301,9 @@ impl Worker {
         let Some(model) = &self.candle_model else {
             return Ok(None);
         };
+        let lora_adapter = self.lora_batch_meta_for(request_id);
+        let lora_meta =
+            lora_adapter.map(rllm_model::lora::LoraBatchMeta::single_shared).unwrap_or_default();
         let kv_cache = self
             .model_runner
             .get_kv_cache_mut(request_id)
@@ -185,7 +311,7 @@ impl Worker {
         let device = model.device();
         let input_ids =
             candle_core::Tensor::new(input_tokens, device)?.reshape((1, input_tokens.len()))?;
-        let logits = model.forward(&input_ids, positions, kv_cache)?;
+        let logits = model.forward(&input_ids, positions, kv_cache, Some(&lora_meta))?;
         Ok(Some(logits))
     }
 
@@ -406,7 +532,7 @@ impl Worker {
         attn_meta.slot_mapping = slot_mapping;
 
         // 3. Run forward pass
-        let _logits = self.forward_paged_batch(&input_ids, &positions, &attn_meta)?;
+        let _logits = self.forward_paged_batch(&input_ids, &positions, &attn_meta, None)?;
         Ok(())
     }
 
@@ -521,12 +647,21 @@ impl Worker {
     /// This is the high-performance path: all requests in the batch share a
     /// single kernel launch through `model.forward_paged()`, with K/V data
     /// scatter-written to and read from the block-addressed `GpuKVCache`.
+    ///
+    /// `lora` applies the same adapter (or none) to every sequence in the
+    /// batch. Mixing *different* adapters within one batched paged call
+    /// needs per-token slot routing (SGMV/BGMV), which is CUDA-kernel work
+    /// out of scope for the CPU-reference pass — see docs/multi-lora.md.
+    /// The caller (`uniproc.rs`) currently always passes `None` here since
+    /// this path requires CUDA (`RLLM_PAGED_ATTENTION=1`) to even run; it
+    /// is unreachable in the CPU-only testing this was verified under.
     #[cfg(feature = "candle-backend")]
     pub fn forward_paged_batch(
         &self,
         input_ids: &candle_core::Tensor,
         positions: &[usize],
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&rllm_model::lora::LoraBatchMeta>,
     ) -> Result<candle_core::Tensor> {
         let gpu_cache = self
             .gpu_kv_cache
@@ -535,7 +670,103 @@ impl Worker {
         let model =
             self.candle_model.as_ref().ok_or_else(|| anyhow::anyhow!("model not loaded"))?;
 
-        let logits = model.forward_paged(input_ids, positions, gpu_cache, attn_meta)?;
+        let logits = model.forward_paged(input_ids, positions, gpu_cache, attn_meta, lora)?;
         Ok(logits)
+    }
+}
+
+#[cfg(all(test, feature = "candle-backend"))]
+mod tests {
+    use super::*;
+
+    fn toy_config() -> ModelConfig {
+        ModelConfig {
+            model_id: "test".into(),
+            architecture: "LlamaForCausalLM".into(),
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_layers: 1,
+            num_attention_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            max_model_len: 32,
+            rope_theta: 10000.0,
+            rope_scaling: None,
+            dtype: rllm_core::dtype::DType::F32,
+            quantization: None,
+            tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
+        }
+    }
+
+    fn write_fake_adapter(dir: &std::path::Path) {
+        use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+
+        std::fs::write(
+            dir.join("adapter_config.json"),
+            serde_json::to_string(&serde_json::json!({
+                "r": 2,
+                "lora_alpha": 4,
+                "target_modules": ["q_proj"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let a_data: Vec<f32> = vec![0.0; 2 * 8];
+        let b_data: Vec<f32> = vec![0.0; 8 * 2];
+        let a_bytes: Vec<u8> = a_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a_view = TensorView::new(Dtype::F32, vec![2, 8], &a_bytes).unwrap();
+        let b_view = TensorView::new(Dtype::F32, vec![8, 2], &b_bytes).unwrap();
+        let metadata: Option<std::collections::HashMap<String, String>> = None;
+        serialize_to_file(
+            vec![
+                (
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    a_view,
+                ),
+                (
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    b_view,
+                ),
+            ],
+            metadata,
+            &dir.join("adapter_model.safetensors"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn load_unload_and_assign_lora_adapter() {
+        let mut worker = Worker::new(0, toy_config(), Device::cpu(), 16);
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_adapter(dir.path());
+
+        worker.load_lora_adapter("adapter-a", dir.path()).unwrap();
+        assert_eq!(worker.loaded_lora_adapter_ids(), vec!["adapter-a".to_string()]);
+
+        let request_id = rllm_core::ids::RequestId::new();
+        worker.set_request_lora_adapter(request_id, "adapter-a".to_string()).unwrap();
+        assert_eq!(
+            worker.lora_batch_meta_for(&request_id).map(|a| a.config.adapter_id.clone()),
+            Some("adapter-a".to_string())
+        );
+
+        assert!(!worker.unload_lora_adapter("adapter-a"));
+        worker.clear_request_lora_adapter(&request_id);
+        assert!(worker.lora_batch_meta_for(&request_id).is_none());
+
+        assert!(worker.unload_lora_adapter("adapter-a"));
+        assert!(worker.loaded_lora_adapter_ids().is_empty());
+        assert!(!worker.unload_lora_adapter("adapter-a"), "already unloaded");
+    }
+
+    #[test]
+    fn assigning_an_unknown_adapter_is_rejected() {
+        let mut worker = Worker::new(0, toy_config(), Device::cpu(), 16);
+        let request_id = rllm_core::ids::RequestId::new();
+        let result = worker.set_request_lora_adapter(request_id, "does-not-exist".to_string());
+        assert!(result.is_err());
     }
 }

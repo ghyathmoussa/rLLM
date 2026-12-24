@@ -202,8 +202,9 @@ impl ModelRunner {
         input_ids: &candle_core::Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(candle_core::Tensor, candle_core::Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<candle_core::Tensor> {
-        self.model.forward(input_ids, positions, kv_cache)
+        self.model.forward(input_ids, positions, kv_cache, lora)
     }
 
     /// Paged forward pass using global GPU KV cache and PagedAttention kernels.
@@ -213,8 +214,9 @@ impl ModelRunner {
         positions: &[usize],
         gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<candle_core::Tensor> {
-        self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta)
+        self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta, lora)
     }
 }
 

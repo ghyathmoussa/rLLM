@@ -48,6 +48,9 @@ fn default_worker_device() -> rllm_tensor::Device {
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct ModelRuntime {
+    pub(crate) adapter: Option<String>,
+    lora_enabled: bool,
+    adapter_paths: Arc<std::collections::HashMap<String, String>>,
     pub(crate) engine: Arc<AsyncLLMEngine>,
     pub(crate) tokenizer: Arc<AsyncTokenizerPool>,
     model_dir: String,
@@ -78,6 +81,8 @@ pub struct AppState {
     request_timeout_secs: u64,
     /// Maximum messages allowed in chat completion request.
     max_input_messages: usize,
+    /// Reasoning-content parser, when `--reasoning-parser` is set.
+    reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
 }
 
 impl AppState {
@@ -93,6 +98,7 @@ impl AppState {
             max_concurrent_requests: 64,
             request_timeout_secs: 120,
             max_input_messages: 256,
+            reasoning_parser: None,
         }
     }
 
@@ -107,6 +113,7 @@ impl AppState {
         max_concurrent_requests: usize,
         request_timeout_secs: u64,
         max_input_messages: usize,
+        reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
     ) -> Self {
         Self {
             model_name,
@@ -118,6 +125,7 @@ impl AppState {
             max_concurrent_requests,
             request_timeout_secs,
             max_input_messages,
+            reasoning_parser,
         }
     }
 
@@ -125,6 +133,19 @@ impl AppState {
         &self.model_name
     }
 
+    pub(crate) fn resolve_model(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<ModelRuntime>, String> {
+        let Some(mut rt) = self.runtime() else { return Ok(None) };
+        if rt.lora_enabled && name != self.model_name && !name.is_empty() {
+            if !rt.engine.loaded_lora_adapter_ids().iter().any(|id| id == name) {
+                return Err(format!("Unknown model {name}"));
+            }
+            rt.adapter = Some(name.to_owned());
+        }
+        Ok(Some(rt))
+    }
     pub(crate) fn runtime(&self) -> Option<ModelRuntime> {
         self.runtime.clone()
     }
@@ -136,6 +157,92 @@ impl AppState {
     pub(crate) fn request_timeout_secs(&self) -> u64 {
         self.request_timeout_secs
     }
+
+    pub(crate) fn reasoning_parser(&self) -> Option<&Arc<dyn crate::reasoning::ReasoningParser>> {
+        self.reasoning_parser.as_ref()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AdapterSelection {
+    lora_name: String,
+    lora_path: Option<String>,
+}
+
+// Only operator-declared paths may be opened on behalf of HTTP clients.
+async fn load_adapter(
+    State(state): State<AppState>,
+    Json(req): Json<AdapterSelection>,
+) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    let Some(rt) = state.runtime() else { return StatusCode::SERVICE_UNAVAILABLE };
+    let Some(path) = rt.adapter_paths.get(&req.lora_name).cloned() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if req.lora_path.is_some_and(|p| p != path) {
+        return StatusCode::BAD_REQUEST;
+    }
+    match tokio::task::spawn_blocking(move || {
+        rt.engine.load_lora_adapter(&req.lora_name, std::path::Path::new(&path))
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::OK,
+        Ok(Err(_)) => StatusCode::CONFLICT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+async fn unload_adapter(
+    State(state): State<AppState>,
+    Json(req): Json<AdapterSelection>,
+) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    let Some(rt) = state.runtime() else { return StatusCode::SERVICE_UNAVAILABLE };
+    if !rt.adapter_paths.contains_key(&req.lora_name) {
+        return StatusCode::NOT_FOUND;
+    }
+    if rt.engine.unload_lora_adapter(&req.lora_name) {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    }
+}
+
+fn guided_request<T: serde::de::DeserializeOwned>(mut value: serde_json::Value) -> Result<T> {
+    let mut formats = serde_json::Map::new();
+    if let Some(obj) = value.as_object_mut() {
+        for (alias, key) in [
+            ("guided_json", "json"),
+            ("guided_regex", "regex"),
+            ("guided_choice", "choice"),
+            ("guided_grammar", "grammar"),
+        ] {
+            if let Some(mut v) = obj.remove(alias).filter(|v| !v.is_null()) {
+                if key == "json"
+                    && let Some(text) = v.as_str()
+                {
+                    v = serde_json::from_str(text)?;
+                }
+                formats.insert(key.to_owned(), v);
+            }
+        }
+        if !formats.is_empty() {
+            anyhow::ensure!(
+                formats.len() == 1 && obj.get("structured_outputs").is_none_or(|v| v.is_null()),
+                "provide one guided constraint or structured_outputs"
+            );
+            obj.insert("structured_outputs".into(), formats.into());
+        }
+    }
+    Ok(serde_json::from_value(value)?)
+}
+#[test]
+fn aliases_are_exclusive() {
+    let mut value = serde_json::json!({"model":"m","prompt":"p","guided_choice":["a","b"]});
+    let req = guided_request::<CompletionRequest>(value.clone()).unwrap();
+    assert_eq!(req.structured_outputs.unwrap().choice.unwrap().len(), 2);
+    value["guided_regex"] = ".*".into();
+    assert!(guided_request::<CompletionRequest>(value).is_err());
 }
 
 /// Build the router with all routes and middleware.
@@ -144,8 +251,12 @@ pub fn build_router(state: AppState) -> Router {
 
     let v1_router = Router::new()
         .route("/models", get(list_models_handler))
+        .route("/load_lora_adapter", post(load_adapter))
+        .route("/unload_lora_adapter", post(unload_adapter))
         .route("/chat/completions", post(chat_completions_handler))
         .route("/completions", post(completions_handler))
+        .route("/messages", post(crate::anthropic::messages_handler))
+        .route("/messages/count_tokens", post(crate::anthropic::count_tokens_handler))
         .layer(ConcurrencyLimitLayer::new(state.max_concurrent_requests))
         .route_layer(from_fn_with_state(state.clone(), auth::auth_middleware));
 
@@ -186,6 +297,29 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     rllm_metrics::describe_metrics();
 
     let runtime = build_runtime(&args).await?;
+    let reasoning_parser = args
+        .reasoning_parser
+        .as_deref()
+        .map(|name| {
+            crate::reasoning::parser_by_name(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown --reasoning-parser {name:?} (expected one of: {})",
+                    crate::reasoning::PARSER_NAMES.join(", ")
+                )
+            })
+        })
+        .transpose()?
+        .map(Arc::<dyn crate::reasoning::ReasoningParser>::from);
+    if let Some(name) = args.tool_call_parser.as_deref()
+        && crate::tool_parser::parser_by_name(name).is_none()
+    {
+        anyhow::bail!(
+            "unknown --tool-call-parser {name:?} (expected one of: {})",
+            crate::tool_parser::PARSER_NAMES.join(", ")
+        );
+    }
+    crate::set_tool_call_parser_name(args.tool_call_parser.clone());
+    crate::openai::set_enable_auto_tool_choice(args.enable_auto_tool_choice);
     let state = AppState::with_runtime(
         args.model.clone(),
         metrics_handle,
@@ -196,6 +330,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         args.max_concurrent_requests,
         args.request_timeout_secs,
         args.max_input_messages,
+        reasoning_parser,
     );
     let app = build_router(state.clone());
 
@@ -281,10 +416,10 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     if !stop_token_ids.contains(&eos_token_id) {
         stop_token_ids.insert(0, eos_token_id);
     }
-    #[cfg(feature = "structured-outputs")]
+    #[cfg(feature = "structured")]
     let tokenizer_backend =
-        tokenizer.backend_json().context("serializing tokenizer for XGrammar")?;
-    #[cfg(feature = "structured-outputs")]
+        tokenizer.backend_json().context("serializing tokenizer for structured outputs")?;
+    #[cfg(feature = "structured")]
     let tokenizer_vocab_size = tokenizer.vocab_size();
     let tokenizer = Arc::new(AsyncTokenizerPool::new(tokenizer, 4));
 
@@ -303,10 +438,16 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     let worker = Worker::new(0, model_config.clone(), worker_device.clone(), BLOCK_SIZE);
     let mut executor = UniProcExecutor::new(worker);
     executor.set_eos_token_id(eos_token_id);
-    #[cfg(feature = "structured-outputs")]
+    set_structured_outputs_backend(args.structured_outputs_backend);
+    #[cfg(feature = "structured")]
     executor
-        .configure_structured_outputs(&tokenizer_backend, tokenizer_vocab_size, &stop_token_ids)
-        .context("initializing XGrammar structured outputs")?;
+        .configure_structured_outputs(
+            args.structured_outputs_backend,
+            &tokenizer_backend,
+            tokenizer_vocab_size,
+            &stop_token_ids,
+        )
+        .context("initializing structured outputs")?;
     executor.worker_mut().initialize_rng_seed(0).context("initializing worker RNG")?;
     let num_gpu_blocks = executor
         .initialize(&[kv_config], args.gpu_memory_utilization)
@@ -318,9 +459,14 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     let quant_bits = model_config.quantization.as_ref().and_then(|q| q.bits);
     let kv_cache_dtype = format!("{:?}", cache_config.cache_dtype);
 
-    let scheduler =
+    let mut scheduler =
         Scheduler::new(scheduler_config, &cache_config, num_gpu_blocks, model_config.max_model_len);
 
+    anyhow::ensure!(args.max_loras > 0 && args.max_lora_rank > 0, "LoRA limits must be positive");
+    scheduler.set_max_loras(args.max_loras);
+    if args.enable_lora {
+        executor.worker_mut().set_max_lora_rank(args.max_lora_rank);
+    }
     let device = worker_device.to_string();
     let architecture = model_config.architecture.clone();
     let core = EngineCore::new(Box::new(executor), scheduler, eos_token_id)
@@ -336,7 +482,20 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         "real inference runtime initialized"
     );
 
+    let mut adapter_paths = std::collections::HashMap::new();
+    for spec in &args.lora_modules {
+        let (name, path) = spec.split_once('=').context("expected name=path for --lora-modules")?;
+        anyhow::ensure!(
+            !name.is_empty() && name != model_ref && !path.is_empty(),
+            "invalid adapter specification"
+        );
+        adapter_paths.insert(name.to_owned(), path.to_owned());
+        engine.load_lora_adapter(name, std::path::Path::new(path))?;
+    }
     Ok(ModelRuntime {
+        adapter: None,
+        lora_enabled: args.enable_lora,
+        adapter_paths: Arc::new(adapter_paths),
         engine,
         tokenizer,
         model_dir: model_dir.to_string_lossy().to_string(),
@@ -427,7 +586,7 @@ fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> CacheConfig {
         cpu_swap_bytes: 0,
         cache_dtype,
         num_gpu_blocks: num_cache_blocks(args, model_config.max_model_len),
-        enable_prefix_caching: args.enable_prefix_caching,
+        enable_prefix_caching: args.enable_prefix_caching && !args.enable_lora,
         prefix_hash_algorithm: PrefixHashAlgorithm::Sha256Cbor,
         sliding_window: None,
     }
@@ -595,21 +754,38 @@ async fn list_models_handler(State(state): State<AppState>) -> Json<ModelListRes
     let now = now_timestamp();
     Json(ModelListResponse {
         object: "list".to_string(),
-        data: vec![ModelInfo {
-            id: state.model_name.clone(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "rllm".to_string(),
-        }],
+        data: std::iter::once(state.model_name.clone())
+            .chain(
+                state.runtime().map(|rt| rt.engine.loaded_lora_adapter_ids()).unwrap_or_default(),
+            )
+            .map(|id| ModelInfo {
+                parent: (id != state.model_name).then(|| state.model_name.clone()),
+                id,
+                object: "model".to_string(),
+                created: now,
+                owned_by: "rllm".to_string(),
+            })
+            .collect(),
     })
 }
 
 #[tracing::instrument(skip(state), name = "http_chat_completions")]
 async fn chat_completions_handler(
     State(state): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let started = std::time::Instant::now();
+    let req = match guided_request::<ChatCompletionRequest>(req) {
+        Ok(req) => req,
+        Err(e) => {
+            return typed_error_response(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                &e.to_string(),
+                "invalid_request_error",
+                started,
+            );
+        }
+    };
     rllm_metrics::counter!("rllm_http_requests_total").increment(1);
 
     if let Err(error) =
@@ -632,33 +808,13 @@ async fn chat_completions_handler(
     }
 
     let request_sampling_params = chat_request_to_sampling_params(&req);
-    if let Err(error) = request_sampling_params.validate() {
+    if let Err(error) = validate_request_sampling_params(&request_sampling_params) {
         return typed_error_response(
             axum::http::StatusCode::BAD_REQUEST,
-            &format!("invalid sampling params: {error}"),
+            &error,
             "invalid_request_error",
             started,
         );
-    }
-    #[cfg(not(feature = "structured-outputs"))]
-    if request_sampling_params.structured_outputs.is_some() {
-        return typed_error_response(
-            axum::http::StatusCode::BAD_REQUEST,
-            "structured output support requires the structured-outputs build feature",
-            "invalid_request_error",
-            started,
-        );
-    }
-    #[cfg(feature = "structured-outputs")]
-    if let Some(params) = request_sampling_params.structured_outputs.as_ref() {
-        if let Err(error) = rllm_executor::validate_structured_output(params) {
-            return typed_error_response(
-                axum::http::StatusCode::BAD_REQUEST,
-                &format!("invalid structured output: {error}"),
-                "invalid_request_error",
-                started,
-            );
-        }
     }
 
     if req.messages.is_empty() {
@@ -680,8 +836,18 @@ async fn chat_completions_handler(
     }
 
     let is_stream = req.stream.unwrap_or(false);
-    let model = state.model_name.clone();
-    let Some(runtime) = state.runtime.clone() else {
+    let model = req.model.clone();
+    let Some(runtime) = (match state.resolve_model(&req.model) {
+        Ok(rt) => rt,
+        Err(e) => {
+            return typed_error_response(
+                axum::http::StatusCode::NOT_FOUND,
+                &e,
+                "model_not_found",
+                started,
+            );
+        }
+    }) else {
         if is_stream {
             return placeholder_chat_stream_response(model, started);
         }
@@ -723,12 +889,13 @@ async fn chat_completions_handler(
     };
     let prompt = match runtime
         .tokenizer
-        .render_chat_with_tools(
+        .render_chat_with_tools_and_kwargs(
             messages,
             tools,
             tool_choice,
             req.parallel_tool_calls.unwrap_or(true),
             true,
+            req.chat_template_kwargs.clone(),
         )
         .await
     {
@@ -769,8 +936,13 @@ async fn chat_completions_handler(
         } else {
             req.tools.clone()
         };
+    let response_tool_choice = req.tool_choice.clone();
+    let include_stream_usage =
+        req.stream_options.as_ref().is_some_and(|options| options.include_usage);
+    let reasoning_parser = state.reasoning_parser().cloned();
 
     if is_stream {
+        let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
         let inference_req = InferenceRequest {
             request_id: RequestId::new(),
             prompt: Some(prompt.clone()),
@@ -781,7 +953,9 @@ async fn chat_completions_handler(
             priority: 0,
             stream: true,
             cache_salt: None,
+            lora_adapter_id: runtime.adapter.clone(),
         };
+        let request_id = inference_req.request_id;
         let mut receiver = match runtime.engine.add_request_stream(inference_req) {
             Ok(rx) => rx,
             Err(e) => {
@@ -804,51 +978,103 @@ async fn chat_completions_handler(
                 model: model.clone(),
                 choices: vec![ChunkChoice {
                     index: 0,
-                    delta: ChunkDelta { role: Some("assistant".into()), content: None, tool_calls: None },
+                    delta: ChunkDelta {
+                        role: Some("assistant".into()),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    },
                     finish_reason: None,
                 }],
+                usage: None,
                 generation_time: None,
             };
-            yield Ok::<_, std::convert::Infallible>(
-                Event::default().data(serialize_sse(&role_chunk))
-            );
+            yield Ok::<_, std::convert::Infallible>(Event::default().data(serialize_sse(&role_chunk)));
 
             let elapsed_start = std::time::Instant::now();
-            let mut buffered_tool_token_ids = Vec::new();
+            let mut tool_text = String::new();
+            let mut arguments = crate::tool_parser::ArgumentStream::default();
+            let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
+            let mut reasoning_text_so_far = String::new();
             while let Some(output) = receiver.recv().await {
-                let mut chunk_text = String::new();
-                for completion in &output.outputs {
-                    if response_tools.is_some() {
-                        buffered_tool_token_ids.extend_from_slice(&completion.token_ids);
-                    } else if !completion.token_ids.is_empty()
-                        && let Ok(text) = runtime
-                            .tokenizer
-                            .decode(completion.token_ids.clone(), true)
-                            .await
-                    {
-                        chunk_text.push_str(&text);
-                    }
-                }
-
-                let engine_finish_reason = output
-                    .outputs
-                    .first()
-                    .and_then(|completion| completion.finish_reason)
-                    .map(finish_reason_to_openai);
-
+                let Ok(chunk_text) = decoder.push(&runtime, &output).await else {
+                    let _ = runtime.engine.abort_request(request_id);
+                    yield Ok(Event::default().data(r#"{"error":{"message":"decode failed"}}"#));
+                    return;
+                };
                 if response_tools.is_some() {
-                    if output.finished {
-                        let buffered_tool_text = runtime
-                            .tokenizer
-                            .decode(buffered_tool_token_ids.clone(), true)
-                            .await
-                            .unwrap_or_default();
-                        let parsed = parse_chat_output(&buffered_tool_text, response_tools.as_deref());
-                        let has_tool_calls = parsed.tool_calls.is_some();
+                    tool_text.push_str(&chunk_text);
+                    if let Some(delta) = arguments.update(
+                        &tool_text,
+                        response_tools.as_deref().unwrap_or_default(),
+                        crate::tool_call_parser_name(),
+                        response_tool_choice.as_ref(),
+                    ) {
                         let delta = ChunkDelta {
                             role: None,
-                            content: parsed.content,
-                            tool_calls: parsed.tool_calls.as_deref().map(tool_calls_to_deltas),
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: Some(vec![delta]),
+                        };
+                        yield Ok(Event::default().data(serialize_sse(&ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".into(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![ChunkChoice { index: 0, delta, finish_reason: None }],
+                            usage: None,
+                            generation_time: None,
+                        })));
+                    }
+                }
+                let finished = output.finished || decoder.matched.is_some();
+                if finished && !output.finished {
+                    let _ = runtime.engine.abort_request(request_id);
+                }
+                let engine_finish_reason =
+                    decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
+                        output
+                            .outputs
+                            .first()
+                            .and_then(|completion| completion.finish_reason)
+                            .map(finish_reason_to_openai)
+                    });
+
+                if response_tools.is_some() {
+                    if finished {
+                        let buffered_tool_text = std::mem::take(&mut tool_text);
+                        // Reasoning, if any, always precedes the tool call in
+                        // the model's output; strip it before tool parsing
+                        // sees the text, same as the non-streaming path.
+                        let (reasoning_content, tool_source) = match &reasoning_parser {
+                            Some(p) => {
+                                let parsed = p.parse(&buffered_tool_text);
+                                (parsed.reasoning_content, parsed.content.unwrap_or_default())
+                            }
+                            None => (None, buffered_tool_text),
+                        };
+                        let parsed = parse_chat_output_with_parser(
+                            &tool_source,
+                            response_tools.as_deref(),
+                            crate::tool_call_parser_name(),
+                            response_tool_choice.as_ref(),
+                        );
+                        let has_tool_calls = arguments.started() || parsed.tool_calls.is_some();
+                        let delta = ChunkDelta {
+                            role: None,
+                            content: if arguments.started() && parsed.tool_calls.is_none() {
+                                None
+                            } else {
+                                parsed.content
+                            },
+                            reasoning_content,
+                            tool_calls: parsed.tool_calls.as_deref().and_then(|calls| {
+                                let mut deltas = tool_calls_to_deltas(calls);
+                                if arguments.started() {
+                                    deltas.retain(|d| d.index != 0);
+                                }
+                                (!deltas.is_empty()).then_some(deltas)
+                            }),
                         };
                         let finish_reason = if has_tool_calls {
                             Some("tool_calls".to_string())
@@ -861,31 +1087,62 @@ async fn chat_completions_handler(
                             created,
                             model: model.clone(),
                             choices: vec![ChunkChoice { index: 0, delta, finish_reason }],
+                            usage: include_stream_usage.then_some(UsageInfo {
+                                prompt_tokens: output.usage.prompt_tokens,
+                                completion_tokens: output.usage.completion_tokens,
+                                total_tokens: output.usage.total_tokens,
+                            }),
                             generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
                         };
                         yield Ok(Event::default().data(serialize_sse(&content_chunk)));
                     }
                 } else if !chunk_text.is_empty() || engine_finish_reason.is_some() {
-                    let content_chunk = ChatCompletionChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: model.clone(),
-                        choices: vec![ChunkChoice {
-                            index: 0,
-                            delta: ChunkDelta {
+                    let delta = match &mut reasoning_state {
+                        Some(state) if !chunk_text.is_empty() => {
+                            reasoning_text_so_far.push_str(&chunk_text);
+                            let d = state.push(&chunk_text, &reasoning_text_so_far);
+                            ChunkDelta {
                                 role: None,
-                                content: Some(chunk_text),
+                                content: d.content,
+                                reasoning_content: d.reasoning_content,
                                 tool_calls: None,
-                            },
-                            finish_reason: engine_finish_reason,
-                        }],
-                        generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
+                            }
+                        }
+                        _ => ChunkDelta {
+                            role: None,
+                            content: (!chunk_text.is_empty()).then_some(chunk_text),
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
                     };
-                    yield Ok(Event::default().data(serialize_sse(&content_chunk)));
+                    if delta.content.is_some()
+                        || delta.reasoning_content.is_some()
+                        || engine_finish_reason.is_some()
+                    {
+                        let content_chunk = ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created,
+                            model: model.clone(),
+                            usage: (include_stream_usage && engine_finish_reason.is_some()).then_some(
+                                UsageInfo {
+                                    prompt_tokens: output.usage.prompt_tokens,
+                                    completion_tokens: output.usage.completion_tokens,
+                                    total_tokens: output.usage.total_tokens,
+                                },
+                            ),
+                            choices: vec![ChunkChoice {
+                                index: 0,
+                                delta,
+                                finish_reason: engine_finish_reason,
+                            }],
+                            generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
+                        };
+                        yield Ok(Event::default().data(serialize_sse(&content_chunk)));
+                    }
                 }
 
-                if output.finished {
+                if finished {
                     break;
                 }
             }
@@ -911,7 +1168,22 @@ async fn chat_completions_handler(
 
     match result {
         Ok(completion) => {
-            let parsed = parse_chat_output(&completion.text, response_tools.as_deref());
+            // Reasoning always precedes the answer/tool call in the model's
+            // output, so it is stripped out before tool-call parsing sees
+            // the text.
+            let (reasoning_content, tool_source) = match &reasoning_parser {
+                Some(p) => {
+                    let parsed = p.parse(&completion.text);
+                    (parsed.reasoning_content, parsed.content.unwrap_or_default())
+                }
+                None => (None, completion.text.clone()),
+            };
+            let parsed = parse_chat_output_with_parser(
+                &tool_source,
+                response_tools.as_deref(),
+                crate::tool_call_parser_name(),
+                response_tool_choice.as_ref(),
+            );
             let finish_reason = if parsed.tool_calls.is_some() {
                 "tool_calls".to_string()
             } else {
@@ -927,6 +1199,7 @@ async fn chat_completions_handler(
                     message: ChatResponseMessage {
                         role: "assistant".into(),
                         content: parsed.content,
+                        reasoning_content,
                         tool_calls: parsed.tool_calls,
                     },
                     finish_reason: Some(finish_reason),
@@ -952,9 +1225,20 @@ async fn chat_completions_handler(
 #[tracing::instrument(skip(state), name = "http_completions")]
 async fn completions_handler(
     State(state): State<AppState>,
-    Json(req): Json<CompletionRequest>,
+    Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let started = std::time::Instant::now();
+    let req = match guided_request::<CompletionRequest>(req) {
+        Ok(req) => req,
+        Err(e) => {
+            return typed_error_response(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                &e.to_string(),
+                "invalid_request_error",
+                started,
+            );
+        }
+    };
     rllm_metrics::counter!("rllm_http_requests_total").increment(1);
 
     if let Err(error) =
@@ -969,33 +1253,13 @@ async fn completions_handler(
     }
 
     let request_sampling_params = completion_request_to_sampling_params(&req);
-    if let Err(error) = request_sampling_params.validate() {
+    if let Err(error) = validate_request_sampling_params(&request_sampling_params) {
         return typed_error_response(
             axum::http::StatusCode::BAD_REQUEST,
-            &format!("invalid sampling params: {error}"),
+            &error,
             "invalid_request_error",
             started,
         );
-    }
-    #[cfg(not(feature = "structured-outputs"))]
-    if request_sampling_params.structured_outputs.is_some() {
-        return typed_error_response(
-            axum::http::StatusCode::BAD_REQUEST,
-            "structured output support requires the structured-outputs build feature",
-            "invalid_request_error",
-            started,
-        );
-    }
-    #[cfg(feature = "structured-outputs")]
-    if let Some(params) = request_sampling_params.structured_outputs.as_ref() {
-        if let Err(error) = rllm_executor::validate_structured_output(params) {
-            return typed_error_response(
-                axum::http::StatusCode::BAD_REQUEST,
-                &format!("invalid structured output: {error}"),
-                "invalid_request_error",
-                started,
-            );
-        }
     }
 
     if let PromptInput::Multiple(items) = &req.prompt {
@@ -1009,17 +1273,28 @@ async fn completions_handler(
         }
     }
 
-    let Some(runtime) = state.runtime.clone() else {
+    let Some(runtime) = (match state.resolve_model(&req.model) {
+        Ok(rt) => rt,
+        Err(e) => {
+            return typed_error_response(
+                axum::http::StatusCode::NOT_FOUND,
+                &e,
+                "model_not_found",
+                started,
+            );
+        }
+    }) else {
         return placeholder_completion_response(&state.model_name, started);
     };
 
+    let model = req.model.clone();
     match run_text_completion(runtime, req, Duration::from_secs(state.request_timeout_secs)).await {
         Ok(completion) => {
             let response = CompletionResponse {
                 id: generate_completion_id("cmpl"),
                 object: "text_completion".to_string(),
                 created: now_timestamp(),
-                model: state.model_name,
+                model,
                 choices: vec![CompletionChoice {
                     index: 0,
                     text: completion.text,
@@ -1043,7 +1318,67 @@ async fn completions_handler(
     }
 }
 
+/// Decode cumulative IDs so a byte-fallback token split across chunks
+/// cannot turn into a permanent replacement character in the output.
+pub(crate) struct StreamText {
+    ids: Vec<u32>,
+    stops: Vec<String>,
+    emitted: usize,
+    pub(crate) matched: Option<String>,
+}
+impl StreamText {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
+        Self { ids: vec![], stops, emitted: 0, matched: None }
+    }
+    pub(crate) async fn push(
+        &mut self,
+        rt: &ModelRuntime,
+        output: &rllm_core::output::RequestOutput,
+    ) -> Result<String> {
+        for c in &output.outputs {
+            self.ids.extend_from_slice(&c.token_ids);
+        }
+        let text = rt.tokenizer.decode(self.ids.clone(), true).await?;
+        Ok(self.delta(&text, output.finished))
+    }
+    fn delta(&mut self, text: &str, finished: bool) -> String {
+        let mut end = text.len();
+        if let Some((pos, stop)) = first_stop(text, &self.stops) {
+            self.matched = Some(stop.to_owned());
+            end = pos;
+        } else if !finished {
+            end = text.trim_end_matches('�').len();
+            let safe = end;
+            for stop in &self.stops {
+                for (i, _) in stop.char_indices().skip(1) {
+                    if text[..safe].ends_with(&stop[..i]) {
+                        end = end.min(safe - i);
+                    }
+                }
+            }
+        }
+        let delta = text.get(self.emitted..end).unwrap_or_default().to_owned();
+        self.emitted = self.emitted.max(end);
+        delta
+    }
+}
+fn first_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| text.find(s).map(|i| (i, s.as_str())))
+        .min_by_key(|v| v.0)
+}
+#[test]
+fn split_unicode_stop() {
+    let mut d = StreamText::new(vec!["終止".into()]);
+    assert_eq!(d.delta("hi�", false), "hi");
+    assert_eq!(d.delta("hi終", false), "");
+    assert_eq!(d.delta("hi終止more", true), "");
+    assert_eq!(d.matched.as_deref(), Some("終止"));
+}
 pub(crate) struct EngineCompletion {
+    pub(crate) matched_stop: Option<String>,
     pub(crate) text: String,
     pub(crate) usage: UsageInfo,
     pub(crate) finish_reason: String,
@@ -1087,6 +1422,8 @@ pub(crate) async fn submit_and_collect(
         "submitting request to inference engine"
     );
 
+    let stops = sampling_params.stop.clone();
+    let mut matched_stop = None;
     let mut receiver = runtime.engine.add_request_stream(InferenceRequest {
         request_id,
         prompt,
@@ -1097,6 +1434,7 @@ pub(crate) async fn submit_and_collect(
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: runtime.adapter.clone(),
     })?;
 
     let mut generated_ids = Vec::new();
@@ -1113,6 +1451,17 @@ pub(crate) async fn submit_and_collect(
                     finish_reason = finish_reason_to_openai(reason);
                 }
             }
+            if !stops.is_empty() {
+                let decoded = runtime.tokenizer.decode(generated_ids.clone(), true).await?;
+                if let Some((_, stop)) = first_stop(&decoded, &stops) {
+                    matched_stop = Some(stop.to_owned());
+                    finish_reason = "stop".into();
+                    if !output.finished {
+                        let _ = runtime.engine.abort_request(request_id);
+                    }
+                    return Ok(());
+                }
+            }
             if output.finished {
                 return Ok::<(), anyhow::Error>(());
             }
@@ -1123,7 +1472,7 @@ pub(crate) async fn submit_and_collect(
         .await
         .context("request timed out waiting for model output")??;
 
-    let text = runtime
+    let mut text = runtime
         .tokenizer
         .decode(generated_ids.clone(), true)
         .await
@@ -1137,7 +1486,11 @@ pub(crate) async fn submit_and_collect(
         "request completed"
     );
 
+    if let Some((pos, _)) = first_stop(&text, &stops) {
+        text.truncate(pos);
+    }
     Ok(EngineCompletion {
+        matched_stop,
         text,
         usage: UsageInfo {
             prompt_tokens: u32::try_from(token_ids.len()).unwrap_or(u32::MAX),
@@ -1151,7 +1504,7 @@ pub(crate) async fn submit_and_collect(
     })
 }
 
-fn serialize_sse<T: Serialize>(v: &T) -> String {
+pub(crate) fn serialize_sse<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|e| {
         tracing::error!("SSE serialization failed: {}", e);
         r#"{"error":"internal serialization error"}"#.to_string()
@@ -1209,9 +1562,15 @@ fn placeholder_chat_stream_response(
             model,
             choices: vec![ChunkChoice {
                 index: 0,
-                delta: ChunkDelta { role: Some("assistant".into()), content: None, tool_calls: None },
+                delta: ChunkDelta {
+                    role: Some("assistant".into()),
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
                 finish_reason: Some("stop".into()),
             }],
+            usage: None,
             generation_time: Some(started.elapsed().as_secs_f64()),
         };
         yield Ok::<_, std::convert::Infallible>(
@@ -1238,6 +1597,7 @@ fn placeholder_chat_response(model: &str, started: std::time::Instant) -> axum::
             message: ChatResponseMessage {
                 role: "assistant".into(),
                 content: Some(String::new()),
+                reasoning_content: None,
                 tool_calls: None,
             },
             finish_reason: Some("stop".into()),

@@ -69,24 +69,93 @@ impl Default for SpeculativeDecodingConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Which grammar engine enforces structured outputs (vLLM
+/// `--structured-outputs-config.backend`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StructuredOutputBackend {
+    /// XGrammar for JSON/regex/choice/EBNF/XML; Guidance for Lark, and for
+    /// constraints XGrammar cannot compile.
+    #[default]
+    Auto,
+    XGrammar,
+    Guidance,
+}
+
+impl std::str::FromStr for StructuredOutputBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "xgrammar" => Ok(Self::XGrammar),
+            "guidance" | "llguidance" => Ok(Self::Guidance),
+            other => Err(format!(
+                "unknown structured outputs backend {other:?} (expected auto, xgrammar, or guidance)"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for StructuredOutputBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::XGrammar => "xgrammar",
+            Self::Guidance => "guidance",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StructuredOutputParams {
     #[serde(default, rename = "json", alias = "json_schema")]
     pub json_schema: Option<serde_json::Value>,
     #[serde(default)]
     pub json_object: Option<bool>,
-    /// XGrammar EBNF describing the exact XML document shape.
+    /// XML constraint: either an XSD 1.0 schema document (compiled to a
+    /// grammar), or XGrammar EBNF describing the exact XML document shape.
     #[serde(default)]
     pub xml: Option<String>,
+    /// Document element (global element local name) when `xml` is an XSD.
+    /// Defaults to any non-abstract global element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xml_root: Option<String>,
     #[serde(default)]
     pub regex: Option<String>,
+    /// EBNF grammar (XGrammar/GBNF dialect). With the Guidance backend this
+    /// may also be a Lark grammar, as in vLLM.
     #[serde(default)]
     pub grammar: Option<String>,
+    /// Lark grammar (llguidance dialect). Requires the Guidance backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lark: Option<String>,
     #[serde(default)]
     pub choice: Option<Vec<String>>,
+
+    // ── Options (vLLM `StructuredOutputsParams` names) ──
+    /// JSON schema strictness. `None`/`Some(true)`: properties not listed in
+    /// a schema are rejected unless it sets `additionalProperties`
+    /// (OpenAI `strict: true`). `Some(false)`: standard JSON Schema
+    /// semantics, where unlisted properties are allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+    /// Force `additionalProperties: false` where a schema does not set it,
+    /// even when `strict` is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_additional_properties: bool,
+    /// Emit compact JSON with no optional whitespace. Avoids models padding
+    /// output with unbounded whitespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_any_whitespace: bool,
 }
 
 impl StructuredOutputParams {
+    /// Whether unlisted JSON object properties must be rejected.
+    pub fn json_strict(&self) -> bool {
+        self.strict != Some(false) || self.disable_additional_properties
+    }
+
     pub fn validate(&self) -> Result<()> {
         let active = [
             self.json_schema.is_some(),
@@ -94,6 +163,7 @@ impl StructuredOutputParams {
             self.xml.is_some(),
             self.regex.is_some(),
             self.grammar.is_some(),
+            self.lark.is_some(),
             self.choice.is_some(),
         ]
         .into_iter()
@@ -102,7 +172,7 @@ impl StructuredOutputParams {
 
         if active != 1 {
             return Err(CoreError::InvalidSamplingParams(
-                "structured_outputs must set exactly one of json, json_object, xml, regex, grammar, or choice"
+                "structured_outputs must set exactly one of json, json_object, xml, regex, grammar, lark, or choice"
                     .into(),
             ));
         }
@@ -115,6 +185,7 @@ impl StructuredOutputParams {
             ("xml", self.xml.as_deref()),
             ("regex", self.regex.as_deref()),
             ("grammar", self.grammar.as_deref()),
+            ("lark", self.lark.as_deref()),
         ] {
             if value.is_some_and(str::is_empty) {
                 return Err(CoreError::InvalidSamplingParams(format!(
@@ -126,6 +197,11 @@ impl StructuredOutputParams {
                     "structured_outputs.{name} exceeds the 1 MiB limit"
                 )));
             }
+        }
+        if self.xml_root.is_some() && self.xml.is_none() {
+            return Err(CoreError::InvalidSamplingParams(
+                "structured_outputs.xml_root requires structured_outputs.xml".into(),
+            ));
         }
         if self.choice.as_ref().is_some_and(|choices| {
             choices.is_empty() || choices.iter().any(|choice| choice.is_empty())
@@ -258,6 +334,10 @@ pub struct InferenceRequest {
     pub priority: i32,
     pub stream: bool,
     pub cache_salt: Option<String>,
+    /// LoRA adapter to serve this request with, by id (as registered via
+    /// `--lora-modules` or `/v1/load_lora_adapter`). `None` uses the base
+    /// model weights unmodified.
+    pub lora_adapter_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -533,6 +613,7 @@ mod tests {
             priority: 0,
             stream: false,
             cache_salt: None,
+            lora_adapter_id: None,
         };
         assert!(req.prompt.is_some());
         assert!(!req.stream);

@@ -16,10 +16,19 @@ rand.workspace = true
 rand_chacha.workspace = true
 xgrammar = { workspace = true, optional = true }
 dlpark = { workspace = true, optional = true }
+llguidance = { workspace = true, optional = true }
+toktrie_hf_tokenizers = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+roxmltree.workspace = true
+regex-syntax.workspace = true
 
 [features]
 default = []
-structured-outputs = ["dep:xgrammar", "dep:dlpark", "dep:serde_json"]
+# Internal: backend-independent structured output manager.
+structured = ["dep:serde_json"]
+# XGrammar backend (C++; needs cmake).
+structured-outputs = ["structured", "dep:xgrammar", "dep:dlpark"]
+# llguidance backend (pure Rust; adds Lark grammars).
+guidance = ["structured", "dep:llguidance", "dep:toktrie_hf_tokenizers"]
 
 [dev-dependencies]

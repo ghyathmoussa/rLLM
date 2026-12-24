@@ -115,6 +115,7 @@ fn acceptance_prefix_caching() {
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     };
     sched.add_request(req1);
     let out1 = sched.step();
@@ -133,6 +134,7 @@ fn acceptance_prefix_caching() {
         priority: 0,
         stream: false,
         cache_salt: None,
+        lora_adapter_id: None,
     };
     sched.add_request(req2);
     let out2 = sched.step();
@@ -262,6 +264,7 @@ fn acceptance_openai_chat_completion() {
         top_p: Some(0.9),
         max_tokens: Some(100),
         stream: Some(false),
+        stream_options: None,
         stop: Some(rllm_server::openai::StopSequence::Single("\n".into())),
         n: Some(1),
         logprobs: Some(true),
@@ -274,6 +277,7 @@ fn acceptance_openai_chat_completion() {
         tools: None,
         tool_choice: None,
         parallel_tool_calls: None,
+        chat_template_kwargs: None,
     };
 
     let params = rllm_server::openai::chat_request_to_sampling_params(&chat_req);

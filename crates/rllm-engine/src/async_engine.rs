@@ -29,6 +29,7 @@ pub struct AsyncLLMEngine {
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     /// Watch channel for output batches: each step produces a Vec<RequestOutput>.
     output_rx: watch::Receiver<Vec<RequestOutput>>,
+    core: Arc<Mutex<EngineCore>>,
 }
 
 impl AsyncLLMEngine {
@@ -41,9 +42,9 @@ impl AsyncLLMEngine {
 
         let core = Arc::new(Mutex::new(core));
 
-        tokio::spawn(engine_loop(core, cmd_rx, output_tx));
+        tokio::spawn(engine_loop(core.clone(), cmd_rx, output_tx));
 
-        Self { cmd_tx, output_rx }
+        Self { cmd_tx, output_rx, core }
     }
 
     /// Add a new inference request.
@@ -88,6 +89,25 @@ impl AsyncLLMEngine {
     /// Use `output_rx.changed().await` to wait for new outputs.
     pub fn output_receiver(&self) -> watch::Receiver<Vec<RequestOutput>> {
         self.output_rx.clone()
+    }
+
+    /// Load a LoRA adapter from `dir` and register it under `adapter_id`.
+    ///
+    /// Briefly locks the same mutex the background engine loop uses, same as
+    /// every other engine-core access from this type.
+    pub fn load_lora_adapter(&self, adapter_id: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+        self.core.lock().load_lora_adapter(adapter_id, dir)
+    }
+
+    /// Unregister a loaded LoRA adapter. Returns `false` if no adapter was
+    /// registered under that id.
+    pub fn unload_lora_adapter(&self, adapter_id: &str) -> bool {
+        self.core.lock().unload_lora_adapter(adapter_id)
+    }
+
+    /// Ids of all currently loaded LoRA adapters.
+    pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        self.core.lock().loaded_lora_adapter_ids()
     }
 }
 

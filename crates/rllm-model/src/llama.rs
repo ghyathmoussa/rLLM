@@ -88,8 +88,9 @@ impl Model for LlamaForCausalLM {
         input_ids: &Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        let hidden = self.model.forward(input_ids, positions, kv_cache)?;
+        let hidden = self.model.forward(input_ids, positions, kv_cache, lora)?;
         let logits = self.model.lm_head.forward(&hidden).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(logits)
     }
@@ -100,8 +101,10 @@ impl Model for LlamaForCausalLM {
         positions: &[usize],
         gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        let hidden = self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta)?;
+        let hidden =
+            self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta, lora)?;
         let logits = self.model.lm_head.forward(&hidden).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(logits)
     }
@@ -120,7 +123,7 @@ impl CausalLM for LlamaForCausalLM {
         let positions: Vec<usize> = (0..prompt.len()).collect();
         let mut kv_cache = vec![None; self.config.num_layers];
 
-        let logits = self.forward(&input_ids, &positions, &mut kv_cache)?;
+        let logits = self.forward(&input_ids, &positions, &mut kv_cache, None)?;
         let seq_len = logits.dim(D::Minus2).map_err(|e| anyhow::anyhow!("{e}"))?;
         let last_logits =
             logits.narrow(D::Minus2, seq_len - 1, 1).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -142,7 +145,7 @@ impl CausalLM for LlamaForCausalLM {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let pos = tokens.len() - 1;
 
-            let logits = self.forward(&input_ids, &[pos], &mut kv_cache)?;
+            let logits = self.forward(&input_ids, &[pos], &mut kv_cache, None)?;
             next_token = argmax(&logits)?;
             tokens.push(next_token);
         }
@@ -433,6 +436,7 @@ impl LlamaModel {
         input_ids: &Tensor,
         positions: &[usize],
         kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let hidden_states = embedding_lookup(self.embed_tokens.weight()?, input_ids)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -440,7 +444,7 @@ impl LlamaModel {
         let mut hidden_states = hidden_states;
         for (i, layer) in self.layers.iter().enumerate() {
             hidden_states = layer
-                .forward(&hidden_states, positions, &mut kv_cache[i], &self.rope)
+                .forward(&hidden_states, positions, &mut kv_cache[i], &self.rope, i, lora)
                 .map_err(|e| anyhow::anyhow!("layer {i}: {e}"))?;
         }
 
@@ -454,6 +458,7 @@ impl LlamaModel {
         positions: &[usize],
         gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
         attn_meta: &rllm_kernels::AttentionMetadata,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let hidden_states = embedding_lookup(self.embed_tokens.weight()?, input_ids)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -461,7 +466,15 @@ impl LlamaModel {
         let mut hidden_states = hidden_states;
         for (i, layer) in self.layers.iter().enumerate() {
             hidden_states = layer
-                .forward_paged(&hidden_states, positions, gpu_kv_cache, attn_meta, i, &self.rope)
+                .forward_paged(
+                    &hidden_states,
+                    positions,
+                    gpu_kv_cache,
+                    attn_meta,
+                    i,
+                    &self.rope,
+                    lora,
+                )
                 .map_err(|e| anyhow::anyhow!("layer {i}: {e}"))?;
         }
 
@@ -775,7 +788,7 @@ mod tests {
         let positions: Vec<usize> = (0..5).collect();
         let mut kv_cache = vec![None; config.num_layers];
 
-        let logits = model.forward(&input_ids, &positions, &mut kv_cache)?;
+        let logits = model.forward(&input_ids, &positions, &mut kv_cache, None)?;
         assert_eq!(
             logits.dims(),
             &[1, 5, config.vocab_size],
@@ -797,12 +810,12 @@ mod tests {
         let input_ids = Tensor::new(vec![1u32, 2, 3], device)?.reshape((1, 3))?;
         let mut kv_cache = vec![None; config.num_layers];
 
-        model.forward(&input_ids, &[0, 1, 2], &mut kv_cache)?;
+        model.forward(&input_ids, &[0, 1, 2], &mut kv_cache, None)?;
         let prefilled_len = kv_cache[0].as_ref().unwrap().0.dim(2)?;
         assert_eq!(prefilled_len, 3);
 
         let next_id = Tensor::new(vec![4u32], device)?.reshape((1, 1))?;
-        model.forward(&next_id, &[3], &mut kv_cache)?;
+        model.forward(&next_id, &[3], &mut kv_cache, None)?;
         let decoded_len = kv_cache[0].as_ref().unwrap().0.dim(2)?;
         assert_eq!(decoded_len, 4, "KV cache should grow after decode step");
         Ok(())
@@ -818,6 +831,154 @@ mod tests {
         let gen2 = model.generate(&prompt, 10)?;
         assert_eq!(gen1, gen2, "greedy generation should be deterministic");
         assert!(gen1.len() <= 13);
+        Ok(())
+    }
+
+    #[test]
+    fn lora_adapter_changes_forward_output() -> Result<()> {
+        use crate::lora::{LoadedLoraAdapter, LoraBatchMeta, LoraWeights};
+
+        let config = toy_config();
+        let model = build_toy_model(&config);
+        let device = Device::Cpu;
+
+        let input_ids = Tensor::new(vec![1u32, 2, 3], &device)?.reshape((1, 3))?;
+        let positions: Vec<usize> = (0..3).collect();
+
+        let mut base_cache = vec![None; config.num_layers];
+        let base_logits = model.forward(&input_ids, &positions, &mut base_cache, None)?;
+
+        // A LoRA adapter targeting only q_proj on every layer, with a large
+        // scale so the output provably differs from the unmodified base.
+        let rank = 4;
+        let hidden = config.hidden_size;
+        let q_out = config.num_attention_heads * config.head_dim;
+        let mut modules = HashMap::new();
+        modules.insert(
+            (0, "q_proj".to_string()),
+            LoraWeights {
+                a: Tensor::randn(0.0f32, 1.0f32, (rank, hidden), &device)?,
+                b: Tensor::randn(0.0f32, 1.0f32, (q_out, rank), &device)?,
+                scale: 10.0,
+            },
+        );
+        let adapter = LoadedLoraAdapter {
+            config: rllm_core::optimizations::LoraAdapterConfig {
+                adapter_id: "test-adapter".into(),
+                path: "/tmp/test-adapter".into(),
+                rank,
+                alpha: (rank as f64 * 10.0) as usize,
+                target_modules: vec!["q_proj".into()],
+            },
+            modules,
+        };
+        let lora_meta = LoraBatchMeta::single(adapter);
+
+        let mut lora_cache = vec![None; config.num_layers];
+        let lora_logits =
+            model.forward(&input_ids, &positions, &mut lora_cache, Some(&lora_meta))?;
+
+        assert_eq!(lora_logits.dims(), base_logits.dims());
+        let base_vals = base_logits.flatten_all()?.to_vec1::<f32>()?;
+        let lora_vals = lora_logits.flatten_all()?.to_vec1::<f32>()?;
+        let max_diff = base_vals
+            .iter()
+            .zip(lora_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-3, "LoRA adapter should perceptibly change the forward output");
+        Ok(())
+    }
+
+    #[test]
+    fn lora_weights_are_isolated_per_layer() -> Result<()> {
+        use crate::lora::{LoadedLoraAdapter, LoraBatchMeta, LoraWeights};
+
+        let config = toy_config();
+        assert_eq!(config.num_layers, 2, "this test assumes the toy model has exactly 2 layers");
+        let model = build_toy_model(&config);
+        let device = Device::Cpu;
+
+        let input_ids = Tensor::new(vec![1u32, 2, 3], &device)?.reshape((1, 3))?;
+        let positions: Vec<usize> = (0..3).collect();
+
+        let rank = 4;
+        let hidden = config.hidden_size;
+        let q_out = config.num_attention_heads * config.head_dim;
+        let layer0_weights = LoraWeights {
+            a: Tensor::randn(0.0f32, 1.0f32, (rank, hidden), &device)?,
+            b: Tensor::randn(0.0f32, 1.0f32, (q_out, rank), &device)?,
+            scale: 10.0,
+        };
+
+        // Adapter with weights only at layer 0.
+        let mut modules_layer0_only = HashMap::new();
+        modules_layer0_only.insert((0, "q_proj".to_string()), layer0_weights.clone());
+        let meta_layer0_only = LoraBatchMeta::single(LoadedLoraAdapter {
+            config: rllm_core::optimizations::LoraAdapterConfig {
+                adapter_id: "a".into(),
+                path: "/tmp/a".into(),
+                rank,
+                alpha: (rank as f64 * 10.0) as usize,
+                target_modules: vec!["q_proj".into()],
+            },
+            modules: modules_layer0_only,
+        });
+
+        // Same weights duplicated onto layer 1 too.
+        let mut modules_both_layers = HashMap::new();
+        modules_both_layers.insert((0, "q_proj".to_string()), layer0_weights.clone());
+        modules_both_layers.insert((1, "q_proj".to_string()), layer0_weights);
+        let meta_both_layers = LoraBatchMeta::single(LoadedLoraAdapter {
+            config: rllm_core::optimizations::LoraAdapterConfig {
+                adapter_id: "a".into(),
+                path: "/tmp/a".into(),
+                rank,
+                alpha: (rank as f64 * 10.0) as usize,
+                target_modules: vec!["q_proj".into()],
+            },
+            modules: modules_both_layers,
+        });
+
+        let mut cache_a = vec![None; config.num_layers];
+        let logits_layer0_only =
+            model.forward(&input_ids, &positions, &mut cache_a, Some(&meta_layer0_only))?;
+        let mut cache_b = vec![None; config.num_layers];
+        let logits_both_layers =
+            model.forward(&input_ids, &positions, &mut cache_b, Some(&meta_both_layers))?;
+
+        let vals_a = logits_layer0_only.flatten_all()?.to_vec1::<f32>()?;
+        let vals_b = logits_both_layers.flatten_all()?.to_vec1::<f32>()?;
+        let max_diff =
+            vals_a.iter().zip(vals_b.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "applying the adapter's weights at layer 1 as well must change the output; \
+             a bug that ignored layer_idx would make this identical to the layer-0-only case"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_lora_adapter_matches_base_forward_exactly() -> Result<()> {
+        use crate::lora::LoraBatchMeta;
+
+        let config = toy_config();
+        let model = build_toy_model(&config);
+        let device = Device::Cpu;
+        let input_ids = Tensor::new(vec![1u32, 2, 3], &device)?.reshape((1, 3))?;
+        let positions: Vec<usize> = (0..3).collect();
+
+        let mut cache_a = vec![None; config.num_layers];
+        let logits_a = model.forward(&input_ids, &positions, &mut cache_a, None)?;
+
+        let empty_meta = LoraBatchMeta::none();
+        let mut cache_b = vec![None; config.num_layers];
+        let logits_b = model.forward(&input_ids, &positions, &mut cache_b, Some(&empty_meta))?;
+
+        let vals_a = logits_a.flatten_all()?.to_vec1::<f32>()?;
+        let vals_b = logits_b.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(vals_a, vals_b, "an inactive LoraBatchMeta must not change the output");
         Ok(())
     }
 

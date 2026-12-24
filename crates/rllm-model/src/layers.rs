@@ -465,6 +465,23 @@ impl Linear {
         }
     }
 
+    /// Like [`Self::forward`], additionally adding a LoRA adapter's delta
+    /// (`scale * B @ (A @ x)`) on top of the base output when `lora` is
+    /// `Some`. Works uniformly across every `LinearWeight` variant — the
+    /// delta is purely additive and never touches the base (possibly
+    /// quantized) weight.
+    pub fn forward_lora(
+        &self,
+        x: &Tensor,
+        lora: Option<&crate::lora::LoraWeights>,
+    ) -> Result<Tensor> {
+        let output = self.forward(x)?;
+        match lora {
+            Some(weights) => output.broadcast_add(&weights.delta(x)?),
+            None => Ok(output),
+        }
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let output = match &self.weight {
             LinearWeight::Fp(weight) => self.forward_fp(x, weight),
@@ -759,6 +776,21 @@ impl LlamaMLP {
         self.down_proj.forward(&gate.broadcast_mul(&up)?)
     }
 
+    pub fn forward_lora(
+        &self,
+        x: &Tensor,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
+    ) -> Result<Tensor> {
+        let gate_lora = lora.and_then(|l| l.weights_for(layer_idx, "gate_proj"));
+        let up_lora = lora.and_then(|l| l.weights_for(layer_idx, "up_proj"));
+        let down_lora = lora.and_then(|l| l.weights_for(layer_idx, "down_proj"));
+        let gate = self.gate_proj.forward_lora(x, gate_lora)?;
+        let up = self.up_proj.forward_lora(x, up_lora)?;
+        let gate = gate.silu()?;
+        self.down_proj.forward_lora(&gate.broadcast_mul(&up)?, down_lora)
+    }
+
     pub fn gate_proj(&self) -> &Linear {
         &self.gate_proj
     }
@@ -830,21 +862,29 @@ impl LlamaAttention {
         self
     }
 
-    fn project_qkv(&self, hidden_states: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    fn project_qkv(
+        &self,
+        hidden_states: &Tensor,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let (bsz, seq_len, _) = hidden_states.dims3()?;
-        let mut q = self.q_proj.forward(hidden_states)?.reshape((
+        let q_lora = lora.and_then(|l| l.weights_for(layer_idx, "q_proj"));
+        let k_lora = lora.and_then(|l| l.weights_for(layer_idx, "k_proj"));
+        let v_lora = lora.and_then(|l| l.weights_for(layer_idx, "v_proj"));
+        let mut q = self.q_proj.forward_lora(hidden_states, q_lora)?.reshape((
             bsz,
             seq_len,
             self.num_heads,
             self.head_dim,
         ))?;
-        let mut k = self.k_proj.forward(hidden_states)?.reshape((
+        let mut k = self.k_proj.forward_lora(hidden_states, k_lora)?.reshape((
             bsz,
             seq_len,
             self.num_kv_heads,
             self.head_dim,
         ))?;
-        let v = self.v_proj.forward(hidden_states)?.reshape((
+        let v = self.v_proj.forward_lora(hidden_states, v_lora)?.reshape((
             bsz,
             seq_len,
             self.num_kv_heads,
@@ -859,16 +899,19 @@ impl LlamaAttention {
         Ok((q.transpose(1, 2)?, k.transpose(1, 2)?, v.transpose(1, 2)?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         hidden_states: &Tensor,
         positions: &[usize],
         kv_cache: &mut Option<(Tensor, Tensor)>,
         rope: &RotaryEmbedding,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let (bsz, seq_len, _) = hidden_states.dims3()?;
 
-        let (q, k, v) = self.project_qkv(hidden_states)?;
+        let (q, k, v) = self.project_qkv(hidden_states, layer_idx, lora)?;
 
         // Apply RoPE
         let (q, k) = rope.apply(&q, &k, positions)?;
@@ -921,9 +964,11 @@ impl LlamaAttention {
         let attn_output =
             attn_output.transpose(1, 2)?.reshape((bsz, seq_len, self.num_heads * self.head_dim))?;
 
-        self.o_proj.forward(&attn_output)
+        self.o_proj
+            .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_paged(
         &self,
         hidden_states: &Tensor,
@@ -932,10 +977,11 @@ impl LlamaAttention {
         attn_meta: &rllm_kernels::AttentionMetadata,
         layer_idx: usize,
         rope: &RotaryEmbedding,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         let (bsz, seq_len, _) = hidden_states.dims3()?;
 
-        let (q, k, v) = self.project_qkv(hidden_states)?;
+        let (q, k, v) = self.project_qkv(hidden_states, layer_idx, lora)?;
 
         // Apply RoPE
         let (q, k) = rope.apply(&q, &k, positions)?;
@@ -1015,7 +1061,8 @@ impl LlamaAttention {
                 seq_len,
                 self.num_heads * self.head_dim,
             ))?;
-            self.o_proj.forward(&attn_output)
+            self.o_proj
+                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
         }
 
         // Non-CUDA fallback: use native attention
@@ -1051,7 +1098,8 @@ impl LlamaAttention {
                 self.num_heads * self.head_dim,
             ))?;
 
-            self.o_proj.forward(&attn_output)
+            self.o_proj
+                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
         }
     }
 
@@ -1454,26 +1502,31 @@ impl LlamaDecoderLayer {
         Self { self_attn, mlp, input_layernorm, post_attention_layernorm }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         hidden_states: &Tensor,
         positions: &[usize],
         kv_cache: &mut Option<(Tensor, Tensor)>,
         rope: &RotaryEmbedding,
+        layer_idx: usize,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         // Self attention with residual
         let residual = hidden_states.clone();
         let hidden_states = self.input_layernorm.forward(hidden_states)?;
-        let hidden_states = self.self_attn.forward(&hidden_states, positions, kv_cache, rope)?;
+        let hidden_states =
+            self.self_attn.forward(&hidden_states, positions, kv_cache, rope, layer_idx, lora)?;
         let hidden_states = (residual + hidden_states)?;
 
         // MLP with residual
         let residual = hidden_states.clone();
         let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
-        let hidden_states = self.mlp.forward(&hidden_states)?;
+        let hidden_states = self.mlp.forward_lora(&hidden_states, layer_idx, lora)?;
         residual + hidden_states
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_paged(
         &self,
         hidden_states: &Tensor,
@@ -1482,6 +1535,7 @@ impl LlamaDecoderLayer {
         attn_meta: &rllm_kernels::AttentionMetadata,
         layer_idx: usize,
         rope: &RotaryEmbedding,
+        lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
         // Self attention with residual (paged)
         let residual = hidden_states.clone();
@@ -1493,13 +1547,14 @@ impl LlamaDecoderLayer {
             attn_meta,
             layer_idx,
             rope,
+            lora,
         )?;
         let hidden_states = (residual + hidden_states)?;
 
         // MLP with residual (unchanged)
         let residual = hidden_states.clone();
         let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
-        let hidden_states = self.mlp.forward(&hidden_states)?;
+        let hidden_states = self.mlp.forward_lora(&hidden_states, layer_idx, lora)?;
         residual + hidden_states
     }
 
@@ -1588,7 +1643,7 @@ mod tests {
         let x = Tensor::randn(0.0f32, 1.0f32, (1, 5, hidden), &device)?;
         let mut kv_cache = None;
 
-        let out = attn.forward(&x, &[0, 1, 2, 3, 4], &mut kv_cache, &rope)?;
+        let out = attn.forward(&x, &[0, 1, 2, 3, 4], &mut kv_cache, &rope, 0, None)?;
         assert_eq!(out.dims(), &[1, 5, hidden]);
         assert!(kv_cache.is_some());
         Ok(())

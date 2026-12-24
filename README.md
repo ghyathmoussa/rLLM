@@ -22,6 +22,7 @@ rLLM is an LLM inference engine built in Rust. It leverages Rust's memory safety
 
 What rLLM provides:
 - OpenAI-compatible HTTP API (drop-in replacement for OpenAI clients)
+- Anthropic-compatible Messages API (drop-in replacement for Anthropic clients)
 - Optional gRPC inference API on a separate port
 - PagedAttention for efficient KV cache management
 - Continuous batching for high throughput
@@ -39,8 +40,11 @@ What rLLM provides:
 ## Key Features
 
 - **OpenAI-compatible API** – Drop-in replacement for existing OpenAI client code
-- **Structured outputs** – XGrammar-backed JSON Schema and fixed-shape XML constraints ([guide](docs/structured-outputs.md))
-- **Tool request plumbing** – OpenAI-compatible function definitions, tool choice, and tool-aware chat templates ([guide](docs/tool-calling.md))
+- **Structured outputs** – JSON Schema, XSD-constrained XML, regex, choice, and Lark/EBNF grammars via pluggable XGrammar and Guidance (llguidance) backends ([guide](docs/structured-outputs.md))
+- **LoRA adapters** – Select a configured PEFT adapter by model name ([guide](docs/multi-lora.md)).
+- **Reasoning outputs** – Splits `<think>`-style and plain-text thinking sections into a separate `reasoning_content` field ([guide](docs/reasoning-outputs.md))
+- **Tool calling** – Per-model-family parsers (hermes, mistral, llama3_json, pythonic, qwen3_coder, deepseek_v3), `tool_choice` enforcement via structured outputs, multi-part message content, and the `developer` role ([guide](docs/tool-calling.md))
+- **Anthropic Messages API** – `/v1/messages` and `/v1/messages/count_tokens`, sharing the same chat-template/structured-outputs/tool-parser/reasoning-parser backend as the OpenAI-compatible API ([guide](docs/anthropic-api.md))
 - **gRPC API** – Optional tonic/protobuf inference service for low-overhead service-to-service calls
 - **PagedAttention** – Efficient memory management for KV cache, enabling larger batch sizes
 - **Continuous batching** – Dynamically add/remove requests between iterations

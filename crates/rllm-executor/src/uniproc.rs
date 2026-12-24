@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use rllm_cache::spec::KVCacheConfig;
 use rllm_core::{ids::RequestId, request::SamplingParams};
-#[cfg(feature = "structured-outputs")]
+#[cfg(feature = "structured")]
 use rllm_sampling::StructuredOutputManager;
 use rllm_sampling::{NGramProposer, Sampler, SamplingInput, SpeculativeProposer};
 use rllm_scheduler::SchedulerOutput;
@@ -29,7 +29,7 @@ pub struct UniProcExecutor {
     worker: Worker,
     sampler: Sampler,
     eos_token_id: u32,
-    #[cfg(feature = "structured-outputs")]
+    #[cfg(feature = "structured")]
     structured_outputs: Option<StructuredOutputManager>,
 }
 
@@ -41,7 +41,7 @@ impl UniProcExecutor {
             worker,
             sampler,
             eos_token_id,
-            #[cfg(feature = "structured-outputs")]
+            #[cfg(feature = "structured")]
             structured_outputs: None,
         }
     }
@@ -61,18 +61,22 @@ impl UniProcExecutor {
         self.eos_token_id = eos_token_id;
     }
 
-    #[cfg(feature = "structured-outputs")]
+    #[cfg(feature = "structured")]
     pub fn configure_structured_outputs(
         &mut self,
+        backend: rllm_core::request::StructuredOutputBackend,
         tokenizer_backend: &str,
         vocab_size: usize,
         stop_token_ids: &[u32],
     ) -> Result<()> {
-        self.structured_outputs = Some(StructuredOutputManager::new_with_stop_token_ids(
+        let manager = StructuredOutputManager::with_backend(
+            backend,
             tokenizer_backend,
             vocab_size,
             stop_token_ids,
-        )?);
+        )?;
+        tracing::info!(backend = manager.backend_name(), "structured outputs enabled");
+        self.structured_outputs = Some(manager);
         Ok(())
     }
 }
@@ -123,7 +127,7 @@ impl Executor for UniProcExecutor {
     fn execute_model(&mut self, scheduler_output: &SchedulerOutput) -> Result<ExecutorOutput> {
         let start = std::time::Instant::now();
 
-        #[cfg(feature = "structured-outputs")]
+        #[cfg(feature = "structured")]
         if let Some(manager) = &mut self.structured_outputs {
             for request_id in &scheduler_output.finished {
                 manager.remove(request_id);
@@ -187,6 +191,7 @@ impl Executor for UniProcExecutor {
         #[cfg(feature = "candle-backend")]
         if batched_logits.is_none()
             && self.worker.has_loaded_model()
+            && !self.worker.requires_per_request_forward()
             && self.worker.gpu_kv_cache().is_some()
         {
             let device = self.worker.worker_model_device();
@@ -196,7 +201,7 @@ impl Executor for UniProcExecutor {
                     .reshape((1, batch.token_ids.len()))?;
                 let positions: Vec<usize> = batch.positions.iter().map(|&p| p as usize).collect();
 
-                match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta) {
+                match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta, None) {
                     Ok(logits) => {
                         batched_logits = Some(logits);
                     }
@@ -393,7 +398,13 @@ impl Executor for UniProcExecutor {
                 });
             } else {
                 // ── Normal (non-speculative) path ──
-                let (token_id, logprob) = {
+                // A prefill chunk that does not complete the prompt (chunked
+                // prefill) only fills the KV cache; no token is sampled, so the
+                // grammar and generated history must not advance.
+                let is_partial_prefill = is_prefill
+                    && self.worker.model_runner().num_computed(&request_id) + n_tokens
+                        < self.worker.model_runner().prompt_len(&request_id);
+                let sampled = {
                     let mut logits_vec = None;
 
                     #[cfg(feature = "candle-backend")]
@@ -459,48 +470,64 @@ impl Executor for UniProcExecutor {
                         }
                     }
 
-                    let logits = match logits_vec {
-                        Some(l) => l,
-                        None => vec![0.0f32; vocab_size],
-                    };
+                    if is_partial_prefill {
+                        None
+                    } else {
+                        let logits = match logits_vec {
+                            Some(l) => l,
+                            None => vec![0.0f32; vocab_size],
+                        };
 
-                    #[cfg(feature = "structured-outputs")]
-                    let mut logits = logits;
-                    #[cfg(feature = "structured-outputs")]
-                    if let Some(manager) = &mut self.structured_outputs {
-                        manager.mask_logits(&request_id, &mut logits)?;
-                    }
+                        #[cfg(feature = "structured")]
+                        let mut logits = logits;
+                        #[cfg(feature = "structured")]
+                        if let Some(manager) = &mut self.structured_outputs {
+                            manager.mask_logits(&request_id, &mut logits)?;
+                        }
 
-                    let sampling_input = SamplingInput {
-                        logits,
-                        params: sampling_params.clone(),
-                        context_token_ids,
-                        num_generated,
-                        eos_token_id: self.eos_token_id,
-                        bad_word_token_ids: vec![],
-                    };
-                    let output = self.sampler.sample(&sampling_input);
-                    #[cfg(feature = "structured-outputs")]
-                    if let Some(manager) = &mut self.structured_outputs {
-                        manager.accept_token(&request_id, output.token_id)?;
+                        let sampling_input = SamplingInput {
+                            logits,
+                            params: sampling_params.clone(),
+                            context_token_ids,
+                            num_generated,
+                            eos_token_id: self.eos_token_id,
+                            bad_word_token_ids: vec![],
+                        };
+                        let output = self.sampler.sample(&sampling_input);
+                        #[cfg(feature = "structured")]
+                        if let Some(manager) = &mut self.structured_outputs {
+                            manager.accept_token(&request_id, output.token_id)?;
+                        }
+                        Some((output.token_id, output.logprob))
                     }
-                    (output.token_id, output.logprob)
                 };
 
                 // Update model runner state.
-                if is_prefill {
-                    self.worker.model_runner_mut().advance_computed(&request_id, n_tokens)?;
-                    self.worker.model_runner_mut().store_generated_token(&request_id, token_id)?;
-                } else {
-                    self.worker.model_runner_mut().store_generated_token(&request_id, token_id)?;
-                    self.worker.model_runner_mut().advance_computed(&request_id, 1)?;
+                match sampled {
+                    None => {
+                        self.worker.model_runner_mut().advance_computed(&request_id, n_tokens)?;
+                        per_request_outputs.push(PerRequestOutput {
+                            request_id,
+                            token_ids: Vec::new(),
+                            logprobs: Vec::new(),
+                        });
+                    }
+                    Some((token_id, logprob)) => {
+                        let runner = self.worker.model_runner_mut();
+                        if is_prefill {
+                            runner.advance_computed(&request_id, n_tokens)?;
+                            runner.store_generated_token(&request_id, token_id)?;
+                        } else {
+                            runner.store_generated_token(&request_id, token_id)?;
+                            runner.advance_computed(&request_id, 1)?;
+                        }
+                        per_request_outputs.push(PerRequestOutput {
+                            request_id,
+                            token_ids: vec![token_id],
+                            logprobs: vec![logprob],
+                        });
+                    }
                 }
-
-                per_request_outputs.push(PerRequestOutput {
-                    request_id,
-                    token_ids: vec![token_id],
-                    logprobs: vec![logprob],
-                });
             }
 
             token_offset += n_tokens;
@@ -523,17 +550,21 @@ impl Executor for UniProcExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        lora_adapter_id: Option<String>,
     ) -> Result<()> {
-        #[cfg(feature = "structured-outputs")]
+        #[cfg(feature = "structured")]
         if let Some(params) = sampling_params.structured_outputs.as_ref() {
             let manager = self.structured_outputs.as_mut().ok_or_else(|| {
                 anyhow::anyhow!("structured outputs are not configured for this executor")
             })?;
             manager.register(request_id, params)?;
         }
-        #[cfg(not(feature = "structured-outputs"))]
+        #[cfg(not(feature = "structured"))]
         if sampling_params.structured_outputs.is_some() {
             anyhow::bail!("structured output support requires the structured-outputs feature");
+        }
+        if let Some(adapter_id) = lora_adapter_id {
+            self.worker.set_request_lora_adapter(request_id, adapter_id)?;
         }
         self.worker.model_runner_mut().add_request(request_id, prompt_token_ids.clone());
         self.worker.model_runner_mut().set_sampling_params(request_id, sampling_params);
@@ -541,14 +572,27 @@ impl Executor for UniProcExecutor {
     }
 
     fn abort_request(&mut self, request_id: &RequestId) {
-        #[cfg(feature = "structured-outputs")]
+        #[cfg(feature = "structured")]
         if let Some(manager) = &mut self.structured_outputs {
             manager.remove(request_id);
         }
+        self.worker.clear_request_lora_adapter(request_id);
         self.worker.model_runner_mut().remove_request(request_id);
     }
 
     fn shutdown(&mut self) {
         tracing::info!(worker_id = self.worker.id, "Executor shutting down");
+    }
+
+    fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
+        self.worker.load_lora_adapter(adapter_id, dir)
+    }
+
+    fn unload_lora_adapter(&mut self, adapter_id: &str) -> bool {
+        self.worker.unload_lora_adapter(adapter_id)
+    }
+
+    fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        self.worker.loaded_lora_adapter_ids()
     }
 }

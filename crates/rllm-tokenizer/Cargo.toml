@@ -19,3 +19,5 @@ tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 minijinja.workspace = true
+minijinja-contrib.workspace = true
+jiff.workspace = true

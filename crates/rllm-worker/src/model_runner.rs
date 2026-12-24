@@ -142,6 +142,11 @@ impl ModelRunner {
         self.request_states.get(request_id).map(|s| s.num_computed_tokens).unwrap_or(0)
     }
 
+    /// Get the prompt length for a request.
+    pub fn prompt_len(&self, request_id: &RequestId) -> usize {
+        self.request_states.get(request_id).map(|s| s.prompt_token_ids.len()).unwrap_or(0)
+    }
+
     /// Check if a request is tracked.
     pub fn has_request(&self, request_id: &RequestId) -> bool {
         self.request_states.contains_key(request_id)
@@ -184,7 +189,13 @@ impl ModelRunner {
         let mut num_decode_tokens = 0usize;
         let mut max_num_blocks_per_seq = 0usize;
 
-        let new_set: HashSet<RequestId> = scheduler_output.scheduled_new.iter().copied().collect();
+        // Prefill = first chunk (new) or a later chunk of a chunked prefill.
+        let new_set: HashSet<RequestId> = scheduler_output
+            .scheduled_new
+            .iter()
+            .chain(scheduler_output.continuing_prefill.iter())
+            .copied()
+            .collect();
 
         for rid in &ordered_ids {
             let state = match self.request_states.get(rid) {
@@ -805,6 +816,7 @@ mod tests {
             scheduled_new: new,
             scheduled_cached: Vec::new(),
             scheduled_running: running,
+            continuing_prefill: Vec::new(),
             num_scheduled_tokens,
             block_tables,
             token_budget_used: 0,
@@ -857,6 +869,33 @@ mod tests {
         assert_eq!(batch.num_seqs, 3);
     }
 
+    // ── Test 1b: Chunked prefill continuation is built as prefill ──
+
+    #[test]
+    fn test_build_tensors_continuing_prefill_chunk() {
+        let config = test_model_config();
+        let mut runner = ModelRunner::new(config, 16);
+
+        let rid = RequestId::new();
+        runner.add_request(rid, (100..120).collect()); // 20 prompt tokens
+        // First chunk (8 tokens) already computed, nothing sampled.
+        runner.advance_computed(&rid, 8).unwrap();
+
+        let block_tables = HashMap::from([(rid, vec![BlockId(0), BlockId(1)])]);
+        let mut output =
+            make_scheduler_output(vec![], vec![rid], HashMap::from([(rid, 8)]), block_tables);
+        output.continuing_prefill.push(rid);
+
+        let batch = runner.build_tensors(&output).unwrap();
+
+        assert_eq!(batch.is_prefill, vec![true]);
+        assert_eq!(batch.token_ids, (108..116).collect::<Vec<_>>());
+        assert_eq!(batch.positions, (8..16).collect::<Vec<_>>());
+        assert_eq!(batch.seq_lens, vec![16]);
+        assert_eq!(batch.num_prefill_tokens, 8);
+        assert_eq!(batch.num_decode_tokens, 0);
+    }
+
     // ── Test 2: Slot mapping matches block table ──
 
     #[test]
@@ -878,27 +917,13 @@ mod tests {
 
         assert_eq!(batch.slot_mappings.len(), 32);
 
-        // First 16 tokens should map into block 5.
-        for i in 0..16 {
-            let expected = 5 * block_size + i;
+        for (index, &slot) in batch.slot_mappings.iter().enumerate() {
+            let block = if index < block_size { 5 } else { 7 };
+            let offset = index % block_size;
+            let expected = block * block_size + offset;
             assert_eq!(
-                batch.slot_mappings[i], expected as i64,
-                "slot_mappings[{}] = {} but expected {} (block 5, offset {})",
-                i, batch.slot_mappings[i], expected, i
-            );
-        }
-
-        // Next 16 tokens should map into block 7.
-        for i in 0..16 {
-            let expected = 7 * block_size + i;
-            assert_eq!(
-                batch.slot_mappings[16 + i],
-                expected as i64,
-                "slot_mappings[{}] = {} but expected {} (block 7, offset {})",
-                16 + i,
-                batch.slot_mappings[16 + i],
-                expected,
-                i
+                slot, expected as i64,
+                "slot_mappings[{index}] (block {block}, offset {offset})"
             );
         }
     }

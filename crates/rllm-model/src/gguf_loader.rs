@@ -1,10 +1,11 @@
+use std::{collections::HashMap, path::Path, sync::Arc};
+
 use anyhow::{Context, Result};
-use candle_core::Device;
-use candle_core::quantized::gguf_file::{Content, Value};
+use candle_core::{
+    Device,
+    quantized::gguf_file::{Content, Value},
+};
 use rllm_core::config::{ModelConfig, QuantizationConfig, QuantizationKind, TokenizerMode};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
 
 use crate::loader::WeightMap;
 

@@ -3,8 +3,9 @@ pub mod logits;
 pub mod logprobs;
 pub mod sampler;
 pub mod speculative;
-#[cfg(feature = "structured-outputs")]
+#[cfg(feature = "structured")]
 pub mod structured;
+pub mod xsd;
 
 pub use beam_search::{
     Beam, BeamFinishReason, BeamSearch, BeamSearchConfig, BeamSearchError, BeamSearchStep,
@@ -14,5 +15,7 @@ pub use speculative::{
     DraftModelProposer, DraftProposal, EagleProposer, NGramProposer, SpeculativeProposer,
     SpeculativeState, accept_matching_prefix,
 };
-#[cfg(feature = "structured-outputs")]
-pub use structured::{StructuredOutputManager, validate_structured_output};
+#[cfg(feature = "structured")]
+pub use structured::{
+    StructuredOutputManager, validate_structured_output, validate_structured_output_with,
+};

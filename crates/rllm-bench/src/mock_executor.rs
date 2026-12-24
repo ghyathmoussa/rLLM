@@ -191,6 +191,7 @@ impl Executor for MockExecutor {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        _lora_adapter_id: Option<String>,
     ) -> Result<()> {
         self.requests.insert(
             request_id,

@@ -1,5 +1,4 @@
-use candle_core::quantized::QMatMul;
-use candle_core::{Module, Tensor};
+use candle_core::{Module, Tensor, quantized::QMatMul};
 
 #[allow(invalid_value)]
 fn main() {

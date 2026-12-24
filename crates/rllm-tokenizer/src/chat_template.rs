@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use minijinja::Environment;
+use minijinja::{Environment, Error, ErrorKind};
 use rllm_core::request::ChatMessage;
 use serde::Serialize;
 
@@ -16,8 +16,45 @@ struct TemplateContext {
     tool_choice: Option<serde_json::Value>,
     parallel_tool_calls: bool,
     add_generation_prompt: bool,
-    bos_token: &'static str,
-    eos_token: &'static str,
+    bos_token: String,
+    eos_token: String,
+    /// Extra keys (e.g. `enable_thinking`) are flattened directly into the
+    /// top-level template context, matching how HF's `apply_chat_template`
+    /// passes `**kwargs` straight into the Jinja globals rather than under
+    /// a nested key.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The actual `bos_token`/`eos_token` text a chat template expects in its
+/// context, e.g. for building a stop sequence or prefixing the first
+/// message. Resolved from the tokenizer, not hardcoded, since every model
+/// family uses different literal strings.
+#[derive(Debug, Clone, Default)]
+pub struct SpecialTokens {
+    pub bos_token: String,
+    pub eos_token: String,
+}
+
+fn raise_exception(message: String) -> std::result::Result<String, Error> {
+    Err(Error::new(ErrorKind::InvalidOperation, message))
+}
+
+/// HF's `strftime_now(format)`: the current local time formatted with a
+/// strftime-style format string, as some chat templates use to embed
+/// "today's date" in the system prompt.
+fn strftime_now(format: String) -> String {
+    jiff::Zoned::now().strftime(&format).to_string()
+}
+
+fn build_environment(template: &str) -> Result<Environment<'static>> {
+    let mut env = Environment::new();
+    minijinja_contrib::add_to_environment(&mut env);
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", raise_exception);
+    env.add_function("strftime_now", strftime_now);
+    env.add_template_owned("chat", template.to_string()).context("invalid chat template")?;
+    Ok(env)
 }
 
 pub fn render_chat_template(
@@ -46,8 +83,60 @@ pub fn render_chat_template_with_tools(
     parallel_tool_calls: bool,
     add_generation_prompt: bool,
 ) -> Result<String> {
-    let mut env = Environment::new();
-    env.add_template("chat", template).context("invalid chat template")?;
+    render_chat_template_with_kwargs(
+        template,
+        messages,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        add_generation_prompt,
+        None,
+    )
+}
+
+/// Like [`render_chat_template_with_tools`], additionally accepting
+/// arbitrary extra kwargs for the template (e.g. Qwen3's
+/// `{"enable_thinking": false}`), the way HF's `apply_chat_template` does.
+/// Uses empty `bos_token`/`eos_token`; callers that have a tokenizer should
+/// use [`render_chat_template_with_special_tokens`] instead.
+pub fn render_chat_template_with_kwargs(
+    template: &str,
+    messages: Vec<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    tool_choice: Option<serde_json::Value>,
+    parallel_tool_calls: bool,
+    add_generation_prompt: bool,
+    chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<String> {
+    render_chat_template_with_special_tokens(
+        template,
+        messages,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        add_generation_prompt,
+        chat_template_kwargs,
+        &SpecialTokens::default(),
+    )
+}
+
+/// Like [`render_chat_template_with_kwargs`], additionally passing the
+/// tokenizer's real `bos_token`/`eos_token` text into the template context
+/// (HF's `apply_chat_template` always does this; templates that reference
+/// `bos_token`/`eos_token` to build stop sequences or prefix the prompt
+/// need the actual string, not a placeholder).
+#[allow(clippy::too_many_arguments)]
+pub fn render_chat_template_with_special_tokens(
+    template: &str,
+    messages: Vec<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    tool_choice: Option<serde_json::Value>,
+    parallel_tool_calls: bool,
+    add_generation_prompt: bool,
+    chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+    special_tokens: &SpecialTokens,
+) -> Result<String> {
+    let env = build_environment(template)?;
 
     let ctx = TemplateContext {
         messages,
@@ -55,8 +144,9 @@ pub fn render_chat_template_with_tools(
         tool_choice,
         parallel_tool_calls,
         add_generation_prompt,
-        bos_token: "",
-        eos_token: "",
+        bos_token: special_tokens.bos_token.clone(),
+        eos_token: special_tokens.eos_token.clone(),
+        extra: chat_template_kwargs.unwrap_or_default(),
     };
 
     let tmpl = env.get_template("chat")?;
@@ -204,6 +294,51 @@ mod tests {
         .unwrap();
         assert!(rendered.contains("get_weather"));
         assert!(rendered.contains("required"));
-        assert!(rendered.ends_with("false"));
+        // Capitalized to match Python's `str(False)`, which is what a real
+        // HF chat template renders under CPython's Jinja2 (and now under
+        // minijinja 2.24+, after the `pycompat` upgrade).
+        assert!(rendered.ends_with("False"));
+    }
+
+    #[test]
+    fn raise_exception_aborts_rendering_with_message() {
+        let messages = make_messages();
+        let template = "{{ raise_exception('no system role allowed') }}";
+        let err = render_chat_template(template, &messages, false).unwrap_err();
+        assert!(format!("{err:#}").contains("no system role allowed"));
+    }
+
+    #[test]
+    fn strftime_now_renders_formatted_date() {
+        let messages = make_messages();
+        let template = "{{ strftime_now('%Y') }}";
+        let rendered = render_chat_template(template, &messages, false).unwrap();
+        assert_eq!(rendered.len(), 4);
+        assert!(rendered.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn pycompat_string_methods_are_available() {
+        let messages = make_messages();
+        let template = "{{ 'Hello World'.lower() }}";
+        let rendered = render_chat_template(template, &messages, false).unwrap();
+        assert_eq!(rendered, "hello world");
+    }
+
+    #[test]
+    fn real_bos_and_eos_tokens_are_passed_to_template() {
+        let template = "{{ bos_token }}|{{ eos_token }}";
+        let rendered = render_chat_template_with_special_tokens(
+            template,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+            None,
+            true,
+            false,
+            None,
+            &SpecialTokens { bos_token: "<s>".into(), eos_token: "</s>".into() },
+        )
+        .unwrap();
+        assert_eq!(rendered, "<s>|</s>");
     }
 }

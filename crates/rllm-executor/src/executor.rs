@@ -22,9 +22,30 @@ pub trait Executor: Send + Sync {
         request_id: RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
+        lora_adapter_id: Option<String>,
     ) -> Result<()>;
     fn abort_request(&mut self, _request_id: &RequestId) {}
     fn shutdown(&mut self);
+
+    /// Loads a LoRA adapter from a directory containing
+    /// `adapter_config.json` and `adapter_model.safetensors`, registering
+    /// it under `adapter_id` for later requests to select via
+    /// `add_request`'s `lora_adapter_id`.
+    fn load_lora_adapter(&mut self, adapter_id: &str, dir: &std::path::Path) -> Result<()> {
+        let _ = (adapter_id, dir);
+        anyhow::bail!("this executor does not support Multi-LoRA")
+    }
+
+    /// Unregisters a loaded LoRA adapter. Returns `false` if no adapter
+    /// was registered under that id.
+    fn unload_lora_adapter(&mut self, _adapter_id: &str) -> bool {
+        false
+    }
+
+    /// Lists the ids of all currently loaded LoRA adapters.
+    fn loaded_lora_adapter_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug)]
