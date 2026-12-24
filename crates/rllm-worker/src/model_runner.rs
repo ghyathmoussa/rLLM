@@ -917,27 +917,13 @@ mod tests {
 
         assert_eq!(batch.slot_mappings.len(), 32);
 
-        // First 16 tokens should map into block 5.
-        for i in 0..16 {
-            let expected = 5 * block_size + i;
+        for (index, &slot) in batch.slot_mappings.iter().enumerate() {
+            let block = if index < block_size { 5 } else { 7 };
+            let offset = index % block_size;
+            let expected = block * block_size + offset;
             assert_eq!(
-                batch.slot_mappings[i], expected as i64,
-                "slot_mappings[{}] = {} but expected {} (block 5, offset {})",
-                i, batch.slot_mappings[i], expected, i
-            );
-        }
-
-        // Next 16 tokens should map into block 7.
-        for i in 0..16 {
-            let expected = 7 * block_size + i;
-            assert_eq!(
-                batch.slot_mappings[16 + i],
-                expected as i64,
-                "slot_mappings[{}] = {} but expected {} (block 7, offset {})",
-                16 + i,
-                batch.slot_mappings[16 + i],
-                expected,
-                i
+                slot, expected as i64,
+                "slot_mappings[{index}] (block {block}, offset {offset})"
             );
         }
     }
