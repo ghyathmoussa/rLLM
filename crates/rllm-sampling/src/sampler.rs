@@ -60,6 +60,20 @@ impl Sampler {
 
         let is_greedy = input.params.temperature <= 0.0 || input.params.top_k == 1;
         let mut logits = prepare_logits(input, !is_greedy, !is_greedy);
+        if let Some(budget) = &input.params.reasoning_budget {
+            if let Some(start) =
+                input.context_token_ids.iter().rposition(|&token| token == budget.start_token_id)
+            {
+                let body = &input.context_token_ids[start + 1..];
+                if !body.contains(&budget.end_token_id) && body.len() >= budget.max_tokens as usize
+                {
+                    logits.fill(f32::NEG_INFINITY);
+                    if let Some(end_logit) = logits.get_mut(budget.end_token_id as usize) {
+                        *end_logit = 0.0;
+                    }
+                }
+            }
+        }
         let token_id = if is_greedy {
             greedy_sample(&logits)
         } else {
@@ -427,6 +441,28 @@ mod tests {
         let mut sampler = Sampler::new();
         let out = sampler.sample(&input);
         assert_eq!(out.token_id, 2, "only token 2 is allowed");
+    }
+
+    #[test]
+    fn forces_reasoning_end_token_at_budget() {
+        let params = SamplingParams {
+            temperature: 0.0,
+            reasoning_budget: Some(rllm_core::request::ReasoningBudget {
+                start_token_id: 1,
+                end_token_id: 3,
+                max_tokens: 2,
+            }),
+            ..SamplingParams::default()
+        };
+        let input = SamplingInput {
+            logits: vec![0.0, 1.0, 100.0, 2.0],
+            params,
+            context_token_ids: vec![1, 0, 2],
+            num_generated: 3,
+            eos_token_id: 2,
+            bad_word_token_ids: vec![],
+        };
+        assert_eq!(Sampler::new().sample(&input).token_id, 3);
     }
 
     #[test]

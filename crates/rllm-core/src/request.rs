@@ -43,6 +43,17 @@ pub struct SamplingParams {
     pub structured_outputs: Option<StructuredOutputParams>,
     pub skip_reading_prefix_cache: bool,
     pub speculative_decoding: Option<SpeculativeDecodingConfig>,
+    /// Optional per-request cap for text inside a tagged reasoning block.
+    /// Set only by API adapters that can resolve the model's tag token IDs.
+    #[serde(default)]
+    pub reasoning_budget: Option<ReasoningBudget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReasoningBudget {
+    pub start_token_id: u32,
+    pub end_token_id: u32,
+    pub max_tokens: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +266,7 @@ impl Default for SamplingParams {
             structured_outputs: None,
             skip_reading_prefix_cache: false,
             speculative_decoding: None,
+            reasoning_budget: None,
         }
     }
 }

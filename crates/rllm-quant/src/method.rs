@@ -38,6 +38,25 @@ pub trait QuantMethodFactory: Send + Sync {
     }
 }
 
+/// GPTQ and AWQ packed checkpoint tensors are currently consumed by the
+/// Llama loader's dedicated packed-linear implementation. Other model
+/// loaders must fail instead of silently treating a packed checkpoint as
+/// ordinary floating-point weights.
+struct LlamaPackedOnlyFactory(&'static str);
+
+impl QuantMethodFactory for LlamaPackedOnlyFactory {
+    fn build_linear(
+        &self,
+        prefix: &str,
+        _source: &mut WeightSource<'_>,
+    ) -> Result<Box<dyn LinearMethod>> {
+        bail!(
+            "{} packed quantization is only implemented for Llama linear {prefix:?}; this model path has no packed-weight dispatch",
+            self.0
+        )
+    }
+}
+
 pub struct WeightSource<'a> {
     pub weights: &'a mut HashMap<String, Tensor>,
     pub quantized: &'a mut HashMap<String, QuantTensor>,
@@ -127,9 +146,9 @@ pub fn factory_from_config(
     };
 
     match config.kind {
-        QuantizationKind::None | QuantizationKind::GPTQ | QuantizationKind::AWQ => {
-            Ok(Box::new(UnquantizedFactory))
-        }
+        QuantizationKind::None => Ok(Box::new(UnquantizedFactory)),
+        QuantizationKind::GPTQ => Ok(Box::new(LlamaPackedOnlyFactory("GPTQ"))),
+        QuantizationKind::AWQ => Ok(Box::new(LlamaPackedOnlyFactory("AWQ"))),
         QuantizationKind::Int8 | QuantizationKind::CompressedTensors => {
             Ok(Box::new(Int8WeightOnlyFactory::new(Vec::new(), false, true, "channel".to_string())))
         }
@@ -214,5 +233,23 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("unsupported compressed-tensors checkpoint"));
+    }
+
+    #[test]
+    fn generic_gptq_and_awq_paths_fail_instead_of_using_unquantized_weights() -> Result<()> {
+        for (kind, format) in [(QuantizationKind::GPTQ, "GPTQ"), (QuantizationKind::AWQ, "AWQ")] {
+            let config = QuantizationConfig { kind, group_size: Some(128), bits: Some(4) };
+            let factory = factory_from_config(Some(&config), None)?;
+            let mut weights = HashMap::new();
+            let mut quantized = HashMap::new();
+            let mut source = WeightSource::new(&mut weights, &mut quantized);
+            let error = match factory.build_linear("model.layers.0.proj", &mut source) {
+                Ok(_) => panic!("generic {format} path must not use the unquantized factory"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(format));
+            assert!(error.to_string().contains("only implemented for Llama"));
+        }
+        Ok(())
     }
 }

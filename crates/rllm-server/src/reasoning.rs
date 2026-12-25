@@ -43,6 +43,12 @@ pub trait ReasoningParser: Send + Sync {
 
     /// Incremental state for one streaming request.
     fn new_stream_state(&self) -> Box<dyn ReasoningStreamState>;
+
+    /// Literal tags that bracket reasoning and can therefore be enforced by
+    /// the sampler at token boundaries. Other parser formats return `None`.
+    fn budget_tags(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
 }
 
 /// Per-request streaming state. Each call receives the next decoded delta
@@ -100,6 +106,10 @@ impl ReasoningParser for ThinkTagParser {
 
     fn new_stream_state(&self) -> Box<dyn ReasoningStreamState> {
         Box::new(ThinkTagStreamState { start: self.0, end: self.1, ..Default::default() })
+    }
+
+    fn budget_tags(&self) -> Option<(&'static str, &'static str)> {
+        Some((self.0, self.1))
     }
 }
 

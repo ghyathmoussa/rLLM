@@ -272,6 +272,35 @@ pub struct LoraCachePolicy {
     pub lru_capacity: usize,
 }
 
+/// Runtime limits for PEFT adapter admission and residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoraConfig {
+    /// Maximum distinct adapters in one scheduled batch.
+    pub max_loras: usize,
+    /// Maximum adapter rank accepted by the loader.
+    pub max_lora_rank: usize,
+    /// Maximum adapters retained in the host-memory LRU.
+    pub max_cpu_loras: usize,
+}
+
+impl LoraConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_loras == 0 {
+            return Err("max_loras must be greater than zero");
+        }
+        if self.max_lora_rank == 0 {
+            return Err("max_lora_rank must be greater than zero");
+        }
+        if self.max_cpu_loras == 0 {
+            return Err("max_cpu_loras must be greater than zero");
+        }
+        if self.max_cpu_loras < self.max_loras {
+            return Err("max_cpu_loras must be at least max_loras");
+        }
+        Ok(())
+    }
+}
+
 impl LoraCachePolicy {
     pub fn admits(&self, active_adapters: usize) -> bool {
         active_adapters < self.max_active_adapters.min(self.lru_capacity)
@@ -384,5 +413,13 @@ mod tests {
     fn cpu_offload_capacity_uses_whole_blocks() {
         let plan = CpuKvOffloadPlan { pinned_bytes: 1025, block_size_bytes: 256 };
         assert_eq!(plan.capacity_blocks(), 4);
+    }
+
+    #[test]
+    fn lora_config_requires_positive_limits_and_cpu_capacity() {
+        let config = LoraConfig { max_loras: 2, max_lora_rank: 64, max_cpu_loras: 8 };
+        assert!(config.validate().is_ok());
+        let too_small = LoraConfig { max_cpu_loras: 1, ..config };
+        assert!(too_small.validate().is_err());
     }
 }

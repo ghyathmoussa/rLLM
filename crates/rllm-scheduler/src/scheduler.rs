@@ -428,6 +428,17 @@ impl Scheduler {
     pub fn set_max_loras(&mut self, n: usize) {
         self.max_loras = n.max(1);
     }
+
+    /// Append tokens that must be recomputed after a request was preempted.
+    /// This keeps generated history in scheduler/prefix-cache state while
+    /// the worker reconstructs its per-request KV state from the full prefix.
+    pub fn append_recompute_tokens(&mut self, request_id: RequestId, tokens: &[u32]) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.prompt_token_ids.extend_from_slice(tokens);
+            request.cached_block_ids.clear();
+            request.num_computed_tokens = 0;
+        }
+    }
     /// Schedule waiting requests (prefill phase).
     ///
     /// Returns the number of prefill tokens scheduled.
@@ -441,6 +452,12 @@ impl Scheduler {
         let max_running = self.config.max_num_seqs;
 
         while !self.waiting.is_empty() && *budget_used < max_budget {
+            // A request preempted in `schedule_running` must have its
+            // generated history folded into the replay prompt by EngineCore
+            // before it can be admitted again. Re-admit it on the next step.
+            if !output.preempted.is_empty() {
+                break;
+            }
             // Check max running limit
             if self.running.len() >= max_running {
                 break;

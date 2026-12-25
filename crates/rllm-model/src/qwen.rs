@@ -479,17 +479,10 @@ impl DenseMlp {
         layer_idx: usize,
         lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        let gate = self
-            .gate
-            .forward_lora(hidden, lora.and_then(|l| l.weights_for(layer_idx, "gate_proj")))?
-            .silu()?;
-        let up =
-            self.up.forward_lora(hidden, lora.and_then(|l| l.weights_for(layer_idx, "up_proj")))?;
+        let gate = self.gate.forward_lora_batch(hidden, lora, layer_idx, "gate_proj")?.silu()?;
+        let up = self.up.forward_lora_batch(hidden, lora, layer_idx, "up_proj")?;
         self.down
-            .forward_lora(
-                &gate.broadcast_mul(&up)?,
-                lora.and_then(|l| l.weights_for(layer_idx, "down_proj")),
-            )
+            .forward_lora_batch(&gate.broadcast_mul(&up)?, lora, layer_idx, "down_proj")
             .map_err(Into::into)
     }
 

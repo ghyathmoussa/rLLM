@@ -9,7 +9,7 @@ pub enum Cli {
 
 #[derive(Parser, Debug, Clone)]
 pub struct ServeArgs {
-    /// Serve PEFT adapters with per-request forward and no shared prefix reuse.
+    /// Serve PEFT adapters with mixed-adapter paged batching.
     #[arg(long)]
     pub enable_lora: bool,
     /// Startup adapter names and directories, each supplied as name=path.
@@ -21,6 +21,9 @@ pub struct ServeArgs {
     /// Maximum accepted PEFT adapter rank.
     #[arg(long, default_value_t = 64)]
     pub max_lora_rank: usize,
+    /// Maximum PEFT adapter weights cached in CPU memory.
+    #[arg(long, default_value_t = 8)]
+    pub max_cpu_loras: usize,
 
     /// Hugging Face model ID or local path
     pub model: String,

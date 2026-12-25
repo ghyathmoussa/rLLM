@@ -482,6 +482,23 @@ impl Linear {
         }
     }
 
+    /// Forward with token-routed LoRA adapters. The additive update is
+    /// computed after the base projection, preserving support for quantized
+    /// base weights.
+    pub fn forward_lora_batch(
+        &self,
+        x: &Tensor,
+        lora: Option<&crate::lora::LoraBatchMeta>,
+        layer_idx: usize,
+        target_module: &str,
+    ) -> Result<Tensor> {
+        let output = self.forward(x)?;
+        match lora.map(|meta| meta.delta_for(x, layer_idx, target_module)).transpose()? {
+            Some(Some(delta)) => output.broadcast_add(&delta),
+            _ => Ok(output),
+        }
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let output = match &self.weight {
             LinearWeight::Fp(weight) => self.forward_fp(x, weight),
@@ -782,13 +799,10 @@ impl LlamaMLP {
         layer_idx: usize,
         lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<Tensor> {
-        let gate_lora = lora.and_then(|l| l.weights_for(layer_idx, "gate_proj"));
-        let up_lora = lora.and_then(|l| l.weights_for(layer_idx, "up_proj"));
-        let down_lora = lora.and_then(|l| l.weights_for(layer_idx, "down_proj"));
-        let gate = self.gate_proj.forward_lora(x, gate_lora)?;
-        let up = self.up_proj.forward_lora(x, up_lora)?;
+        let gate = self.gate_proj.forward_lora_batch(x, lora, layer_idx, "gate_proj")?;
+        let up = self.up_proj.forward_lora_batch(x, lora, layer_idx, "up_proj")?;
         let gate = gate.silu()?;
-        self.down_proj.forward_lora(&gate.broadcast_mul(&up)?, down_lora)
+        self.down_proj.forward_lora_batch(&gate.broadcast_mul(&up)?, lora, layer_idx, "down_proj")
     }
 
     pub fn gate_proj(&self) -> &Linear {
@@ -869,27 +883,18 @@ impl LlamaAttention {
         lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let (bsz, seq_len, _) = hidden_states.dims3()?;
-        let q_lora = lora.and_then(|l| l.weights_for(layer_idx, "q_proj"));
-        let k_lora = lora.and_then(|l| l.weights_for(layer_idx, "k_proj"));
-        let v_lora = lora.and_then(|l| l.weights_for(layer_idx, "v_proj"));
-        let mut q = self.q_proj.forward_lora(hidden_states, q_lora)?.reshape((
-            bsz,
-            seq_len,
-            self.num_heads,
-            self.head_dim,
-        ))?;
-        let mut k = self.k_proj.forward_lora(hidden_states, k_lora)?.reshape((
-            bsz,
-            seq_len,
-            self.num_kv_heads,
-            self.head_dim,
-        ))?;
-        let v = self.v_proj.forward_lora(hidden_states, v_lora)?.reshape((
-            bsz,
-            seq_len,
-            self.num_kv_heads,
-            self.head_dim,
-        ))?;
+        let mut q = self
+            .q_proj
+            .forward_lora_batch(hidden_states, lora, layer_idx, "q_proj")?
+            .reshape((bsz, seq_len, self.num_heads, self.head_dim))?;
+        let mut k = self
+            .k_proj
+            .forward_lora_batch(hidden_states, lora, layer_idx, "k_proj")?
+            .reshape((bsz, seq_len, self.num_kv_heads, self.head_dim))?;
+        let v = self
+            .v_proj
+            .forward_lora_batch(hidden_states, lora, layer_idx, "v_proj")?
+            .reshape((bsz, seq_len, self.num_kv_heads, self.head_dim))?;
         if let Some(norm) = &self.q_norm {
             q = norm.forward(&q)?;
         }
@@ -964,8 +969,7 @@ impl LlamaAttention {
         let attn_output =
             attn_output.transpose(1, 2)?.reshape((bsz, seq_len, self.num_heads * self.head_dim))?;
 
-        self.o_proj
-            .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+        self.o_proj.forward_lora_batch(&attn_output, lora, layer_idx, "o_proj")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1061,8 +1065,7 @@ impl LlamaAttention {
                 seq_len,
                 self.num_heads * self.head_dim,
             ))?;
-            self.o_proj
-                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+            self.o_proj.forward_lora_batch(&attn_output, lora, layer_idx, "o_proj")
         }
 
         // Non-CUDA fallback: use native attention
@@ -1098,8 +1101,7 @@ impl LlamaAttention {
                 self.num_heads * self.head_dim,
             ))?;
 
-            self.o_proj
-                .forward_lora(&attn_output, lora.and_then(|l| l.weights_for(layer_idx, "o_proj")))
+            self.o_proj.forward_lora_batch(&attn_output, lora, layer_idx, "o_proj")
         }
     }
 

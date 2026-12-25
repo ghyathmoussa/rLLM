@@ -46,6 +46,14 @@ pub trait Executor: Send + Sync {
     fn loaded_lora_adapter_ids(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Stable namespace for the currently loaded contents of an adapter id.
+    /// The scheduler folds this into prefix-cache salt so reloading changed
+    /// weights under the same public name cannot hit KV blocks from an older
+    /// generation.
+    fn lora_cache_namespace(&self, _adapter_id: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug)]

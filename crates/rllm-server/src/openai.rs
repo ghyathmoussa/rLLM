@@ -515,7 +515,7 @@ fn tools_json_schema(
                 .filter(|params| params.is_object())
                 .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
             if tool.function.strict == Some(true) {
-                parameters["additionalProperties"] = false.into();
+                forbid_additional_properties(&mut parameters);
             }
             serde_json::json!({
                 "properties": {
@@ -535,6 +535,31 @@ fn tools_json_schema(
         schema["maxItems"] = serde_json::json!(1);
     }
     schema
+}
+
+/// OpenAI strict tool schemas reject extra properties at every object depth.
+/// Preserve an explicit `additionalProperties` declaration where supplied;
+/// strict mode only fills in the omitted cases.
+fn forbid_additional_properties(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(object) => {
+            if (object.get("type").and_then(serde_json::Value::as_str) == Some("object")
+                || object.contains_key("properties"))
+                && !object.contains_key("additionalProperties")
+            {
+                object.insert("additionalProperties".into(), false.into());
+            }
+            for value in object.values_mut() {
+                forbid_additional_properties(value);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                forbid_additional_properties(value);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Convert a CompletionRequest's sampling fields into rllm SamplingParams.
@@ -1422,6 +1447,59 @@ mod tests {
         assert_eq!(any_of.len(), 2);
         assert_eq!(any_of[0]["properties"]["name"]["enum"][0], "get_weather");
         assert_eq!(any_of[0]["required"], serde_json::json!(["name", "parameters"]));
+    }
+
+    #[test]
+    fn strict_tool_schema_forbids_extra_properties_recursively() {
+        let mut tool: ChatCompletionTool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "nested",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {"type": "array", "items": {
+                            "type": "object", "properties": {
+                                "child": {"type": "object", "properties": {}}
+                            }
+                        }}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        tool.function.strict = Some(true);
+        let req = ChatCompletionRequest {
+            model: "m".into(),
+            messages: vec![],
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            stream: None,
+            stream_options: None,
+            stop: None,
+            n: None,
+            logprobs: None,
+            top_logprobs: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            seed: None,
+            structured_outputs: None,
+            response_format: None,
+            tools: Some(vec![tool]),
+            tool_choice: Some(ToolChoice::Mode(ToolChoiceMode::Required)),
+            parallel_tool_calls: None,
+            chat_template_kwargs: None,
+        };
+        let schema = tools_json_schema(req.tools.as_deref().unwrap(), None);
+        let params = &schema["items"]["anyOf"][0]["properties"]["parameters"];
+        assert_eq!(params["additionalProperties"], false);
+        assert_eq!(params["properties"]["items"]["items"]["additionalProperties"], false);
+        assert_eq!(
+            params["properties"]["items"]["items"]["properties"]["child"]["additionalProperties"],
+            false
+        );
     }
 
     #[test]

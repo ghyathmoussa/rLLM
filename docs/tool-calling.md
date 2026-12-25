@@ -33,12 +33,37 @@ function) parses the entire response as bare JSON.
 
 ## Streaming
 
-OpenAI chat and Anthropic HTTP streams can emit arguments for the first
-call while generation continues. This requires a leading Hermes, Mistral,
-Llama JSON or constrained array call with `name` followed by an object
-in `arguments` or `parameters`. Other formats, prefixed prose, subsequent
-calls and gRPC tool calls use the completed output. Validate the final
-arguments before executing a tool.
+OpenAI chat, Anthropic HTTP, and gRPC streams emit tool-call deltas as soon
+as the parser has a safe boundary. Incremental JSON arguments are supported
+for Hermes, Mistral, Llama JSON, Llama function, and DeepSeek V3. Pythonic
+calls are emitted when the bracketed call list closes; Qwen3-Coder calls are
+emitted independently when each `</function>` closes, including multiple
+calls in one response. Subsequent calls are assigned increasing `index`
+values and are not replayed in the final chunk. Validate the final arguments
+before executing a tool.
+
+The official SDK smoke test uses these settings. It sends `/no_think`, passes
+OpenAI's `chat_template_kwargs.enable_thinking=false`, and uses Anthropic's
+`thinking: {"type":"disabled"}` so short `max_tokens` is spent on visible
+text rather than optional reasoning:
+
+```bash
+export RLLM_BASE_URL=http://127.0.0.1:8000   # optional; defaults to this
+export RLLM_MODEL=Qwen/Qwen2.5-0.5B-Instruct  # required; must match the served model
+export RLLM_API_KEY=rllm-local                # optional; only needed with --api-key
+python scripts/sdk_smoke.py
+```
+
+The four official SDK cases (OpenAI and Anthropic, streaming and
+non-streaming) were verified against a local Qwen/Qwen3-0.6B CPU server on
+2026-12-24. The script checks non-empty visible text and the expected SDK
+stream/content-block shapes; it does not claim native tool-call quality.
+
+Start the server with matching parser/template settings when checking native
+tool calls, for example `--tool-call-parser qwen3_coder` or
+`--tool-call-parser pythonic`. The smoke script itself only checks ordinary
+text streaming; tool-call streaming can be exercised with a request that
+includes `tools` and `stream: true`.
 
 ## `tool_choice` enforcement
 

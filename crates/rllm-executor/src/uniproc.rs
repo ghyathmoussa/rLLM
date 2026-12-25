@@ -201,7 +201,15 @@ impl Executor for UniProcExecutor {
                     .reshape((1, batch.token_ids.len()))?;
                 let positions: Vec<usize> = batch.positions.iter().map(|&p| p as usize).collect();
 
-                match self.worker.forward_paged_batch(&input_ids, &positions, &attn_meta, None) {
+                let lora_meta = self
+                    .worker
+                    .lora_batch_meta_for_batch(&batch.request_ids, &batch.tokens_per_seq)?;
+                match self.worker.forward_paged_batch(
+                    &input_ids,
+                    &positions,
+                    &attn_meta,
+                    Some(&lora_meta),
+                ) {
                     Ok(logits) => {
                         batched_logits = Some(logits);
                     }
@@ -594,5 +602,9 @@ impl Executor for UniProcExecutor {
 
     fn loaded_lora_adapter_ids(&self) -> Vec<String> {
         self.worker.loaded_lora_adapter_ids()
+    }
+
+    fn lora_cache_namespace(&self, adapter_id: &str) -> Option<String> {
+        self.worker.lora_cache_namespace(adapter_id)
     }
 }

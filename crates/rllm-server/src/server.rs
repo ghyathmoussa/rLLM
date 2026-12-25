@@ -15,6 +15,7 @@ use rllm_core::{
     config::{CacheConfig, ModelConfig, PrefixHashAlgorithm, SchedulerConfig, SchedulingPolicy},
     dtype::DType,
     ids::RequestId,
+    optimizations::LoraConfig,
     output::FinishReason,
     request::InferenceRequest,
 };
@@ -427,16 +428,34 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     // upper bound. The executor profiles real GPU memory after loading weights
     // and returns the actual number of blocks it could allocate.
     let kv_config = kv_cache_config(&model_config, args);
-    let cache_config = cache_config(args, &model_config);
+    let mut cache_config = cache_config(args, &model_config);
     let scheduler_config = scheduler_config(args);
 
     // The CUDA feature is not available on macOS (and is optional on Linux).
     // Keep the scheduler/executor usable with Candle's CPU backend rather than
     // constructing a logical CUDA worker that cannot load its model.
     let worker_device = default_worker_device();
+    if !worker_device.is_cuda() {
+        // The legacy CPU executor owns per-request KV tensors and does not
+        // read shared prefix-cache blocks. Keep cache hits disabled there.
+        cache_config.enable_prefix_caching = false;
+    }
 
     let worker = Worker::new(0, model_config.clone(), worker_device.clone(), BLOCK_SIZE);
     let mut executor = UniProcExecutor::new(worker);
+    let lora_config = LoraConfig {
+        max_loras: args.max_loras,
+        max_lora_rank: args.max_lora_rank,
+        max_cpu_loras: args.max_cpu_loras,
+    };
+    lora_config.validate().map_err(anyhow::Error::msg)?;
+    if args.enable_lora {
+        executor.worker_mut().set_lora_limits(
+            lora_config.max_loras,
+            lora_config.max_lora_rank,
+            lora_config.max_cpu_loras,
+        )?;
+    }
     executor.set_eos_token_id(eos_token_id);
     set_structured_outputs_backend(args.structured_outputs_backend);
     #[cfg(feature = "structured")]
@@ -462,11 +481,7 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     let mut scheduler =
         Scheduler::new(scheduler_config, &cache_config, num_gpu_blocks, model_config.max_model_len);
 
-    anyhow::ensure!(args.max_loras > 0 && args.max_lora_rank > 0, "LoRA limits must be positive");
     scheduler.set_max_loras(args.max_loras);
-    if args.enable_lora {
-        executor.worker_mut().set_max_lora_rank(args.max_lora_rank);
-    }
     let device = worker_device.to_string();
     let architecture = model_config.architecture.clone();
     let core = EngineCore::new(Box::new(executor), scheduler, eos_token_id)
@@ -586,7 +601,7 @@ fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> CacheConfig {
         cpu_swap_bytes: 0,
         cache_dtype,
         num_gpu_blocks: num_cache_blocks(args, model_config.max_model_len),
-        enable_prefix_caching: args.enable_prefix_caching && !args.enable_lora,
+        enable_prefix_caching: args.enable_prefix_caching,
         prefix_hash_algorithm: PrefixHashAlgorithm::Sha256Cbor,
         sliding_window: None,
     }
@@ -769,7 +784,7 @@ async fn list_models_handler(State(state): State<AppState>) -> Json<ModelListRes
     })
 }
 
-#[tracing::instrument(skip(state), name = "http_chat_completions")]
+#[tracing::instrument(skip(state, req), name = "http_chat_completions")]
 async fn chat_completions_handler(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
@@ -1070,9 +1085,8 @@ async fn chat_completions_handler(
                             reasoning_content,
                             tool_calls: parsed.tool_calls.as_deref().and_then(|calls| {
                                 let mut deltas = tool_calls_to_deltas(calls);
-                                if arguments.started() {
-                                    deltas.retain(|d| d.index != 0);
-                                }
+                                let emitted = arguments.emitted_call_count() as u32;
+                                deltas.retain(|d| d.index >= emitted);
                                 (!deltas.is_empty()).then_some(deltas)
                             }),
                         };
@@ -1222,7 +1236,7 @@ async fn chat_completions_handler(
     }
 }
 
-#[tracing::instrument(skip(state), name = "http_completions")]
+#[tracing::instrument(skip(state, req), name = "http_completions")]
 async fn completions_handler(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,

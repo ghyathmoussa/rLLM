@@ -6,15 +6,17 @@
 //!
 //! - attributes are emitted in declaration order (XML attribute order is
 //!   insignificant, so this loses no expressiveness for the consumer);
-//! - `anyAttribute` admits no extra attributes;
+//! - `anyAttribute` is rejected (accepting only declared attributes would
+//!   silently discard the wildcard's namespace semantics);
 //! - `xs:any` admits the schema's own global elements when its namespace
 //!   constraint allows them;
-//! - when several derivation steps each carry a `pattern`, the most derived
-//!   one is enforced (CFG intersection is not computable in general);
-//! - range facets are exact for integer types; for `decimal` they only fix
-//!   the sign; for floats and date/time types they are not enforced;
+//! - patterns over restricted base types are rejected when their intersection
+//!   cannot be represented exactly (CFG intersection is not computable in
+//!   general);
+//! - range facets are exact for integer types; range facets on other value
+//!   families are rejected;
 //! - identity constraints (`key`, `keyref`, `unique`) and XSD 1.1
-//!   assertions are not context-free and are ignored.
+//!   assertions are not context-free and are rejected.
 //!
 //! External references (`import`, `include`, `redefine`, `override`) are
 //! rejected: the schema must be self-contained.
@@ -44,6 +46,7 @@ const MAX_EXACT_ALL: usize = 10;
 /// any non-abstract global element may be the document element.
 pub fn xsd_to_ebnf(xsd: &str, root_element: Option<&str>) -> Result<String> {
     let doc = Document::parse(xsd).context("XSD is not well-formed XML")?;
+    validate_supported_schema(&doc)?;
     let mut compiler = Compiler::new(&doc)?;
     compiler.compile(root_element)
 }
@@ -110,6 +113,55 @@ struct Compiler<'a, 'i> {
 
 fn is_xsd<'a, 'i>(n: &Node<'a, 'i>, local: &str) -> bool {
     n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == Some(XSD_NS)
+}
+
+fn xsd_bool(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("true" | "1"))
+}
+
+/// Reject XSD components whose semantics cannot be represented by the
+/// context-free grammar emitted here.  It is important to reject these rather
+/// than silently dropping them: dropping a constraint can make the generated
+/// grammar accept an instance that the caller's schema rejects.
+fn validate_supported_schema<'i>(doc: &Document<'i>) -> Result<()> {
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if n.tag_name().namespace() != Some(XSD_NS)
+            || n.ancestors().any(|a| is_xsd(&a, "annotation"))
+        {
+            continue;
+        }
+        let name = n.tag_name().name();
+        match name {
+            "schema" | "element" | "complexType" | "simpleType" | "sequence" | "choice" | "all"
+            | "group" | "any" | "attribute" | "attributeGroup" | "simpleContent"
+            | "complexContent" | "extension" | "restriction" | "list" | "union" | "enumeration"
+            | "pattern" | "length" | "minLength" | "maxLength" | "minInclusive"
+            | "maxInclusive" | "minExclusive" | "maxExclusive" | "totalDigits"
+            | "fractionDigits" | "annotation" => {}
+            "import" | "include" | "redefine" | "override" => {
+                bail!("xs:{name} is not supported: inline all referenced schemas into one document")
+            }
+            "key" | "keyref" | "unique" => bail!(
+                "xs:{name} is not supported: identity constraints require cross-element state"
+            ),
+            "assert" | "assertion" => {
+                bail!("xs:{name} is not supported: XPath assertions are not context-free")
+            }
+            "anyAttribute" => bail!(
+                "xs:anyAttribute is not supported: arbitrary attributes cannot be represented safely"
+            ),
+            "whiteSpace" => bail!(
+                "xs:whiteSpace is not supported: whitespace normalization is not represented safely"
+            ),
+            "explicitTimezone" => {
+                bail!("xs:explicitTimezone is not supported for this grammar backend")
+            }
+            "notation" | "defaultOpenContent" | "openContent" | "defaultAttributes"
+            | "alternative" => bail!("xs:{name} is not supported"),
+            other => bail!("unsupported XSD component xs:{other}"),
+        }
+    }
+    Ok(())
 }
 
 fn xsd_children<'a, 'i>(n: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
@@ -195,7 +247,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     "xs:{} is not supported: inline all referenced schemas into one document",
                     n.tag_name().name()
                 ),
-                "notation" | "defaultOpenContent" => continue,
+                "notation" | "defaultOpenContent" => {
+                    // validate_supported_schema normally catches these; keep
+                    // this branch defensive for future callers of Compiler.
+                    bail!("xs:{} is not supported", n.tag_name().name())
+                }
                 other => bail!("unexpected top-level schema component xs:{other}"),
             };
             let name = name
@@ -228,7 +284,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     .elements
                     .values()
                     .copied()
-                    .filter(|e| e.attribute("abstract") != Some("true"))
+                    .filter(|e| !xsd_bool(e.attribute("abstract")))
                     .collect();
                 els.sort_by_key(|e| e.attribute("name"));
                 els
@@ -359,7 +415,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             if !seen.insert(el.id()) {
                 continue;
             }
-            if el.attribute("abstract") != Some("true") {
+            if !xsd_bool(el.attribute("abstract")) {
                 members.push(el);
             }
             if let Some(name) = el.attribute("name") {
@@ -432,7 +488,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             }
         };
         let mut body = format!("{start} {attrs} ({full}");
-        if decl.attribute("nillable") == Some("true") {
+        if xsd_bool(decl.attribute("nillable")) {
             self.needs_xsi = true;
             body.push_str(" | \" xsi:nil=\\\"true\\\"\" xml-ws \"/>\"");
         }
@@ -482,11 +538,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
         if let Some(info) = self.complex_memo.get(&ct.id()) {
             return Ok(info.clone());
         }
-        let mixed = ct.attribute("mixed") == Some("true");
+        let mixed = xsd_bool(ct.attribute("mixed"));
         let info = if let Some(sc) = child(ct, "simpleContent") {
             self.simple_content(sc)?
         } else if let Some(cc) = child(ct, "complexContent") {
-            let mixed = mixed || cc.attribute("mixed") == Some("true");
+            let mixed = mixed || xsd_bool(cc.attribute("mixed"));
             let mut info = self.complex_content(cc)?;
             info.mixed |= mixed;
             info
@@ -522,7 +578,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
     }
 
     fn complex_content(&mut self, cc: Node<'a, 'i>) -> Result<ComplexInfo> {
-        let mixed = cc.attribute("mixed") == Some("true");
+        let mixed = xsd_bool(cc.attribute("mixed"));
         let sep = if mixed { "xml-text" } else { "xml-ws" };
         if let Some(ext) = child(cc, "extension") {
             let base = self.base_complex(ext)?;
@@ -696,11 +752,10 @@ impl<'a, 'i> Compiler<'a, 'i> {
             return Ok("\"\"".into());
         }
         if items.len() > MAX_EXACT_ALL {
-            let parts: Vec<_> = items
-                .iter()
-                .map(|(r, req)| if *req { r.clone() } else { format!("({r})?") })
-                .collect();
-            return Ok(format!("({})", parts.join(" ")));
+            bail!(
+                "xs:all with {} members exceeds the exact grammar limit of {MAX_EXACT_ALL}",
+                items.len()
+            );
         }
         let full = (1u32 << items.len()) - 1;
         let prefix = self.b.reserve("all");
@@ -727,6 +782,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
     fn any_particle(&mut self, n: Node<'a, 'i>, sep: &str) -> Result<String> {
         let ns = n.attribute("namespace").unwrap_or("##any");
+        if ns.split_whitespace().any(|t| t == "##other") {
+            bail!("xs:any namespace ##other is not supported safely");
+        }
+        if n.attribute("processContents").is_some_and(|p| p != "strict") {
+            bail!("xs:any processContents must be strict");
+        }
         let allows_schema = ns.split_whitespace().any(|t| match t {
             "##any" => true,
             "##targetNamespace" => true,
@@ -738,7 +799,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             .elements
             .values()
             .copied()
-            .filter(|e| e.attribute("abstract") != Some("true"))
+            .filter(|e| !xsd_bool(e.attribute("abstract")))
             .collect();
         els.sort_by_key(|e| e.attribute("name"));
         if !allows_schema || els.is_empty() {
@@ -817,7 +878,9 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     self.restriction_nullable(res, base)
                 } else if let Some(list) = child(n, "list") {
                     let _ = list;
-                    Ok(false)
+                    // The lexical space of every XSD list includes the empty
+                    // list (unless a length facet subsequently excludes it).
+                    Ok(true)
                 } else if let Some(union) = child(n, "union") {
                     for t in union.attribute("memberTypes").unwrap_or("").split_whitespace() {
                         if self.simple_nullable(self.resolve_simple(union, t)?)? {
@@ -977,7 +1040,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                             })?)
                         };
                         let r = self.simple_rule(item, ctx)?;
-                        format!("{r} (\" \" {r})*")
+                        format!("\"\" | {r} (\" \" {r})*")
                     } else if let Some(union) = child(n, "union") {
                         let mut alts = Vec::new();
                         for t in union.attribute("memberTypes").unwrap_or("").split_whitespace() {
@@ -1039,6 +1102,44 @@ impl<'a, 'i> Compiler<'a, 'i> {
         ctx: Ctx,
     ) -> Result<String> {
         let facets = Facets::parse(res)?;
+        let (family, builtin_name) = self.family_of(base)?;
+
+        // A pattern is an intersection with the base lexical space in XSD.
+        // We can represent that exactly for the string/token families, but
+        // replacing a numeric/date base with the pattern alone would widen
+        // the accepted language.  Reject such schemas instead of weakening
+        // their constraint silently.
+        if !facets.patterns.is_empty() {
+            if !matches!(family, Family::String | Family::Token) {
+                bail!("xs:pattern on {:?} types is not representable safely", family);
+            }
+            if let SimpleRef::Node(n) = base {
+                if has_facets(n) {
+                    bail!("xs:pattern over a restricted base is not representable safely");
+                }
+            }
+        }
+        if facets.length_range()?.is_some()
+            && !matches!(family, Family::String | Family::Token | Family::HexBinary | Family::List)
+        {
+            bail!("length facets are unsupported for {:?} types", family);
+        }
+        if facets.total_digits.is_some() || facets.fraction_digits.is_some() {
+            if !matches!(family, Family::Integer | Family::Decimal) {
+                bail!("digit facets are unsupported for {:?} types", family);
+            }
+            if matches!(family, Family::Integer)
+                && facets.fraction_digits.is_some_and(|digits| digits != 0)
+            {
+                bail!("fractionDigits greater than zero is invalid for integer types");
+            }
+        }
+        if facets.has_range() && !matches!(family, Family::Integer) {
+            // Decimal/date/time/float comparisons need value-aware arithmetic
+            // that an EBNF lexical grammar cannot express exactly.  Integer
+            // ranges are handled below with exact digit grammars.
+            bail!("range facets are only supported exactly for integer types");
+        }
         if !facets.enumeration.is_empty() {
             let alts: Vec<_> =
                 facets.enumeration.iter().map(|v| string_literal(&xml_escape(v, ctx))).collect();
@@ -1058,7 +1159,6 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 .collect();
             return Ok(alts?.join(" | "));
         }
-        let (family, builtin_name) = self.family_of(base)?;
         let base_rule = self.simple_rule(base, ctx)?;
         match family {
             Family::Integer => {
@@ -1314,6 +1414,13 @@ impl Facets {
             bail!("maxLength is smaller than minLength");
         }
         Ok(Some((min, self.max_length)))
+    }
+
+    fn has_range(&self) -> bool {
+        self.min_inclusive.is_some()
+            || self.max_inclusive.is_some()
+            || self.min_exclusive.is_some()
+            || self.max_exclusive.is_some()
     }
 
     fn parse_int(s: &str) -> Result<i128> {
