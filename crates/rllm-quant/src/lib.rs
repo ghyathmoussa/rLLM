@@ -11,6 +11,8 @@ pub mod mxfp;
 #[cfg(feature = "candle-backend")]
 pub mod nvfp;
 #[cfg(feature = "candle-backend")]
+pub mod packed;
+#[cfg(feature = "candle-backend")]
 pub mod qtensor;
 #[cfg(feature = "candle-backend")]
 pub mod unquant;
@@ -25,6 +27,11 @@ pub use method::{LinearMethod, QuantMethodFactory, WeightSource, factory_from_co
 pub use mxfp::{MxfpLinear, MxfpWeightOnlyFactory};
 #[cfg(feature = "candle-backend")]
 pub use nvfp::{NvfpLinear, NvfpWeightOnlyFactory};
+#[cfg(feature = "candle-backend")]
+pub use packed::{
+    Fp8WeightOnlyFactory, Fp8WeightOnlyLinear, PackedLinear, PackedLinearFactory, dequantize_awq,
+    dequantize_gptq,
+};
 #[cfg(feature = "candle-backend")]
 pub use qtensor::QuantTensor;
 pub use schema::QuantSchema;

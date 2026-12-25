@@ -41,6 +41,7 @@ What rLLM provides:
 
 - **OpenAI-compatible API** – Drop-in replacement for existing OpenAI client code
 - **Structured outputs** – JSON Schema, XSD-constrained XML, regex, choice, and Lark/EBNF grammars via pluggable XGrammar and Guidance (llguidance) backends ([guide](docs/structured-outputs.md))
+- **Quantization** – Strict GPTQ/AWQ/FP8/INT8/MXFP/NVFP/GGUF dispatch with explicit layout rejection and runtime quantization metadata ([guide](docs/quantization.md))
 - **LoRA adapters** – Select a configured PEFT adapter by model name ([guide](docs/multi-lora.md)).
 - **Reasoning outputs** – Splits `<think>`-style and plain-text thinking sections into a separate `reasoning_content` field ([guide](docs/reasoning-outputs.md))
 - **Tool calling** – Per-model-family parsers (hermes, mistral, llama3_json, pythonic, qwen3_coder, deepseek_v3), `tool_choice` enforcement via structured outputs, multi-part message content, and the `developer` role ([guide](docs/tool-calling.md))
@@ -57,7 +58,7 @@ What rLLM provides:
 - **Beam-search sampler** – Deterministic multi-hypothesis decoding with length penalty and typed errors
 - **Llama, Qwen & DeepSeek support** – Llama-family architectures, text-only Qwen2/Qwen2.5/Qwen3 dense and MoE decoders, and native DeepSeek V2/V3/R1 with MLA + MoE
 - **GGUF support** – Direct single-file loading of pre-quantized GGUF models on CPU and GPU
-- **AWQ & GPTQ support** – High-performance 4-bit quantized inference via optimized fused CUDA kernels and CPU fallbacks
+- **AWQ & GPTQ support** – Classic 4-bit packed inference via optimized CUDA kernels and CPU reference dequantization; GPTQ v2, AWQ GEMV/Marlin, and zero-point-free AWQ layouts are rejected ([guide](docs/quantization.md))
 
 ---
 
@@ -243,7 +244,7 @@ We provide multi-stage, optimized Docker builds for CPU-only and GPU-accelerated
 | `--grpc-host` | (same as `--host`) | gRPC host to bind to |
 | `--grpc-port` | `50051` | gRPC port to bind to |
 | `--dtype` | `auto` | Data type (`auto`, `fp16`, `bf16`, `fp32`) |
-| `--quantization` | `auto` | Quantization format (`auto`, `none`, `fp8`, `mxfp8`, `mxfp4`, `nvfp4`, `int8`, `int4`, `gguf`, `gptq`, `awq`, `compressed-tensors`, `modelopt`, `torchao`) |
+| `--quantization` | `auto` | Quantization format (`auto`, `none`, `fp8` E4M3, `gptq`, `awq`, `mxfp8`, `mxfp4`, `nvfp4`, `int8`, `gguf`, `compressed-tensors`; INT4, ModelOpt/TorchAO, and activation-quantized layouts are rejected) |
 | `--quant-bits` | (none) | Quantization bit width, such as `8` for INT8 |
 | `--quant-group-size` | (none) | Quantization group size for formats that use grouped weights |
 | `--max-model-len` | (auto) | Maximum model context length |

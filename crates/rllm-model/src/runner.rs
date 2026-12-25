@@ -224,6 +224,93 @@ impl ModelRunner {
 mod tests {
     use super::ModelRunner;
 
+    fn packed_safetensors_smoke(
+        env_name: &str,
+        expected_arch: &str,
+        expected_packed: usize,
+        generation_prompt: &[u32],
+        expected_first_token: u32,
+    ) -> anyhow::Result<()> {
+        let path = std::env::var(env_name)?;
+        let runner = ModelRunner::from_dir(&path)?;
+        assert_eq!(runner.config().architecture, expected_arch);
+        let packed = runner.quantized_layer_count();
+        assert!(
+            packed == expected_packed,
+            "{} loaded {packed} packed linears; expected {expected_packed}",
+            runner.config().architecture
+        );
+        let generated = runner.generate(&[1, 2], 3)?;
+        assert_eq!(generated.len(), 3, "packed checkpoint failed a short CPU/GPU generation");
+        let generated = runner.generate(generation_prompt, generation_prompt.len() + 1)?;
+        assert_eq!(
+            generated.get(generation_prompt.len()),
+            Some(&expected_first_token),
+            "packed checkpoint produced an unexpected first token"
+        );
+        eprintln!(
+            "loaded {} from {path} on {} with {packed} packed linear layers",
+            runner.config().architecture,
+            runner.device_description(),
+        );
+        Ok(())
+    }
+
+    /// Local SafeTensors integration fixture. Set RLLM16_QWEN_AWQ to the
+    /// downloaded Qwen2.5-0.5B-Instruct-AWQ directory.
+    #[test]
+    #[ignore = "requires local Qwen AWQ checkpoint; set RLLM16_QWEN_AWQ"]
+    fn qwen_awq_safetensors_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_smoke(
+            "RLLM16_QWEN_AWQ",
+            "Qwen2ForCausalLM",
+            168,
+            &[785, 6722, 315, 9625, 374],
+            12095,
+        )
+    }
+
+    /// Local SafeTensors integration fixture. Set RLLM16_QWEN_GPTQ to the
+    /// downloaded Qwen2.5-0.5B-Instruct-GPTQ-Int4 directory.
+    #[test]
+    #[ignore = "requires local Qwen GPTQ checkpoint; set RLLM16_QWEN_GPTQ"]
+    fn qwen_gptq_safetensors_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_smoke(
+            "RLLM16_QWEN_GPTQ",
+            "Qwen2ForCausalLM",
+            168,
+            &[785, 6722, 315, 9625, 374],
+            12095,
+        )
+    }
+
+    /// Local SafeTensors integration fixture. The TinyLlama GPTQ checkpoint
+    /// uses `desc_act` and a per-input-channel `g_idx` tensor.
+    #[test]
+    #[ignore = "requires local TinyLlama GPTQ checkpoint; set RLLM16_TINYLLAMA_GPTQ"]
+    fn tinyllama_gptq_safetensors_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_smoke(
+            "RLLM16_TINYLLAMA_GPTQ",
+            "LlamaForCausalLM",
+            154,
+            &[1, 450, 7483, 310, 3444, 338],
+            3681,
+        )
+    }
+
+    /// Local SafeTensors integration fixture for the TinyLlama AWQ layout.
+    #[test]
+    #[ignore = "requires local TinyLlama AWQ checkpoint; set RLLM16_TINYLLAMA_AWQ"]
+    fn tinyllama_awq_safetensors_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_smoke(
+            "RLLM16_TINYLLAMA_AWQ",
+            "LlamaForCausalLM",
+            154,
+            &[1, 450, 7483, 310, 3444, 338],
+            3681,
+        )
+    }
+
     /// Opt-in real-model smoke test. Set RLLM_QWEN_GGUF to a Qwen2 or
     /// Qwen3 dense or MoE GGUF file and run with --features cuda -- --ignored.
     #[test]

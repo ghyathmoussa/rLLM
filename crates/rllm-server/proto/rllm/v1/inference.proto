@@ -29,6 +29,11 @@ message ModelInfo {
   string object = 2;
   uint64 created = 3;
   string owned_by = 4;
+  optional string quantization = 5;
+  optional uint32 quant_bits = 6;
+  uint64 quantized_layer_count = 7;
+  uint64 packed_layer_count = 8;
+  uint64 transformer_layer_count = 9;
 }
 
 message ChatMessage {

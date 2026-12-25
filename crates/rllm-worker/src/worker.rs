@@ -60,6 +60,7 @@ pub struct Worker {
     max_lora_rank: Option<usize>,
     max_loras: usize,
     max_cpu_loras: usize,
+    int8_calibration_tokens: Option<Vec<u32>>,
 }
 
 impl Worker {
@@ -97,11 +98,27 @@ impl Worker {
             max_lora_rank: None,
             max_loras: 1,
             max_cpu_loras: 8,
+            int8_calibration_tokens: None,
         }
     }
 
     pub fn set_max_lora_rank(&mut self, rank: usize) {
         self.max_lora_rank = Some(rank);
+    }
+
+    /// Set representative token IDs used by INT8 KV-cache calibration.
+    pub fn set_int8_calibration_tokens(&mut self, tokens: Vec<u32>) -> Result<()> {
+        crate::calibration::validate_calibration_tokens(
+            &tokens,
+            self.model_config.vocab_size,
+            self.model_config.max_model_len,
+        )?;
+        self.int8_calibration_tokens = Some(tokens);
+        Ok(())
+    }
+
+    pub fn int8_calibration_tokens(&self) -> Option<&[u32]> {
+        self.int8_calibration_tokens.as_deref()
     }
     pub fn set_lora_limits(
         &mut self,
@@ -899,6 +916,20 @@ impl Worker {
         #[cfg(not(feature = "candle-backend"))]
         {
             0
+        }
+    }
+
+    /// Number of linears using the model's packed GPTQ/AWQ representation.
+    ///
+    /// The Candle model reports the number of quantized linears after loading;
+    /// for the only packed formats currently supported by the model path that
+    /// count is exactly the number of packed layers. Other quantized formats
+    /// (INT8, GGUF, etc.) use different representations and report zero here.
+    pub fn packed_layer_count(&self) -> usize {
+        match self.model_config.quantization.as_ref().map(|q| q.kind) {
+            Some(rllm_core::config::QuantizationKind::GPTQ)
+            | Some(rllm_core::config::QuantizationKind::AWQ) => self.quantized_layer_count(),
+            _ => 0,
         }
     }
 

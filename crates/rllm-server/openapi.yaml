@@ -4,7 +4,7 @@ info:
   description: |
     OpenAI-compatible HTTP API for rLLM, a high-performance Rust Large Language Model (LLM) inference engine.
     Supports token streaming, continuous batching, and Prometheus metrics.
-  version: 1.5.0
+  version: 1.6.0
 servers:
   - url: /
     description: Current Server Host
@@ -42,6 +42,18 @@ paths:
                   # HELP rllm_requests_total Total requests received
                   # TYPE rllm_requests_total counter
                   rllm_requests_total 42
+
+  /debug/model:
+    get:
+      summary: Loaded model metadata
+      description: Available when the server starts with --enable-debug-endpoints.
+      responses:
+        '200':
+          description: Actual loaded model and quantization metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DebugModelResponse'
 
   /v1/load_lora_adapter:
     post:
@@ -340,6 +352,48 @@ components:
         owned_by:
           type: string
           example: rllm
+        quantization:
+          type: string
+          nullable: true
+          description: Actual loaded weight quantization format.
+          example: gptq
+        quant_bits:
+          type: integer
+          nullable: true
+          description: Quantized weight bit width when applicable.
+          example: 4
+        quantized_layer_count:
+          type: integer
+          nullable: true
+          description: Number of loaded linear layers using a quantized method.
+          example: 225
+        packed_layer_count:
+          type: integer
+          nullable: true
+          description: Number of loaded GPTQ/AWQ packed linear projections; this is not the transformer block count.
+          example: 168
+        transformer_layer_count:
+          type: integer
+          nullable: true
+          description: Number of transformer blocks in the loaded model.
+          example: 24
+
+    DebugModelResponse:
+      type: object
+      required: [model, loaded]
+      properties:
+        model: {type: string}
+        loaded: {type: boolean}
+        model_dir: {type: string, nullable: true}
+        architecture: {type: string, nullable: true}
+        device: {type: string, nullable: true}
+        quantization: {type: string, nullable: true}
+        bits: {type: integer, nullable: true}
+        group_size: {type: integer, nullable: true}
+        kv_cache_dtype: {type: string, nullable: true}
+        quantized_layer_count: {type: integer, nullable: true}
+        packed_layer_count: {type: integer, nullable: true, description: Packed GPTQ/AWQ linear projections, not transformer blocks}
+        transformer_layer_count: {type: integer, nullable: true}
 
     ChatMessage:
       type: object

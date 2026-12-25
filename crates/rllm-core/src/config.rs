@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::DType;
@@ -48,11 +50,110 @@ pub enum QuantizationKind {
     TorchAO,
 }
 
+impl QuantizationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::FP8 => "fp8",
+            Self::GPTQ => "gptq",
+            Self::AWQ => "awq",
+            Self::BitsAndBytes => "bitsandbytes",
+            Self::MXFP8 => "mxfp8",
+            Self::MXFP4 => "mxfp4",
+            Self::NVFP4 => "nvfp4",
+            Self::Int8 => "int8",
+            Self::Int4 => "int4",
+            Self::Gguf => "gguf",
+            Self::CompressedTensors => "compressed-tensors",
+            Self::ModelOpt => "modelopt",
+            Self::TorchAO => "torchao",
+        }
+    }
+}
+
+impl fmt::Display for QuantizationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantizationConfig {
     pub kind: QuantizationKind,
     pub group_size: Option<usize>,
     pub bits: Option<usize>,
+}
+
+impl QuantizationConfig {
+    /// Validate the explicit weight-quantization settings before model loading.
+    ///
+    /// This intentionally validates only layouts implemented by rLLM's current
+    /// model paths.  A caller must not turn an invalid or unsupported format
+    /// into the ordinary floating-point path by ignoring an error here.
+    pub fn validate(&self) -> Result<(), String> {
+        use QuantizationKind::*;
+
+        match self.kind {
+            None => {
+                if self.bits.is_some() || self.group_size.is_some() {
+                    return Err("unquantized models cannot specify bits or group_size".into());
+                }
+            }
+            GPTQ | AWQ => {
+                if self.bits != Some(4) {
+                    return Err(format!(
+                        "{} quantization currently supports only 4 bits",
+                        self.kind
+                    ));
+                }
+                if self.group_size.unwrap_or(0) == 0 {
+                    return Err(format!(
+                        "{} quantization requires a positive group_size",
+                        self.kind
+                    ));
+                }
+            }
+            FP8 => {
+                if self.bits.is_some_and(|bits| bits != 8) {
+                    return Err("FP8 quantization requires 8 bits".into());
+                }
+            }
+            Int8 => {
+                if self.bits != Some(8) {
+                    return Err("INT8 quantization requires 8 bits".into());
+                }
+            }
+            Int4 => {
+                return Err(
+                    "INT4 weight quantization is not supported by the current weight loaders"
+                        .into(),
+                );
+            }
+            MXFP8 => {
+                if self.bits != Some(8) || self.group_size.unwrap_or(0) == 0 {
+                    return Err(
+                        "MXFP8 quantization requires bits=8 and a positive group_size".into()
+                    );
+                }
+            }
+            MXFP4 | NVFP4 => {
+                if self.bits != Some(4) || self.group_size.unwrap_or(0) == 0 {
+                    return Err(format!(
+                        "{} quantization requires bits=4 and a positive group_size",
+                        self.kind
+                    ));
+                }
+            }
+            BitsAndBytes | Gguf | CompressedTensors => {}
+            ModelOpt | TorchAO => {
+                return Err(format!(
+                    "{} quantization is not supported by the current weight loaders",
+                    self.kind
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +352,54 @@ mod tests {
         let q = back.quantization.unwrap();
         assert_eq!(q.kind, QuantizationKind::GPTQ);
         assert_eq!(q.group_size, Some(128));
+    }
+
+    #[test]
+    fn quantization_validation_rejects_ambiguous_or_unsupported_layouts() {
+        assert!(
+            QuantizationConfig {
+                kind: QuantizationKind::GPTQ,
+                group_size: Some(128),
+                bits: Some(4),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            QuantizationConfig { kind: QuantizationKind::GPTQ, group_size: None, bits: Some(4) }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            QuantizationConfig {
+                kind: QuantizationKind::GPTQ,
+                group_size: Some(128),
+                bits: Some(8)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            QuantizationConfig { kind: QuantizationKind::None, group_size: Some(128), bits: None }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            QuantizationConfig { kind: QuantizationKind::ModelOpt, group_size: None, bits: None }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            QuantizationConfig { kind: QuantizationKind::Int4, group_size: None, bits: Some(4) }
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quantization_kind_has_stable_display_name() {
+        assert_eq!(QuantizationKind::CompressedTensors.to_string(), "compressed-tensors");
+        assert_eq!(QuantizationKind::FP8.as_str(), "fp8");
     }
 
     #[test]

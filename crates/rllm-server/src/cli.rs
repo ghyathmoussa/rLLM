@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 #[derive(Parser, Debug, Clone)]
@@ -96,7 +98,7 @@ pub struct ServeArgs {
     #[arg(long, default_value = "info")]
     pub log_level: String,
 
-    /// Quantization format (auto, none, fp8, mxfp8, mxfp4, nvfp4, int8, int4, compressed-tensors, modelopt, torchao)
+    /// Quantization format (auto, none, fp8-e4m3, gptq, awq, mxfp8, mxfp4, nvfp4, int8, gguf, compressed-tensors). INT4, ModelOpt/TorchAO, and activation-quantized layouts are rejected.
     #[arg(long, default_value = "auto")]
     pub quantization: String,
 
@@ -111,6 +113,11 @@ pub struct ServeArgs {
     /// KV Cache data type (auto, f16, bf16, fp8_e4m3, fp8_e5m2, int8)
     #[arg(long, default_value = "auto")]
     pub kv_cache_dtype: String,
+
+    /// JSON file containing a non-empty array of token IDs for INT8 KV-cache
+    /// calibration. IDs must be within the model vocabulary and context.
+    #[arg(long)]
+    pub int8_calibration_tokens: Option<PathBuf>,
 
     /// Enable gRPC inference API alongside HTTP
     #[arg(long, default_value_t = false)]

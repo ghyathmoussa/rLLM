@@ -179,109 +179,7 @@ pub fn dequantize_gptq(
     bits: usize,
     group_size: usize,
 ) -> Result<Tensor> {
-    let device = qweight.device();
-    if let Device::Cuda(_) = device {
-        // Dequantize on CPU. The packed-INT4 unpacking relies on I64/integer
-        // ops whose CUDA kernels are incomplete in this Candle/cudarc build
-        // (they raise "named symbol not found"). The result is cached per layer,
-        // so the host transfer is a one-time cost; the dequantized FP weights
-        // then live on the GPU for the matmul.
-        let cpu = Device::Cpu;
-        let out = dequantize_gptq_impl(
-            &qweight.to_device(&cpu)?,
-            &qzeros.to_device(&cpu)?,
-            &scales.to_device(&cpu)?,
-            &g_idx.to_device(&cpu)?,
-            bits,
-            group_size,
-            &cpu,
-        )?;
-        return out.to_device(device);
-    }
-    dequantize_gptq_impl(qweight, qzeros, scales, g_idx, bits, group_size, device)
-}
-
-#[cfg(feature = "candle-backend")]
-fn dequantize_gptq_impl(
-    qweight: &Tensor,
-    qzeros: &Tensor,
-    scales: &Tensor,
-    g_idx: &Tensor,
-    bits: usize,
-    _group_size: usize,
-    device: &Device,
-) -> Result<Tensor> {
-    if bits != 4 {
-        return Err(candle_core::Error::Msg(format!("Only 4-bit GPTQ is supported, got {bits}")));
-    }
-
-    // We expect qweight to be (in_features / 8, out_features)
-    let (packed_in_features, out_features) = qweight.dims2()?;
-    let in_features = packed_in_features * 8;
-
-    // Convert qweight from signed I32 to unsigned F64 to avoid sign-extension bugs.
-    // If it's negative, add 2^32.
-    let qweight_f64 = qweight.to_dtype(DType::F64)?;
-    let zero_w = Tensor::new(0.0f64, device)?.broadcast_as(qweight_f64.shape())?;
-    let is_neg = qweight_f64.lt(&zero_w)?;
-    let offset_w = Tensor::new(4294967296.0f64, device)?.broadcast_as(qweight_f64.shape())?;
-    let qweight_u64 = qweight_f64.add(&is_neg.to_dtype(DType::F64)?.mul(&offset_w)?)?;
-
-    // Unpack qweight (bits = 4, so 8 values per i32/i64)
-    let mut w_unpacked = Vec::with_capacity(8);
-    let c16_w = Tensor::new(16.0f64, device)?.broadcast_as(qweight_u64.shape())?;
-    for i in 0..8 {
-        let divisor = (1i64 << (4 * i)) as f64;
-        let divisor_t = Tensor::new(divisor, device)?.broadcast_as(qweight_u64.shape())?;
-        let shifted = qweight_u64.div(&divisor_t)?.floor()?;
-        let temp = shifted.div(&c16_w)?.floor()?.mul(&c16_w)?;
-        let masked = shifted.sub(&temp)?;
-        w_unpacked.push(masked);
-    }
-    // Stack along dimension 1 (shape: [packed_in_features, 8, out_features])
-    let w_stacked = Tensor::stack(&w_unpacked, 1)?;
-    // Reshape to [in_features, out_features]
-    let w_raw = w_stacked.reshape((in_features, out_features))?.to_dtype(DType::F32)?;
-
-    // Convert qzeros from signed I32 to unsigned F64.
-    let qzeros_f64 = qzeros.to_dtype(DType::F64)?;
-    let zero_z = Tensor::new(0.0f64, device)?.broadcast_as(qzeros_f64.shape())?;
-    let is_neg_z = qzeros_f64.lt(&zero_z)?;
-    let offset_z = Tensor::new(4294967296.0f64, device)?.broadcast_as(qzeros_f64.shape())?;
-    let qzeros_u64 = qzeros_f64.add(&is_neg_z.to_dtype(DType::F64)?.mul(&offset_z)?)?;
-
-    // Unpack qzeros
-    let mut z_unpacked = Vec::with_capacity(8);
-    let c16_z = Tensor::new(16.0f64, device)?.broadcast_as(qzeros_u64.shape())?;
-    let one_z = Tensor::new(1.0f32, device)?.broadcast_as(qzeros_u64.shape())?;
-    for i in 0..8 {
-        let divisor = (1i64 << (4 * i)) as f64;
-        let divisor_t = Tensor::new(divisor, device)?.broadcast_as(qzeros_u64.shape())?;
-        let shifted = qzeros_u64.div(&divisor_t)?.floor()?;
-        let temp = shifted.div(&c16_z)?.floor()?.mul(&c16_z)?;
-        let masked = shifted.sub(&temp)?;
-        let adjusted = masked.to_dtype(DType::F32)?.add(&one_z)?;
-        z_unpacked.push(adjusted);
-    }
-    // Stack along dimension 2 (shape: [num_groups, out_features / 8, 8])
-    let z_stacked = Tensor::stack(&z_unpacked, 2)?;
-    // Reshape to [num_groups, out_features]
-    let z_raw = z_stacked.reshape((qzeros.dim(0)?, out_features))?;
-
-    // Prepare g_idx (cast to U32 for index_select)
-    let g_idx_u32 = g_idx.to_dtype(DType::U32)?;
-
-    // Select scales and zero-points for each input feature
-    let select_scales = scales.index_select(&g_idx_u32, 0)?; // [in_features, out_features]
-    let select_zeros = z_raw.index_select(&g_idx_u32, 0)?; // [in_features, out_features]
-
-    // Apply dequantization formula: (W_q - ZP) * Scale
-    let target_dtype = scales.dtype();
-    let w_dequant = w_raw.sub(&select_zeros)?.mul(&select_scales.to_dtype(DType::F32)?)?;
-    let w_dequant = w_dequant.to_dtype(target_dtype)?;
-
-    // Transpose back to match [out_features, in_features] shape
-    w_dequant.t()
+    rllm_quant::dequantize_gptq(qweight, qzeros, scales, Some(g_idx), bits, group_size)
 }
 
 #[cfg(feature = "candle-backend")]
@@ -292,112 +190,7 @@ pub fn dequantize_awq(
     bits: usize,
     group_size: usize,
 ) -> Result<Tensor> {
-    let device = qweight.device();
-    if let Device::Cuda(_) = device {
-        let cpu = Device::Cpu;
-        let out = dequantize_awq_impl(
-            &qweight.to_device(&cpu)?,
-            &qzeros.to_device(&cpu)?,
-            &scales.to_device(&cpu)?,
-            bits,
-            group_size,
-            &cpu,
-        )?;
-        return out.to_device(device);
-    }
-    dequantize_awq_impl(qweight, qzeros, scales, bits, group_size, device)
-}
-
-#[cfg(feature = "candle-backend")]
-fn dequantize_awq_impl(
-    qweight: &Tensor,
-    qzeros: &Tensor,
-    scales: &Tensor,
-    bits: usize,
-    group_size: usize,
-    device: &Device,
-) -> Result<Tensor> {
-    if bits != 4 {
-        return Err(candle_core::Error::Msg(format!("Only 4-bit AWQ is supported, got {bits}")));
-    }
-
-    let (in_features, packed_out_features) = qweight.dims2()?;
-    let out_features = packed_out_features * 8;
-    let num_groups = in_features / group_size;
-
-    // Convert qweight from signed I32 to unsigned F64 to avoid sign-extension bugs.
-    // If it's negative, add 2^32.
-    let qweight_f64 = qweight.to_dtype(DType::F64)?;
-    let zero_w = Tensor::new(0.0f64, device)?.broadcast_as(qweight_f64.shape())?;
-    let is_neg = qweight_f64.lt(&zero_w)?;
-    let offset_w = Tensor::new(4294967296.0f64, device)?.broadcast_as(qweight_f64.shape())?;
-    let qweight_u64 = qweight_f64.add(&is_neg.to_dtype(DType::F64)?.mul(&offset_w)?)?;
-
-    // Unpack qweight (bits = 4, 8 values per i32/f64 word)
-    let mut w_unpacked = Vec::with_capacity(8);
-    let c16_w = Tensor::new(16.0f64, device)?.broadcast_as(qweight_u64.shape())?;
-    for i in 0..8 {
-        let divisor = (1i64 << (4 * i)) as f64;
-        let divisor_t = Tensor::new(divisor, device)?.broadcast_as(qweight_u64.shape())?;
-        let shifted = qweight_u64.div(&divisor_t)?.floor()?;
-        let temp = shifted.div(&c16_w)?.floor()?.mul(&c16_w)?;
-        let masked = shifted.sub(&temp)?;
-        w_unpacked.push(masked);
-    }
-
-    let awq_reverse_order = [0, 4, 1, 5, 2, 6, 3, 7];
-    let mut w_unpacked_reordered = Vec::with_capacity(8);
-    for &idx in &awq_reverse_order {
-        w_unpacked_reordered.push(w_unpacked[idx].clone());
-    }
-    // Stack along dimension 2 (shape: [in_features, packed_out_features, 8])
-    let w_stacked = Tensor::stack(&w_unpacked_reordered, 2)?;
-    // Reshape to [in_features, out_features]
-    let w_raw = w_stacked.reshape((in_features, out_features))?.to_dtype(scales.dtype())?;
-
-    // Convert qzeros from signed I32 to unsigned F64.
-    let qzeros_f64 = qzeros.to_dtype(DType::F64)?;
-    let zero_z = Tensor::new(0.0f64, device)?.broadcast_as(qzeros_f64.shape())?;
-    let is_neg_z = qzeros_f64.lt(&zero_z)?;
-    let offset_z = Tensor::new(4294967296.0f64, device)?.broadcast_as(qzeros_f64.shape())?;
-    let qzeros_u64 = qzeros_f64.add(&is_neg_z.to_dtype(DType::F64)?.mul(&offset_z)?)?;
-
-    // Unpack qzeros
-    let mut z_unpacked = Vec::with_capacity(8);
-    let c16_z = Tensor::new(16.0f64, device)?.broadcast_as(qzeros_u64.shape())?;
-    for i in 0..8 {
-        let divisor = (1i64 << (4 * i)) as f64;
-        let divisor_t = Tensor::new(divisor, device)?.broadcast_as(qzeros_u64.shape())?;
-        let shifted = qzeros_u64.div(&divisor_t)?.floor()?;
-        let temp = shifted.div(&c16_z)?.floor()?.mul(&c16_z)?;
-        let masked = shifted.sub(&temp)?;
-        z_unpacked.push(masked);
-    }
-
-    let mut z_unpacked_reordered = Vec::with_capacity(8);
-    for &idx in &awq_reverse_order {
-        z_unpacked_reordered.push(z_unpacked[idx].clone());
-    }
-    // Stack along dimension 2 (shape: [num_groups, packed_out_features, 8])
-    let z_stacked = Tensor::stack(&z_unpacked_reordered, 2)?;
-    // Reshape to [num_groups, out_features]
-    let z_raw = z_stacked.reshape((num_groups, out_features))?.to_dtype(scales.dtype())?;
-
-    // Expand scales and zeros to shape [in_features, out_features]
-    let scales_expanded = scales
-        .unsqueeze(1)?
-        .expand((num_groups, group_size, out_features))?
-        .reshape((in_features, out_features))?;
-    let z_expanded = z_raw
-        .unsqueeze(1)?
-        .expand((num_groups, group_size, out_features))?
-        .reshape((in_features, out_features))?;
-
-    // Apply dequantization formula: (W_q - ZP) * Scale
-    let w_dequant = w_raw.sub(&z_expanded)?.mul(&scales_expanded)?;
-
-    // Transpose back to match [out_features, in_features] shape
-    w_dequant.t()
+    rllm_quant::dequantize_awq(qweight, qzeros, scales, bits, group_size)
 }
 
 #[cfg(feature = "candle-backend")]
@@ -421,6 +214,26 @@ impl Linear {
     pub fn with_bias(mut self, bias: Tensor) -> Self {
         self.bias = Some(bias);
         self
+    }
+
+    /// Input width expected by this projection, including quantized methods.
+    pub fn in_features(&self) -> Result<usize> {
+        match &self.weight {
+            LinearWeight::Fp(weight) => weight.dim(D::Minus1),
+            LinearWeight::Method(method) => Ok(method.in_features()),
+            LinearWeight::Gptq { qweight, .. } => Ok(qweight.dim(0)? * 8),
+            LinearWeight::Awq { qweight, .. } => qweight.dim(0),
+        }
+    }
+
+    /// Output width produced by this projection, including quantized methods.
+    pub fn out_features(&self) -> Result<usize> {
+        match &self.weight {
+            LinearWeight::Fp(weight) => weight.dim(0),
+            LinearWeight::Method(method) => Ok(method.out_features()),
+            LinearWeight::Gptq { qweight, .. } => qweight.dim(1),
+            LinearWeight::Awq { qweight, .. } => Ok(qweight.dim(1)? * 8),
+        }
     }
 
     pub fn new_awq(
@@ -1602,6 +1415,50 @@ mod tests {
         let x = Tensor::randn(0.0f32, 1.0f32, (2, 10, 64), &device)?;
         let out = linear.forward(&x)?;
         assert_eq!(out.dims(), &[2, 10, 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_raw_safetensors_weight_reaches_quantized_linear_apply() -> Result<()> {
+        use std::collections::HashMap;
+
+        use rllm_quant::{Fp8WeightOnlyFactory, QuantMethodFactory, WeightSource};
+        use safetensors::tensor::{Dtype as SafeTensorDtype, TensorView};
+
+        // These bytes encode [[1, 2], [-1, 0.5]] as E4M3FN. Building and
+        // deserializing a real SafeTensors buffer verifies loader dtype
+        // conversion, rather than constructing an FP8 Candle tensor directly.
+        let raw_weight = [0x38, 0x40, 0xb8, 0x30];
+        let raw_scale = [2.0f32.to_le_bytes(), 3.0f32.to_le_bytes()].concat();
+        let weight_view = TensorView::new(SafeTensorDtype::F8_E4M3, vec![2, 2], &raw_weight)
+            .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let scale_view = TensorView::new(SafeTensorDtype::F32, vec![2], &raw_scale)
+            .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let bytes = safetensors::tensor::serialize(
+            [("proj.weight", weight_view), ("proj.weight_scale", scale_view)],
+            None,
+        )
+        .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let safetensors = safetensors::SafeTensors::deserialize(&bytes)
+            .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let mut weights = HashMap::new();
+        for name in ["proj.weight", "proj.weight_scale"] {
+            let view = safetensors
+                .tensor(name)
+                .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+            weights.insert(name.to_owned(), crate::loader::load_non_i8_view(&view, &Device::Cpu)?);
+        }
+        assert_eq!(weights["proj.weight"].dtype(), DType::F8E4M3);
+
+        let mut quantized = HashMap::new();
+        let mut source = WeightSource::new(&mut weights, &mut quantized);
+        let method = Fp8WeightOnlyFactory
+            .build_linear("proj", &mut source)
+            .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let x = Tensor::from_vec(vec![1.0f32, 1.0], (1, 2), &Device::Cpu)?;
+        let output = method.apply(&x)?.to_vec2::<f32>()?;
+        assert!((output[0][0] - 6.0).abs() < 1e-5);
+        assert!((output[0][1] + 1.5).abs() < 1e-5);
         Ok(())
     }
 
