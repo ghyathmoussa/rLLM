@@ -142,7 +142,7 @@ EOF
   `fixed`, `nillable` (`xsi:nil="true"`, with the `xsi` namespace declared on
   the root), `abstract` plus `substitutionGroup`, and recursive types.
 - **Content models**: `sequence`, `choice`, `all` (members in any order;
-  exact for up to 10 members, declaration order beyond that), named
+  exact for up to 10 members), named
   `group`, `any` (matches this schema's global elements), `mixed` content,
   and empty content written as `<x/>` or `<x></x>`.
 - **Complex types**: `complexContent` and `simpleContent` with both
@@ -158,7 +158,7 @@ EOF
     subtraction such as `[a-z-[aeiou]]`)
   - `length`, `minLength`, `maxLength` (on strings, `hexBinary` and lists)
   - `minInclusive`/`maxInclusive`/`minExclusive`/`maxExclusive`, exact on
-    integer types
+    integer types (other value families are rejected rather than weakened)
   - `totalDigits`, `fractionDigits`
 - **Namespaces**: `targetNamespace`, `elementFormDefault` and
   `attributeFormDefault`. With qualified elements, the root carries
@@ -172,18 +172,25 @@ places the grammar accepts only a valid **subset** of what the schema
 allows:
 
 - Attributes are emitted in declaration order.
-- `anyAttribute` allows no extra attributes.
+- `xs:all` groups with more than 10 members are rejected; smaller groups are
+  expanded exactly to preserve every permitted permutation.
+- `anyAttribute` is rejected: arbitrary namespace attributes cannot be
+  represented safely by the generated grammar.
 - Values use canonical forms, e.g. no leading `+` on integers and no
   surrounding whitespace on collapsed types.
-- If more than one derivation step has a `pattern`, only the most derived
-  type's pattern is enforced.
-- Range facets on `decimal` only enforce the sign. On `float`, `double` and
-  date/time types they are not enforced.
+- A `pattern` over numeric/date/time types, or over a base that already has
+  lexical facets, is rejected because intersecting those constraints is not
+  representable safely by this compiler.
+- Range facets on `decimal`, `float`, `double` and date/time types are rejected;
+  integer ranges are exact.
 
 Not supported:
 
 - Identity constraints (`key`, `keyref`, `unique`) and XSD 1.1 `assert` are
-  ignored, because a context-free grammar can't express them.
+  rejected, because a context-free grammar can't express them. `anyAttribute`,
+  non-strict `xs:any`, whitespace-normalization facets, and XSD 1.1 open-content
+  components are rejected for the same reason: silently dropping them could
+  admit an invalid instance.
 - `import`, `include`, `redefine` and `override` are rejected. Put the whole
   schema in one document.
 

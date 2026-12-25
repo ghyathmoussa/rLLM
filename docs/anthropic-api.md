@@ -46,9 +46,13 @@ more — see the real API's SDK types for that scope):
   definitions `/v1/chat/completions` uses internally).
 - `tool_choice`: `auto`, `any`, `tool` (named), `none`, including
   `disable_parallel_tool_use`.
-- `thinking` (accepted; thinking vs. non-thinking behavior is controlled by
-  `--reasoning-parser` on the server, not per-request — see
-  [reasoning-outputs.md](reasoning-outputs.md)).
+- `thinking`: `type: "enabled"` is supported with a tagged reasoning parser
+  (`qwen3`, `qwq`, `deepseek_r1`, or `mistral`). The server forces the parser's
+  closing tag once `budget_tokens` reasoning tokens have been generated.
+  Budgets must be at least 1024 and less than `max_tokens`. `type: "disabled"`
+  passes `enable_thinking=false` to the chat template, which is important for
+  Qwen3-style templates. See
+  [reasoning-outputs.md](reasoning-outputs.md).
 - `stop_sequences`, `system` (string or array of `text` blocks), `metadata`
   (accepted, not otherwise used).
 - `stop_reason`: `end_turn | max_tokens | stop_sequence | tool_use`, per
@@ -63,7 +67,8 @@ definitions and streaming/error docs rather than assumed.
 
 The server withholds partial stop strings across chunks. When a match completes,
 it omits the delimiter from content and returns `stop_reason: "stop_sequence"`
-with the matched string in `stop_sequence`.
+with the matched string in `stop_sequence`, in both streaming and non-streaming
+responses.
 
 ## Streaming
 
@@ -72,8 +77,14 @@ with the matched string in `stop_sequence`.
 per content block (thinking, text and tool calls), then `message_delta`
 and `message_stop`. Idle streams emit named `ping` events.
 
-The first JSON call can emit incremental `input_json_delta` events.
-See [tool calling](tool-calling.md) for supported formats.
+JSON-shaped calls can emit incremental `input_json_delta` events. Pythonic
+calls emit when their list closes, while Qwen3-Coder emits each completed
+function call; multiple tool-call indices are preserved. See
+[tool calling](tool-calling.md) for supported formats and limits.
+
+The official Anthropic SDK smoke cases (streaming and non-streaming) were
+verified against a local Qwen/Qwen3-0.6B CPU server on 2026-12-24, including
+the required non-empty text/content-block assertions.
 
 ```
 event: message_start
