@@ -229,6 +229,21 @@ pub(crate) fn load_linear(
             Ok(Linear::new_gptq(qweight, qzeros, scales, g_idx, bits, group_size))
         }
     } else {
+        // GPTQ/AWQ checkpoints commonly leave selected linears (for example
+        // an ignored or tied output head) as ordinary `.weight` tensors.
+        // Keep this explicit Llama-only exception alongside the packed path;
+        // generic model factories reject these formats below.
+        if config.quantization.as_ref().is_some_and(|q| {
+            matches!(
+                q.kind,
+                rllm_core::config::QuantizationKind::GPTQ
+                    | rllm_core::config::QuantizationKind::AWQ
+            )
+        }) {
+            if let Some(weight) = weights.weights.remove(&format!("{prefix}.weight")) {
+                return Ok(Linear::new(weight));
+            }
+        }
         let quant_factory =
             factory_from_config(config.quantization.as_ref(), weights.quant_schema.as_ref())?;
         let mut source = WeightSource::new(&mut weights.weights, &mut weights.quantized)
