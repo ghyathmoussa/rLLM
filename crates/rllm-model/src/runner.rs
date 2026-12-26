@@ -229,6 +229,7 @@ impl ModelRunner {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda")]
     use std::sync::Mutex;
 
     use super::ModelRunner;

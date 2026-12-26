@@ -18,6 +18,13 @@ WORKDIR /usr/src/rllm
 # Copy the entire workspace source
 COPY . .
 
+# candle-kernels invokes nvidia-smi unless CUDA_COMPUTE_CAP is set (there is no GPU during docker build).
+# Candle's MoE kernels are built for that single architecture, so it must match the target GPU
+# (e.g. 75 Turing, 80 A100, 86 RTX 30, 89 RTX 40/Ada, 90 H100).
+ARG CUDA_COMPUTE_CAP=89
+ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}
+ENV RLLM_REQUIRE_CUDA=1
+
 # Build the release binary with CUDA features enabled
 RUN cargo build --release --bin rllm --features cuda
 
@@ -38,4 +45,4 @@ EXPOSE 8000
 
 # Set entrypoint to rllm binary
 ENTRYPOINT ["rllm"]
-CMD ["serve", "--model", "meta-llama/Llama-3.2-1B-Instruct"]
+CMD ["serve", "meta-llama/Llama-3.2-1B-Instruct"]

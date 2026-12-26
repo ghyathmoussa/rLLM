@@ -353,8 +353,8 @@ pub fn paged_attention_fp8_reference(
     for (t, logit) in logits.iter_mut().enumerate() {
         let mut dot = 0.0f32;
         for d in 0..head_dim {
-            dot += query[d]
-                * crate::fp8::fp8_to_float_reference(key_fp8[t * head_dim + d], is_e5m2);
+            dot +=
+                query[d] * crate::fp8::fp8_to_float_reference(key_fp8[t * head_dim + d], is_e5m2);
         }
         *logit = dot * scale;
     }
@@ -370,8 +370,8 @@ pub fn paged_attention_fp8_reference(
     for (t, &weight) in logits.iter().enumerate() {
         let weight = if exp_sum > 0.0 { weight / exp_sum } else { 0.0 };
         for (d, output) in out.iter_mut().enumerate() {
-            *output += weight
-                * crate::fp8::fp8_to_float_reference(value_fp8[t * head_dim + d], is_e5m2);
+            *output +=
+                weight * crate::fp8::fp8_to_float_reference(value_fp8[t * head_dim + d], is_e5m2);
         }
     }
     out
@@ -2174,22 +2174,12 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let output_gpu: Vec<f32> = output_u16
-                    .iter()
-                    .map(|&bits| half::f16::from_bits(bits).to_f32())
-                    .collect();
-                let q_oracle: Vec<f32> = q_decode
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_f32())
-                    .collect();
+                let output_gpu: Vec<f32> =
+                    output_u16.iter().map(|&bits| half::f16::from_bits(bits).to_f32()).collect();
+                let q_oracle: Vec<f32> =
+                    q_decode.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
                 let output_ref = paged_attention_fp8_reference(
-                    &q_oracle,
-                    &key_fp8,
-                    &value_fp8,
-                    kv_len,
-                    head_dim,
-                    is_e5m2,
-                    soft_scale,
+                    &q_oracle, &key_fp8, &value_fp8, kv_len, head_dim, is_e5m2, soft_scale,
                 );
                 for d in 0..head_dim {
                     assert!(
@@ -2223,8 +2213,12 @@ mod tests {
                 unsafe {
                     gpu_memcpy_h2d(key_cache, key_cache_host.as_ptr(), cache_elems).unwrap();
                     gpu_memcpy_h2d(value_cache, value_cache_host.as_ptr(), cache_elems).unwrap();
-                    gpu_memcpy_h2d(query as *mut u8, q_u16.as_ptr() as *const u8, q_prefill.len() * 2)
-                        .unwrap();
+                    gpu_memcpy_h2d(
+                        query as *mut u8,
+                        q_u16.as_ptr() as *const u8,
+                        q_prefill.len() * 2,
+                    )
+                    .unwrap();
                     gpu_memcpy_h2d(block_table as *mut u8, block_tables.as_ptr() as *const u8, 4)
                         .unwrap();
                     gpu_memcpy_h2d(seq_len as *mut u8, seq_lens.as_ptr() as *const u8, 4).unwrap();
@@ -2263,14 +2257,10 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let output_gpu: Vec<f32> = output_u16
-                    .iter()
-                    .map(|&bits| half::f16::from_bits(bits).to_f32())
-                    .collect();
-                let q_oracle: Vec<f32> = q_prefill
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_f32())
-                    .collect();
+                let output_gpu: Vec<f32> =
+                    output_u16.iter().map(|&bits| half::f16::from_bits(bits).to_f32()).collect();
+                let q_oracle: Vec<f32> =
+                    q_prefill.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
                 let output_ref_0 = paged_attention_fp8_reference(
                     &q_oracle[..head_dim],
                     &key_fp8,

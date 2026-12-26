@@ -14,11 +14,8 @@ pub fn float_to_fp8_reference(value: f32, is_e5m2: bool) -> u8 {
     let sign = ((bits >> 31) & 1) as u8;
     let exponent = ((bits >> 23) & 0xff) as i32;
     let mantissa = bits & 0x7f_ffff;
-    let (bias, exponent_bits, mantissa_bits, max_value) = if is_e5m2 {
-        (15, 5, 2, 0x7b)
-    } else {
-        (7, 4, 3, 0x7e)
-    };
+    let (bias, exponent_bits, mantissa_bits, max_value) =
+        if is_e5m2 { (15, 5, 2, 0x7b) } else { (7, 4, 3, 0x7e) };
 
     if exponent == 0 {
         return sign << 7;
@@ -47,11 +44,7 @@ pub fn fp8_to_float_reference(value: u8, is_e5m2: bool) -> f32 {
         (((value >> 3) & 0x0f) as i32, value & 0x07, 7, 3, 0.0078125_f32)
     };
     let magnitude = if exponent == 0 {
-        if mantissa == 0 {
-            0.0
-        } else {
-            mantissa as f32 * subnormal_scale
-        }
+        if mantissa == 0 { 0.0 } else { mantissa as f32 * subnormal_scale }
     } else if (is_e5m2 && exponent == 31) || (!is_e5m2 && exponent == 15 && mantissa == 7) {
         return f32::NAN;
     } else {

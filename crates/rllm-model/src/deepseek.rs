@@ -1261,8 +1261,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[1u32]], &device)?, &[0], &cache, &metadata)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[1u32]], &device)?,
+            &[0],
+            &cache,
+            &metadata,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
         Ok(())
     }
@@ -1289,8 +1294,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[1u32, 2]], &device)?, &[0, 1], &cache, &prefill)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[1u32, 2]], &device)?,
+            &[0, 1],
+            &cache,
+            &prefill,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
 
         let decode = rllm_kernels::AttentionMetadata {
@@ -1305,7 +1315,7 @@ mod tests {
             sliding_window: None,
         };
         let logits =
-            model.forward_paged(&Tensor::new(&[[3u32]], &device)?, &[2], &cache, &decode)?;
+            model.forward_paged(&Tensor::new(&[[3u32]], &device)?, &[2], &cache, &decode, None)?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
         Ok(())
     }
@@ -1337,6 +1347,7 @@ mod tests {
             &[0, 1, 0, 1],
             &cache,
             &prefill,
+            None,
         )?;
         assert_eq!(logits.dims(), &[1, 4, 32]);
 
@@ -1351,8 +1362,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[5u32, 6]], &device)?, &[2, 2], &cache, &decode)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[5u32, 6]], &device)?,
+            &[2, 2],
+            &cache,
+            &decode,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
         Ok(())
     }

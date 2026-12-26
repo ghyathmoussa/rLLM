@@ -33,4 +33,4 @@ EXPOSE 8000
 
 # Set entrypoint to rllm binary
 ENTRYPOINT ["rllm"]
-CMD ["serve", "--model", "meta-llama/Llama-3.2-1B-Instruct"]
+CMD ["serve", "meta-llama/Llama-3.2-1B-Instruct"]

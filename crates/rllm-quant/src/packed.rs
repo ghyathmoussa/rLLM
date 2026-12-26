@@ -831,10 +831,8 @@ mod tests {
             .try_cuda_apply(&input_gpu)?
             .expect("eligible GPTQ input must select the packed CUDA kernel");
         assert!(matches!(direct_gptq.device(), Device::Cuda(_)));
-        let actual_gptq = direct_gptq
-            .to_device(&Device::Cpu)?
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
+        let actual_gptq =
+            direct_gptq.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         for (actual_row, expected_row) in actual_gptq.iter().zip(&expected_gptq) {
             for (actual, expected) in actual_row.iter().zip(expected_row) {
                 assert!((actual - expected).abs() < 0.15, "GPTQ CUDA {actual} != CPU {expected}");
@@ -875,10 +873,8 @@ mod tests {
             .try_cuda_apply(&input_gpu)?
             .expect("eligible AWQ input must select the packed CUDA kernel");
         assert!(matches!(direct_awq.device(), Device::Cuda(_)));
-        let actual_awq = direct_awq
-            .to_device(&Device::Cpu)?
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
+        let actual_awq =
+            direct_awq.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         for (actual_row, expected_row) in actual_awq.iter().zip(&expected_awq) {
             for (actual, expected) in actual_row.iter().zip(expected_row) {
                 assert!((actual - expected).abs() < 0.15, "AWQ CUDA {actual} != CPU {expected}");
@@ -910,12 +906,11 @@ mod tests {
             let expected = cpu.apply(&input_cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
             let actual_tensor = gpu.apply(&input_gpu)?;
             assert!(matches!(actual_tensor.device(), Device::Cuda(_)));
-            let actual = actual_tensor
-                .to_device(&Device::Cpu)?
-                .to_dtype(DType::F32)?
-                .to_vec2::<f32>()?;
+            let actual =
+                actual_tensor.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
             for (row, (actual_row, expected_row)) in actual.iter().zip(&expected).enumerate() {
-                for (column, (actual, expected)) in actual_row.iter().zip(expected_row).enumerate() {
+                for (column, (actual, expected)) in actual_row.iter().zip(expected_row).enumerate()
+                {
                     assert!(
                         (actual - expected).abs() <= 0.01 * expected.abs().max(1.0),
                         "FP8 E4M3 mismatch at ({row}, {column}): CPU {expected}, CUDA {actual}"
