@@ -57,10 +57,13 @@ pub(crate) struct ModelRuntime {
     model_dir: String,
     architecture: String,
     device: String,
-    quantization: Option<String>,
-    quant_bits: Option<usize>,
-    kv_cache_dtype: String,
-    quantized_layer_count: usize,
+    pub(crate) quantization: Option<String>,
+    pub(crate) quant_bits: Option<usize>,
+    pub(crate) quant_group_size: Option<usize>,
+    pub(crate) kv_cache_dtype: String,
+    pub(crate) transformer_layer_count: usize,
+    pub(crate) quantized_layer_count: usize,
+    pub(crate) packed_layer_count: usize,
 }
 
 /// Application state shared across handlers.
@@ -406,9 +409,16 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         model_config.max_model_len = max_len;
     }
     model_config.dtype = parse_dtype(&args.dtype).unwrap_or(model_config.dtype);
+    let detected_quantization = model_config.quantization.clone();
     if !args.quantization.eq_ignore_ascii_case("auto") {
-        model_config.quantization =
+        let requested_quantization =
             parse_quantization(&args.quantization, args.quant_bits, args.quant_group_size)?;
+        validate_quantization_override(
+            detected_quantization.as_ref(),
+            requested_quantization.as_ref(),
+            &model_dir,
+        )?;
+        model_config.quantization = requested_quantization;
     }
     let tokenizer_ref = args.tokenizer.as_deref().unwrap_or(model_ref);
     let tokenizer = load_tokenizer(tokenizer_ref, &model_dir)?;
@@ -427,8 +437,8 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     // Worst-case block count (max_num_seqs * full context); used only as an
     // upper bound. The executor profiles real GPU memory after loading weights
     // and returns the actual number of blocks it could allocate.
-    let kv_config = kv_cache_config(&model_config, args);
-    let mut cache_config = cache_config(args, &model_config);
+    let kv_config = kv_cache_config(&model_config, args)?;
+    let mut cache_config = cache_config(args, &model_config)?;
     let scheduler_config = scheduler_config(args);
 
     // The CUDA feature is not available on macOS (and is optional on Linux).
@@ -442,7 +452,28 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     }
 
     let worker = Worker::new(0, model_config.clone(), worker_device.clone(), BLOCK_SIZE);
+    if worker_device.is_cuda() && !worker.uses_paged_attention() {
+        tracing::warn!(
+            "RLLM_PAGED_ATTENTION=0: using the eager per-request forward; \
+             --kv-cache-dtype and --enable-prefix-caching have no effect"
+        );
+        cache_config.enable_prefix_caching = false;
+    }
     let mut executor = UniProcExecutor::new(worker);
+    if let Some(path) = args.int8_calibration_tokens.as_deref() {
+        anyhow::ensure!(
+            cache_config.cache_dtype == DType::INT8,
+            "--int8-calibration-tokens requires --kv-cache-dtype int8"
+        );
+        let tokens = rllm_worker::calibration::load_calibration_tokens(path)?;
+        executor.worker_mut().set_int8_calibration_tokens(tokens)?;
+        tracing::info!(path = %path.display(), "using custom INT8 KV calibration tokens");
+    } else {
+        anyhow::ensure!(
+            cache_config.cache_dtype != DType::INT8,
+            "--kv-cache-dtype int8 requires --int8-calibration-tokens with representative token IDs"
+        );
+    }
     let lora_config = LoraConfig {
         max_loras: args.max_loras,
         max_lora_rank: args.max_lora_rank,
@@ -473,17 +504,28 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         .context("initializing executor and loading model weights")?;
     tracing::info!(num_gpu_blocks, "KV cache allocated; sizing scheduler to match");
 
+    // Read metadata after initialization: the loader may normalize or reject
+    // checkpoint quantization, and this is the actual model that is serving.
+    let actual_model_config = executor.worker().model_config().clone();
     let quantized_layer_count = executor.worker().quantized_layer_count();
-    let quantization = model_config.quantization.as_ref().map(|q| format!("{:?}", q.kind));
-    let quant_bits = model_config.quantization.as_ref().and_then(|q| q.bits);
-    let kv_cache_dtype = format!("{:?}", cache_config.cache_dtype);
+    let packed_layer_count = executor.worker().packed_layer_count();
+    let quantization = actual_model_config.quantization.as_ref().map(|q| q.kind.to_string());
+    let quant_bits = actual_model_config.quantization.as_ref().and_then(|q| q.bits);
+    let quant_group_size = actual_model_config.quantization.as_ref().and_then(|q| q.group_size);
+    // Report what is in use: the eager forward keeps K/V in the model dtype.
+    let kv_cache_dtype = if executor.worker().uses_paged_attention() {
+        format!("{:?}", cache_config.cache_dtype)
+    } else {
+        format!("{:?}", actual_model_config.dtype)
+    };
+    let transformer_layer_count = actual_model_config.num_layers;
 
     let mut scheduler =
         Scheduler::new(scheduler_config, &cache_config, num_gpu_blocks, model_config.max_model_len);
 
     scheduler.set_max_loras(args.max_loras);
     let device = worker_device.to_string();
-    let architecture = model_config.architecture.clone();
+    let architecture = actual_model_config.architecture.clone();
     let core = EngineCore::new(Box::new(executor), scheduler, eos_token_id)
         .with_stop_token_ids(stop_token_ids);
     let engine = Arc::new(AsyncLLMEngine::new(core));
@@ -493,6 +535,12 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         model_dir = %model_dir.display(),
         architecture = %architecture,
         device = %device,
+        quantization = quantization.as_deref().unwrap_or("none"),
+        quant_bits = ?quant_bits,
+        quant_group_size = ?quant_group_size,
+        transformer_layer_count,
+        quantized_layer_count,
+        packed_layer_count,
         eos_token_id,
         "real inference runtime initialized"
     );
@@ -518,8 +566,11 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         device,
         quantization,
         quant_bits,
+        quant_group_size,
         kv_cache_dtype,
+        transformer_layer_count,
         quantized_layer_count,
+        packed_layer_count,
     })
 }
 
@@ -555,8 +606,14 @@ fn parse_quantization(
 ) -> Result<Option<rllm_core::config::QuantizationConfig>> {
     use rllm_core::config::{QuantizationConfig, QuantizationKind};
     let kind = match quant_str.to_lowercase().as_str() {
-        "none" => return Ok(None),
-        "fp8" => QuantizationKind::FP8,
+        "none" => {
+            anyhow::ensure!(
+                bits.is_none() && group_size.is_none(),
+                "--quantization none cannot be combined with --quant-bits or --quant-group-size"
+            );
+            return Ok(None);
+        }
+        "fp8" | "fp8-e4m3" | "fp8_e4m3" => QuantizationKind::FP8,
         "mxfp8" => QuantizationKind::MXFP8,
         "mxfp4" => QuantizationKind::MXFP4,
         "nvfp4" => QuantizationKind::NVFP4,
@@ -570,31 +627,115 @@ fn parse_quantization(
         "torchao" => QuantizationKind::TorchAO,
         _ => anyhow::bail!("unsupported quantization format: {quant_str}"),
     };
+    let (bits, group_size) = match kind {
+        QuantizationKind::GPTQ | QuantizationKind::AWQ => {
+            (Some(bits.unwrap_or(4)), Some(group_size.unwrap_or(128)))
+        }
+        QuantizationKind::FP8 => (Some(bits.unwrap_or(8)), group_size),
+        QuantizationKind::MXFP8 => (Some(bits.unwrap_or(8)), Some(group_size.unwrap_or(32))),
+        QuantizationKind::MXFP4 => (Some(bits.unwrap_or(4)), Some(group_size.unwrap_or(32))),
+        QuantizationKind::NVFP4 => (Some(bits.unwrap_or(4)), Some(group_size.unwrap_or(16))),
+        QuantizationKind::Int4 => (Some(bits.unwrap_or(4)), group_size),
+        QuantizationKind::CompressedTensors => (Some(bits.unwrap_or(8)), group_size),
+        _ => (bits, group_size),
+    };
     if kind == QuantizationKind::Int8 && bits != Some(8) {
         anyhow::bail!("INT8 quantization requires --quant-bits 8");
     }
-    Ok(Some(QuantizationConfig { kind, group_size, bits }))
+    let config = QuantizationConfig { kind, group_size, bits };
+    config.validate().map_err(anyhow::Error::msg)?;
+    Ok(Some(config))
 }
 
-fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> CacheConfig {
-    let cache_dtype = match args.kv_cache_dtype.to_lowercase().as_str() {
+fn validate_quantization_override(
+    detected: Option<&rllm_core::config::QuantizationConfig>,
+    requested: Option<&rllm_core::config::QuantizationConfig>,
+    model_dir: &Path,
+) -> Result<()> {
+    let Some(detected) = detected else { return Ok(()) };
+    let equivalent_kind = |left: rllm_core::config::QuantizationKind,
+                           right: rllm_core::config::QuantizationKind| {
+        left == right
+            || matches!(
+                (left, right),
+                (
+                    rllm_core::config::QuantizationKind::Int8
+                        | rllm_core::config::QuantizationKind::CompressedTensors,
+                    rllm_core::config::QuantizationKind::Int8
+                        | rllm_core::config::QuantizationKind::CompressedTensors
+                )
+            )
+    };
+    let Some(requested) = requested else {
+        anyhow::bail!(
+            "cannot disable detected {} quantization from {} with --quantization none",
+            detected.kind,
+            model_dir.display()
+        );
+    };
+    if !equivalent_kind(detected.kind, requested.kind) {
+        anyhow::bail!(
+            "incompatible quantization override for {}: checkpoint uses {}, but --quantization requests {}; refusing to reinterpret the packed layout",
+            model_dir.display(),
+            detected.kind,
+            requested.kind
+        );
+    }
+    if matches!(
+        detected.kind,
+        rllm_core::config::QuantizationKind::GPTQ
+            | rllm_core::config::QuantizationKind::AWQ
+            | rllm_core::config::QuantizationKind::FP8
+    ) && (detected.bits != requested.bits || detected.group_size != requested.group_size)
+    {
+        anyhow::bail!(
+            "incompatible {} layout override for {}: checkpoint uses bits={:?}, group_size={:?}, but --quantization requests bits={:?}, group_size={:?}",
+            detected.kind,
+            model_dir.display(),
+            detected.bits,
+            detected.group_size,
+            requested.bits,
+            requested.group_size
+        );
+    }
+    Ok(())
+}
+
+fn resolve_cache_dtype(kv_cache_dtype: &str, model_config: &ModelConfig) -> Result<DType> {
+    Ok(match kv_cache_dtype.to_lowercase().as_str() {
         "f16" => rllm_core::dtype::DType::F16,
         "bf16" => rllm_core::dtype::DType::BF16,
         "fp8_e4m3" | "fp8-e4m3" | "e4m3" => rllm_core::dtype::DType::FP8E4M3,
         "fp8_e5m2" | "fp8-e5m2" | "e5m2" => rllm_core::dtype::DType::FP8E5M2,
         "int8" | "i8" => rllm_core::dtype::DType::INT8,
         _ => {
-            if let Some(ref q) = model_config.quantization {
-                let plan =
-                    rllm_core::optimizations::QuantizationPlan::from_config(q).unwrap_or_default();
-                plan.kv_cache_dtype
+            let inferred = if let Some(ref q) = model_config.quantization {
+                // FP8 weight metadata describes the weight representation, not
+                // the KV cache. Never infer an FP8 cache from FP8 weights.
+                if q.kind == rllm_core::config::QuantizationKind::FP8 {
+                    model_config.dtype
+                } else {
+                    rllm_core::optimizations::QuantizationPlan::from_config(q)
+                        .map_err(anyhow::Error::msg)?
+                        .kv_cache_dtype
+                }
             } else {
                 model_config.dtype
+            };
+            match inferred {
+                // INT8 needs calibration tokens, so it is never chosen implicitly,
+                // and the paged kernels have no F32 cache.
+                DType::INT8 | DType::F32 => DType::F16,
+                other => other,
             }
         }
-    };
+    })
+}
 
-    CacheConfig {
+fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> Result<CacheConfig> {
+    let cache_dtype = resolve_cache_dtype(&args.kv_cache_dtype, model_config)?;
+
+    Ok(CacheConfig {
         block_size: BLOCK_SIZE,
         hash_block_size: BLOCK_SIZE,
         gpu_memory_utilization: args.gpu_memory_utilization,
@@ -604,7 +745,7 @@ fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> CacheConfig {
         enable_prefix_caching: args.enable_prefix_caching,
         prefix_hash_algorithm: PrefixHashAlgorithm::Sha256Cbor,
         sliding_window: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -634,8 +775,81 @@ mod tests {
 
     #[test]
     fn parse_unknown_quantization_fails() {
+        for name in ["fp8", "fp8-e4m3", "fp8_e4m3"] {
+            let config = parse_quantization(name, None, None).unwrap().unwrap();
+            assert_eq!(config.kind, rllm_core::config::QuantizationKind::FP8);
+        }
         let err = parse_quantization("made-up-format", None, None).unwrap_err().to_string();
         assert!(err.contains("unsupported quantization format"));
+    }
+
+    #[test]
+    fn parse_packed_quantization_applies_safe_defaults() {
+        let config = parse_quantization("gptq", None, None).unwrap().unwrap();
+        assert_eq!(config.bits, Some(4));
+        assert_eq!(config.group_size, Some(128));
+        assert!(parse_quantization("modelopt", None, None).is_err());
+        assert!(parse_quantization("torchao", None, None).is_err());
+    }
+
+    #[test]
+    fn packed_checkpoint_override_cannot_change_awq_to_gptq() {
+        let detected = parse_quantization("awq", Some(4), Some(128)).unwrap();
+        let requested = parse_quantization("gptq", Some(4), Some(128)).unwrap();
+        let error = validate_quantization_override(
+            detected.as_ref(),
+            requested.as_ref(),
+            Path::new("/models/awq"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("checkpoint uses awq"));
+        assert!(error.contains("requests gptq"));
+    }
+
+    #[test]
+    fn packed_checkpoint_override_requires_matching_geometry() {
+        let detected = parse_quantization("gptq", Some(4), Some(128)).unwrap();
+        let requested = parse_quantization("gptq", Some(4), Some(64)).unwrap();
+        let error = validate_quantization_override(
+            detected.as_ref(),
+            requested.as_ref(),
+            Path::new("/models/gptq"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("incompatible gptq layout override"));
+    }
+
+    #[test]
+    fn fp8_weight_quantization_does_not_imply_fp8_kv_cache() {
+        let mut config = ModelConfig {
+            model_id: "test".into(),
+            architecture: "LlamaForCausalLM".into(),
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_layers: 1,
+            num_attention_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            max_model_len: 32,
+            rope_theta: 10000.0,
+            rope_scaling: None,
+            dtype: DType::F16,
+            quantization: Some(rllm_core::config::QuantizationConfig {
+                kind: QuantizationKind::FP8,
+                bits: Some(8),
+                group_size: None,
+            }),
+            tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
+        };
+        assert_eq!(resolve_cache_dtype("auto", &config).unwrap(), DType::F16);
+
+        // INT8 weights must not silently select an uncalibrated INT8 cache.
+        config.quantization = parse_quantization("int8", Some(8), None).unwrap();
+        assert_eq!(resolve_cache_dtype("auto", &config).unwrap(), DType::F16);
+        assert_eq!(resolve_cache_dtype("int8", &config).unwrap(), DType::INT8);
     }
 }
 
@@ -652,25 +866,9 @@ fn scheduler_config(args: &ServeArgs) -> SchedulerConfig {
     }
 }
 
-fn kv_cache_config(model_config: &ModelConfig, args: &ServeArgs) -> KVCacheConfig {
-    let cache_dtype = match args.kv_cache_dtype.to_lowercase().as_str() {
-        "f16" => rllm_core::dtype::DType::F16,
-        "bf16" => rllm_core::dtype::DType::BF16,
-        "fp8_e4m3" | "fp8-e4m3" | "e4m3" => rllm_core::dtype::DType::FP8E4M3,
-        "fp8_e5m2" | "fp8-e5m2" | "e5m2" => rllm_core::dtype::DType::FP8E5M2,
-        "int8" | "i8" => rllm_core::dtype::DType::INT8,
-        _ => {
-            if let Some(ref q) = model_config.quantization {
-                let plan =
-                    rllm_core::optimizations::QuantizationPlan::from_config(q).unwrap_or_default();
-                plan.kv_cache_dtype
-            } else {
-                model_config.dtype
-            }
-        }
-    };
-
-    KVCacheConfig {
+fn kv_cache_config(model_config: &ModelConfig, args: &ServeArgs) -> Result<KVCacheConfig> {
+    let cache_dtype = resolve_cache_dtype(&args.kv_cache_dtype, model_config)?;
+    Ok(KVCacheConfig {
         num_blocks: num_cache_blocks(args, model_config.max_model_len),
         spec: KVCacheSpec {
             block_size: BLOCK_SIZE,
@@ -680,7 +878,7 @@ fn kv_cache_config(model_config: &ModelConfig, args: &ServeArgs) -> KVCacheConfi
             dtype: cache_dtype,
             sliding_window: None,
         },
-    }
+    })
 }
 
 fn num_cache_blocks(args: &ServeArgs, max_model_len: usize) -> usize {
@@ -745,8 +943,11 @@ struct DebugModelResponse {
     device: Option<String>,
     quantization: Option<String>,
     bits: Option<usize>,
+    group_size: Option<usize>,
     kv_cache_dtype: Option<String>,
+    transformer_layer_count: Option<usize>,
     quantized_layer_count: Option<usize>,
+    packed_layer_count: Option<usize>,
 }
 
 async fn debug_model_handler(State(state): State<AppState>) -> Json<DebugModelResponse> {
@@ -759,8 +960,11 @@ async fn debug_model_handler(State(state): State<AppState>) -> Json<DebugModelRe
         device: runtime.map(|rt| rt.device.clone()),
         quantization: runtime.and_then(|rt| rt.quantization.clone()),
         bits: runtime.and_then(|rt| rt.quant_bits),
+        group_size: runtime.and_then(|rt| rt.quant_group_size),
         kv_cache_dtype: runtime.map(|rt| rt.kv_cache_dtype.clone()),
+        transformer_layer_count: runtime.map(|rt| rt.transformer_layer_count),
         quantized_layer_count: runtime.map(|rt| rt.quantized_layer_count),
+        packed_layer_count: runtime.map(|rt| rt.packed_layer_count),
     })
 }
 
@@ -779,6 +983,11 @@ async fn list_models_handler(State(state): State<AppState>) -> Json<ModelListRes
                 object: "model".to_string(),
                 created: now,
                 owned_by: "rllm".to_string(),
+                quantization: state.runtime().and_then(|rt| rt.quantization.clone()),
+                quant_bits: state.runtime().and_then(|rt| rt.quant_bits),
+                transformer_layer_count: state.runtime().map(|rt| rt.transformer_layer_count),
+                quantized_layer_count: state.runtime().map(|rt| rt.quantized_layer_count),
+                packed_layer_count: state.runtime().map(|rt| rt.packed_layer_count),
             })
             .collect(),
     })

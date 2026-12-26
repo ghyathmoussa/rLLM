@@ -17,6 +17,9 @@ pub struct SchedulerOutput {
     pub continuing_prefill: Vec<RequestId>,
     /// Number of tokens scheduled per request this step.
     pub num_scheduled_tokens: HashMap<RequestId, usize>,
+    /// Prompt tokens of `scheduled_new` requests supplied by the prefix cache.
+    /// The worker starts their prefill after this offset.
+    pub num_cached_tokens: HashMap<RequestId, usize>,
     /// Per-request block tables (logical block IDs).
     pub block_tables: HashMap<RequestId, Vec<BlockId>>,
     /// Total token budget consumed this step.
@@ -37,6 +40,7 @@ impl SchedulerOutput {
             scheduled_running: Vec::new(),
             continuing_prefill: Vec::new(),
             num_scheduled_tokens: HashMap::new(),
+            num_cached_tokens: HashMap::new(),
             block_tables: HashMap::new(),
             token_budget_used: 0,
             preempted: Vec::new(),

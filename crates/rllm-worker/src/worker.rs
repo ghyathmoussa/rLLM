@@ -60,6 +60,7 @@ pub struct Worker {
     max_lora_rank: Option<usize>,
     max_loras: usize,
     max_cpu_loras: usize,
+    int8_calibration_tokens: Option<Vec<u32>>,
 }
 
 impl Worker {
@@ -97,11 +98,27 @@ impl Worker {
             max_lora_rank: None,
             max_loras: 1,
             max_cpu_loras: 8,
+            int8_calibration_tokens: None,
         }
     }
 
     pub fn set_max_lora_rank(&mut self, rank: usize) {
         self.max_lora_rank = Some(rank);
+    }
+
+    /// Set representative token IDs used by INT8 KV-cache calibration.
+    pub fn set_int8_calibration_tokens(&mut self, tokens: Vec<u32>) -> Result<()> {
+        crate::calibration::validate_calibration_tokens(
+            &tokens,
+            self.model_config.vocab_size,
+            self.model_config.max_model_len,
+        )?;
+        self.int8_calibration_tokens = Some(tokens);
+        Ok(())
+    }
+
+    pub fn int8_calibration_tokens(&self) -> Option<&[u32]> {
+        self.int8_calibration_tokens.as_deref()
     }
     pub fn set_lora_limits(
         &mut self,
@@ -119,8 +136,15 @@ impl Worker {
         self.max_lora_rank = Some(max_lora_rank);
         Ok(())
     }
-    pub fn requires_per_request_forward(&self) -> bool {
-        false
+    /// Whether this worker reads and writes the shared paged KV cache. When
+    /// false, each request keeps its own eager Candle KV tensors.
+    pub fn uses_paged_attention(&self) -> bool {
+        // Native DeepSeek MLA has no eager serving path on CUDA.
+        let always_paged = matches!(
+            self.model_config.architecture.as_str(),
+            "DeepseekV2ForCausalLM" | "DeepseekV3ForCausalLM" | "DeepseekR1ForCausalLM"
+        );
+        self.device.is_cuda() && (always_paged || rllm_model::layers::paged_attention_enabled())
     }
     /// Validates and registers a PEFT adapter. Adapter weights are held in a
     /// bounded CPU LRU and copied to a bounded execution-device LRU on demand.
@@ -902,6 +926,20 @@ impl Worker {
         }
     }
 
+    /// Number of linears using the model's packed GPTQ/AWQ representation.
+    ///
+    /// The Candle model reports the number of quantized linears after loading;
+    /// for the only packed formats currently supported by the model path that
+    /// count is exactly the number of packed layers. Other quantized formats
+    /// (INT8, GGUF, etc.) use different representations and report zero here.
+    pub fn packed_layer_count(&self) -> usize {
+        match self.model_config.quantization.as_ref().map(|q| q.kind) {
+            Some(rllm_core::config::QuantizationKind::GPTQ)
+            | Some(rllm_core::config::QuantizationKind::AWQ) => self.quantized_layer_count(),
+            _ => 0,
+        }
+    }
+
     /// Execute a batched paged forward pass using the global GPU KV cache.
     ///
     /// This is the high-performance path: all requests in the batch share a
@@ -912,9 +950,6 @@ impl Worker {
     /// batch. Mixing *different* adapters within one batched paged call
     /// needs per-token slot routing (SGMV/BGMV), which is CUDA-kernel work
     /// out of scope for the CPU-reference pass — see docs/multi-lora.md.
-    /// The caller (`uniproc.rs`) currently always passes `None` here since
-    /// this path requires CUDA (`RLLM_PAGED_ATTENTION=1`) to even run; it
-    /// is unreachable in the CPU-only testing this was verified under.
     #[cfg(feature = "candle-backend")]
     pub fn forward_paged_batch(
         &self,

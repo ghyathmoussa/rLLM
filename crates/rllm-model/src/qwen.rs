@@ -14,8 +14,8 @@ use serde::Deserialize;
 
 use crate::{
     layers::{Linear, LlamaAttention, RmsNorm},
-    llama::load_linear,
-    loader::WeightMap,
+    llama::{load_linear, validate_linear_shape},
+    loader::{WeightMap, validate_quantized_checkpoint},
     registry::{CausalLM, Model},
     rope::RotaryEmbedding,
 };
@@ -710,6 +710,7 @@ impl QwenModel {
                 core.architecture
             );
         };
+        validate_linear_shape("lm_head", &lm_head, core.vocab_size, core.hidden_size)?;
 
         let mlp_only = config.mlp_only_layers.iter().copied().collect::<BTreeSet<_>>();
         let mut layers = Vec::with_capacity(core.num_layers);
@@ -744,6 +745,32 @@ impl QwenModel {
                 core,
                 &device,
                 architecture.is_qwen3() && projection_bias,
+            )?;
+            let attention_width = core.num_attention_heads * core.head_dim;
+            let kv_width = core.num_kv_heads * core.head_dim;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.q_proj"),
+                &q,
+                attention_width,
+                core.hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.k_proj"),
+                &k,
+                kv_width,
+                core.hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.v_proj"),
+                &v,
+                kv_width,
+                core.hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.o_proj"),
+                &o,
+                core.hidden_size,
+                attention_width,
             )?;
             let mut attention = LlamaAttention::new(
                 q,
@@ -821,6 +848,7 @@ impl QwenModel {
             take_tensor(&mut weights, "model.norm.weight", &device)?,
             config.rms_norm_eps,
         );
+        validate_quantized_checkpoint(core, quantized, &weights)?;
         if !weights.is_empty() {
             tracing::warn!(unconsumed = ?weights.unconsumed_names(), "unconsumed Qwen checkpoint tensors");
         }
@@ -906,7 +934,14 @@ fn load_projection(
     let projection = load_linear(prefix, weights, config, device)
         .with_context(|| format!("loading Qwen projection {prefix}"))?;
     if bias {
-        Ok(projection.with_bias(take_tensor(weights, &format!("{prefix}.bias"), device)?))
+        let expected = projection.out_features()?;
+        let projection_bias = take_tensor(weights, &format!("{prefix}.bias"), device)?;
+        anyhow::ensure!(
+            projection_bias.dims() == [expected],
+            "{prefix}.bias has shape {:?}; expected [{expected}]",
+            projection_bias.dims()
+        );
+        Ok(projection.with_bias(projection_bias))
     } else {
         Ok(projection)
     }
@@ -918,11 +953,38 @@ fn load_mlp(
     weights: &mut WeightMap,
     device: &Device,
 ) -> Result<DenseMlp> {
-    Ok(DenseMlp {
-        gate: load_linear(&format!("{prefix}.gate_proj"), weights, config, device)?,
-        up: load_linear(&format!("{prefix}.up_proj"), weights, config, device)?,
-        down: load_linear(&format!("{prefix}.down_proj"), weights, config, device)?,
-    })
+    load_mlp_with_width(prefix, config, config.intermediate_size, weights, device)
+}
+
+fn load_mlp_with_width(
+    prefix: &str,
+    config: &ModelConfig,
+    intermediate_width: usize,
+    weights: &mut WeightMap,
+    device: &Device,
+) -> Result<DenseMlp> {
+    let gate = load_linear(&format!("{prefix}.gate_proj"), weights, config, device)?;
+    let up = load_linear(&format!("{prefix}.up_proj"), weights, config, device)?;
+    let down = load_linear(&format!("{prefix}.down_proj"), weights, config, device)?;
+    validate_linear_shape(
+        &format!("{prefix}.gate_proj"),
+        &gate,
+        intermediate_width,
+        config.hidden_size,
+    )?;
+    validate_linear_shape(
+        &format!("{prefix}.up_proj"),
+        &up,
+        intermediate_width,
+        config.hidden_size,
+    )?;
+    validate_linear_shape(
+        &format!("{prefix}.down_proj"),
+        &down,
+        config.hidden_size,
+        intermediate_width,
+    )?;
+    Ok(DenseMlp { gate, up, down })
 }
 
 fn load_moe(
@@ -990,12 +1052,25 @@ fn load_moe(
         let mut dense_experts = Vec::with_capacity(num_experts);
         for expert in 0..num_experts {
             dense_experts.push(
-                load_mlp(&format!("{prefix}.experts.{expert}"), core, weights, device)
-                    .with_context(|| format!("loading Qwen expert {expert}"))?,
+                load_mlp_with_width(
+                    &format!("{prefix}.experts.{expert}"),
+                    core,
+                    expert_width,
+                    weights,
+                    device,
+                )
+                .with_context(|| format!("loading Qwen expert {expert}"))?,
             );
         }
+        let router = take_tensor(weights, &format!("{prefix}.gate.weight"), device)?;
+        anyhow::ensure!(
+            router.dims() == [num_experts, core.hidden_size],
+            "Qwen MoE router {prefix}.gate.weight has shape {:?}; expected [{num_experts}, {}]",
+            router.dims(),
+            core.hidden_size
+        );
         QwenExperts::Dense {
-            router: take_tensor(weights, &format!("{prefix}.gate.weight"), device)?,
+            router,
             experts: dense_experts,
             top_k,
             normalize: config.norm_topk_prob,
@@ -1007,8 +1082,28 @@ fn load_moe(
             (None, None)
         } else {
             (
-                Some(load_mlp(&format!("{prefix}.shared_expert"), core, weights, device)?),
-                Some(load_linear(&format!("{prefix}.shared_expert_gate"), weights, core, device)?),
+                Some(load_mlp_with_width(
+                    &format!("{prefix}.shared_expert"),
+                    core,
+                    config.shared_expert_intermediate_size.unwrap_or(expert_width),
+                    weights,
+                    device,
+                )?),
+                Some({
+                    let gate = load_linear(
+                        &format!("{prefix}.shared_expert_gate"),
+                        weights,
+                        core,
+                        device,
+                    )?;
+                    validate_linear_shape(
+                        &format!("{prefix}.shared_expert_gate"),
+                        &gate,
+                        1,
+                        core.hidden_size,
+                    )?;
+                    gate
+                }),
             )
         }
     } else {
@@ -1276,6 +1371,40 @@ mod tests {
     }
 
     #[test]
+    fn qwen2_moe_loads_packed_expert_projection() -> Result<()> {
+        let device = Device::Cpu;
+        let qwen = QwenConfig::from_json(&qwen_json("Qwen2MoeForCausalLM", "qwen2_moe", true))?;
+        let mut config = core("Qwen2MoeForCausalLM");
+        config.quantization = Some(rllm_core::config::QuantizationConfig {
+            kind: rllm_core::config::QuantizationKind::GPTQ,
+            bits: Some(4),
+            group_size: Some(16),
+        });
+        let mut checkpoint = weights(QwenArchitecture::Qwen2Moe, true)?;
+        let prefix = "model.layers.0.mlp.experts.0.gate_proj";
+        checkpoint.weights.remove(&format!("{prefix}.weight"));
+        // GPTQ packs eight input channels per int32. This projection is
+        // 16 -> 8, so the packed shapes are [2, 8] and [1, 1].
+        checkpoint
+            .weights
+            .insert(format!("{prefix}.qweight"), Tensor::zeros((2, 8), DType::I32, &device)?);
+        checkpoint
+            .weights
+            .insert(format!("{prefix}.qzeros"), Tensor::zeros((1, 1), DType::I32, &device)?);
+        checkpoint
+            .weights
+            .insert(format!("{prefix}.scales"), Tensor::ones((1, 8), DType::F16, &device)?);
+
+        let model = QwenForCausalLM::from_weights(config, qwen, checkpoint)?;
+        assert!(model.quantized_layer_count() >= 1);
+        let input = Tensor::new(&[[1u32]], &device)?;
+        let mut cache = vec![None];
+        let logits = model.forward(&input, &[0], &mut cache, None)?;
+        assert_eq!(logits.dims(), &[1, 1, 32]);
+        Ok(())
+    }
+
+    #[test]
     fn lora_adapter_changes_dense_qwen_forward_output() -> Result<()> {
         use crate::lora::{LoadedLoraAdapter, LoraBatchMeta, LoraWeights};
 
@@ -1283,10 +1412,25 @@ mod tests {
         let config = core("Qwen2ForCausalLM");
         let qwen = QwenConfig::from_json(&qwen_json("Qwen2ForCausalLM", "qwen2", false))?;
         let mut checkpoint = weights(QwenArchitecture::Qwen2, false)?;
-        // Randomize so the base forward is non-trivial; the all-zero fixture
-        // would make every layer's output zero regardless of LoRA.
-        for tensor in checkpoint.weights.values_mut() {
-            *tensor = Tensor::randn(0.0f32, 0.1f32, tensor.dims(), &device)?;
+        // Use stable, varied values so the output-change assertion cannot
+        // become flaky from a random base or adapter landing near zero.
+        let mut names = checkpoint.weights.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        for (ordinal, name) in names.into_iter().enumerate() {
+            let tensor = checkpoint.weights.get(&name).expect("listed checkpoint tensor");
+            let numel = tensor.dims().iter().product::<usize>();
+            let shape = tensor.dims().to_vec();
+            let values = if name.ends_with("norm.weight") {
+                (0..numel).map(|i| 0.9 + (i % 7) as f32 * 0.02).collect::<Vec<_>>()
+            } else {
+                (0..numel)
+                    .map(|i| {
+                        let phase = (ordinal * 17 + i * 11) as f32 * 0.13;
+                        phase.sin() * 0.1
+                    })
+                    .collect::<Vec<_>>()
+            };
+            checkpoint.weights.insert(name, Tensor::from_vec(values, shape, &device)?);
         }
         let model = QwenForCausalLM::from_weights(config.clone(), qwen, checkpoint)?;
 
@@ -1298,11 +1442,15 @@ mod tests {
         let hidden = config.hidden_size;
         let q_out = config.num_attention_heads * config.head_dim;
         let mut modules = HashMap::new();
+        let lora_a =
+            (0..rank * hidden).map(|i| ((i * 7 % 13) as f32 - 6.0) / 10.0).collect::<Vec<_>>();
+        let lora_b =
+            (0..q_out * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) / 8.0).collect::<Vec<_>>();
         modules.insert(
             (0, "q_proj".to_string()),
             LoraWeights {
-                a: Tensor::randn(0.0f32, 1.0f32, (rank, hidden), &device)?,
-                b: Tensor::randn(0.0f32, 1.0f32, (q_out, rank), &device)?,
+                a: Tensor::from_vec(lora_a, (rank, hidden), &device)?,
+                b: Tensor::from_vec(lora_b, (q_out, rank), &device)?,
                 scale: 10.0,
             },
         );

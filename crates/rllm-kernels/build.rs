@@ -6,9 +6,11 @@ use std::{
 fn main() {
     // Declare the has_cuda cfg key so cargo check doesn't warn about it.
     println!("cargo::rustc-check-cfg=cfg(has_cuda)");
+    println!("cargo:rerun-if-env-changed=RLLM_REQUIRE_CUDA");
 
     // Only compile CUDA kernels when the "cuda" feature is enabled.
     if env::var("CARGO_FEATURE_CUDA").is_err() {
+        require_cuda("the cuda feature is not enabled");
         println!("cargo:warning=cuda feature not enabled, skipping CUDA kernel compilation");
         return;
     }
@@ -24,6 +26,7 @@ fn main() {
     // Probe for nvcc on PATH.
     let nvcc = which_nvcc();
     if nvcc.is_none() {
+        require_cuda("nvcc was not found on PATH");
         println!("cargo:warning=nvcc not found on PATH; CUDA kernels will not be compiled");
         return;
     }
@@ -32,6 +35,7 @@ fn main() {
     // Locate CUDA toolkit root.
     let cuda_home = find_cuda_home(nvcc.as_path());
     if cuda_home.is_none() {
+        require_cuda("the CUDA toolkit headers were not found");
         println!("cargo:warning=CUDA toolkit not found; CUDA kernels will not be compiled");
         return;
     }
@@ -105,6 +109,12 @@ fn main() {
     let lib_dir = find_cuda_lib_dir(&cuda_home).unwrap_or_else(|| cuda_home.join("lib64"));
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
+}
+
+fn require_cuda(reason: &str) {
+    if matches!(env::var("RLLM_REQUIRE_CUDA").as_deref(), Ok("1" | "true" | "yes")) {
+        panic!("RLLM_REQUIRE_CUDA=1, but {reason}; refusing to compile CUDA stubs");
+    }
 }
 
 fn which_nvcc() -> Option<PathBuf> {

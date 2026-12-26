@@ -187,11 +187,12 @@ impl Executor for UniProcExecutor {
         // also depended on a raw device pointer from a candle tensor and the CUDA
         // runtime `cudaMemcpy`, neither of which is available in this crate.
 
-        // Eager batched paged forward (falls back to legacy per-request forward).
+        // Batched paged forward. Errors must propagate: the per-request forward
+        // cannot take over because its KV tensors are empty in paged mode.
         #[cfg(feature = "candle-backend")]
         if batched_logits.is_none()
             && self.worker.has_loaded_model()
-            && !self.worker.requires_per_request_forward()
+            && self.worker.uses_paged_attention()
             && self.worker.gpu_kv_cache().is_some()
         {
             let device = self.worker.worker_model_device();
@@ -204,19 +205,12 @@ impl Executor for UniProcExecutor {
                 let lora_meta = self
                     .worker
                     .lora_batch_meta_for_batch(&batch.request_ids, &batch.tokens_per_seq)?;
-                match self.worker.forward_paged_batch(
-                    &input_ids,
-                    &positions,
-                    &attn_meta,
-                    Some(&lora_meta),
-                ) {
-                    Ok(logits) => {
-                        batched_logits = Some(logits);
-                    }
-                    Err(e) => {
-                        tracing::debug!("Paged forward unavailable, using legacy forward: {e}");
-                    }
-                }
+                use anyhow::Context as _;
+                let logits = self
+                    .worker
+                    .forward_paged_batch(&input_ids, &positions, &attn_meta, Some(&lora_meta))
+                    .context("paged forward failed")?;
+                batched_logits = Some(logits);
             }
         }
 

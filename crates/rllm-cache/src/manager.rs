@@ -112,9 +112,12 @@ impl KVCacheManager {
             scope.as_deref(),
         );
 
-        // Find longest prefix hit by checking cached blocks one by one
+        // Find longest prefix hit by checking cached blocks one by one. At least one
+        // prompt token must be recomputed to produce the first logits, so a block
+        // that ends the prompt is never taken from the cache.
+        let reusable_blocks = (prompt_tokens.len() - 1) / block_size;
         let mut cached_block_ids = Vec::new();
-        for &hash in &hashes {
+        for &hash in hashes.iter().take(reusable_blocks) {
             match self.block_pool.get_cached_block(hash) {
                 Some(block_id) => {
                     cached_block_ids.push(block_id);
@@ -392,6 +395,24 @@ mod tests {
     }
 
     #[test]
+    fn fully_cached_prompt_still_recomputes_its_last_block() {
+        let mut mgr = KVCacheManager::new(
+            make_config(make_spec(4), 100),
+            true,
+            PrefixHashAlgorithm::Sha256Cbor,
+        );
+        let tokens: Vec<u32> = (1..=8).collect();
+        let first = RequestId::new();
+        mgr.get_computed_blocks(first, &tokens, false);
+        mgr.allocate_slots(first, 8, 0).unwrap();
+        mgr.cache_blocks(first, 8);
+        mgr.free(first);
+
+        let result = mgr.get_computed_blocks(RequestId::new(), &tokens, false);
+        assert_eq!(result.num_computed_tokens, 4);
+    }
+
+    #[test]
     fn free_order_matches_eviction_priority() {
         let spec = make_spec(4);
         let config = make_config(spec, 100);
@@ -421,10 +442,10 @@ mod tests {
         for algo in [PrefixHashAlgorithm::Sha256Cbor, PrefixHashAlgorithm::XxHash] {
             let mut mgr = KVCacheManager::new(make_config(make_spec(4), 100), true, algo);
             let id = RequestId::new();
-            let tokens = [1, 2, 3, 4];
+            let tokens = [1, 2, 3, 4, 5];
             mgr.get_scoped_blocks(id, &tokens, false, Some("tenant"), Some("a"));
-            mgr.allocate_slots(id, 4, 0).unwrap();
-            mgr.cache_blocks(id, 4);
+            mgr.allocate_slots(id, 5, 0).unwrap();
+            mgr.cache_blocks(id, 5);
             mgr.free(id);
             for (salt, adapter, hits) in [
                 (None, None, 0),
@@ -449,11 +470,11 @@ mod tests {
 
         // First request: fill and cache
         let r1 = RequestId::new();
-        let tokens: Vec<u32> = vec![10, 20, 30, 40];
+        let tokens: Vec<u32> = vec![10, 20, 30, 40, 50];
         let result = mgr.get_computed_blocks(r1, &tokens, false);
         assert!(result.cached_block_ids.is_empty());
-        mgr.allocate_slots(r1, 4, 0).unwrap();
-        mgr.cache_blocks(r1, 4);
+        mgr.allocate_slots(r1, 5, 0).unwrap();
+        mgr.cache_blocks(r1, 5);
         mgr.free(r1); // blocks stay cached
 
         // Two requests with same prefix

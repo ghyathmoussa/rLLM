@@ -575,6 +575,7 @@ impl Scheduler {
 
             output.scheduled_new.push(request_id);
             output.num_scheduled_tokens.insert(request_id, tokens_to_schedule);
+            output.num_cached_tokens.insert(request_id, num_cached);
             *budget_used += tokens_to_schedule;
             total_prefill += tokens_to_schedule;
 

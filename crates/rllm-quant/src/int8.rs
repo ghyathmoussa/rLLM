@@ -597,7 +597,7 @@ mod cuda_tests {
 
     #[test]
     fn cuda_w8a8_matches_cpu_reference() -> Result<()> {
-        let device = Device::new_cuda(0)?;
+        let Some(device) = crate::cuda_test_device() else { return Ok(()) };
 
         let (rows, in_features, out_features) = (4usize, 16usize, 8usize);
         let qdata: Vec<i8> =
@@ -609,13 +609,20 @@ mod cuda_tests {
         let scale = Tensor::from_vec(scale_vals.clone(), (out_features,), &device)?;
         let linear = Int8Linear::new(qweight, scale, None, true, "channel".to_string())?;
 
-        let x_vals: Vec<f32> = (0..rows * in_features).map(|i| (i as f32 * 0.03).sin()).collect();
+        let mut x_vals: Vec<f32> =
+            (0..rows * in_features).map(|i| (i as f32 * 0.03).sin()).collect();
+        x_vals[..in_features].fill(0.0);
         let x = Tensor::from_vec(x_vals.clone(), (rows, in_features), &device)?;
 
         // Two forwards: also exercises the upload-once cache (second call must
         // reuse the resident buffer, not re-upload).
-        let _ = linear.apply(&x)?;
-        let got = linear.apply(&x)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        let first = linear.apply(&x)?;
+        assert!(matches!(first.device(), Device::Cuda(_)));
+        assert!(linear.device_weights.get().is_some(), "CUDA W8A8 path was not selected");
+        let got_tensor = linear.apply(&x)?;
+        assert!(matches!(got_tensor.device(), Device::Cuda(_)));
+        assert!(linear.device_weights.get().is_some(), "CUDA W8A8 weights were not resident");
+        let got = got_tensor.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         let expect = w8a8_matmul_reference_f32(
             &x_vals,
             rows,

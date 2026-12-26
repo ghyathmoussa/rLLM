@@ -14,7 +14,7 @@ use crate::layers::{
     Linear, LlamaAttention, LlamaDecoderLayer, LlamaMLP, RmsNorm, causal_mask, repeat_kv,
 };
 #[cfg(feature = "candle-backend")]
-use crate::loader::WeightMap;
+use crate::loader::{WeightMap, validate_quantized_checkpoint};
 #[cfg(feature = "candle-backend")]
 use crate::registry::{CausalLM, Model};
 #[cfg(feature = "candle-backend")]
@@ -192,65 +192,69 @@ pub(crate) fn load_linear(
     prefix: &str,
     weights: &mut WeightMap,
     config: &ModelConfig,
-    device: &Device,
+    _device: &Device,
 ) -> Result<Linear> {
-    let qweight_name = format!("{prefix}.qweight");
-    if weights.weights.contains_key(&qweight_name) {
-        let qweight = weights
-            .weights
-            .remove(&qweight_name)
-            .ok_or_else(|| anyhow::anyhow!("missing {qweight_name}"))?;
-        let qzeros = weights
-            .weights
-            .remove(&format!("{prefix}.qzeros"))
-            .ok_or_else(|| anyhow::anyhow!("missing {prefix}.qzeros"))?;
-        let scales = weights
-            .weights
-            .remove(&format!("{prefix}.scales"))
-            .ok_or_else(|| anyhow::anyhow!("missing {prefix}.scales"))?;
-
-        let bits = config.quantization.as_ref().and_then(|q| q.bits).unwrap_or(4);
-        let group_size = config.quantization.as_ref().and_then(|q| q.group_size).unwrap_or(128);
-
-        let in_features = qweight.dim(0)? * 8;
-
-        if let Some(rllm_core::config::QuantizationKind::AWQ) =
-            config.quantization.as_ref().map(|q| q.kind)
-        {
-            Ok(Linear::new_awq(qweight, qzeros, scales, bits, group_size))
-        } else {
-            let g_idx = if let Some(g) = weights.weights.remove(&format!("{prefix}.g_idx")) {
-                g
-            } else {
-                let g_idx_vec: Vec<u32> =
-                    (0..in_features).map(|r| (r / group_size) as u32).collect();
-                Tensor::from_vec(g_idx_vec, (in_features,), device)?
-            };
-            Ok(Linear::new_gptq(qweight, qzeros, scales, g_idx, bits, group_size))
+    let packed_kind = config.quantization.as_ref().is_some_and(|q| {
+        matches!(
+            q.kind,
+            rllm_core::config::QuantizationKind::GPTQ | rllm_core::config::QuantizationKind::AWQ
+        )
+    });
+    if packed_kind {
+        let packed_keys =
+            ["qweight", "qzeros", "scales", "g_idx"].map(|suffix| format!("{prefix}.{suffix}"));
+        let has_any_packed = packed_keys.iter().any(|key| weights.weights.contains_key(key));
+        if has_any_packed {
+            anyhow::ensure!(
+                !weights.weights.contains_key(&format!("{prefix}.weight")),
+                "{prefix}: ambiguous dense weight and packed GPTQ/AWQ tensors"
+            );
+            anyhow::ensure!(
+                weights.weights.contains_key(&packed_keys[0]),
+                "{prefix}: packed GPTQ/AWQ tensors are incomplete (missing qweight)"
+            );
+            let factory =
+                factory_from_config(config.quantization.as_ref(), weights.quant_schema.as_ref())?;
+            let mut source = WeightSource::new(&mut weights.weights, &mut weights.quantized)
+                .with_gguf(&mut weights.gguf_weights);
+            let method = factory
+                .build_linear(prefix, &mut source)
+                .with_context(|| format!("building packed GPTQ/AWQ linear {prefix}"))?;
+            return Ok(Linear::from_method(method));
         }
-    } else {
-        // GPTQ/AWQ checkpoints commonly leave selected linears (for example
-        // an ignored or tied output head) as ordinary `.weight` tensors.
-        // Keep this explicit Llama-only exception alongside the packed path;
-        // generic model factories reject these formats below.
-        if config.quantization.as_ref().is_some_and(|q| {
-            matches!(
-                q.kind,
-                rllm_core::config::QuantizationKind::GPTQ
-                    | rllm_core::config::QuantizationKind::AWQ
-            )
-        }) {
-            if let Some(weight) = weights.weights.remove(&format!("{prefix}.weight")) {
-                return Ok(Linear::new(weight));
-            }
+
+        // GPTQ/AWQ checkpoints can intentionally retain a dense projection
+        // (for example lm_head when excluded from quantization). A missing
+        // projection is still an error and is never replaced by a fake dense
+        // weight or an unquantized method.
+        if let Some(weight) = weights.weights.remove(&format!("{prefix}.weight")) {
+            return Ok(Linear::new(weight));
         }
-        let quant_factory =
-            factory_from_config(config.quantization.as_ref(), weights.quant_schema.as_ref())?;
-        let mut source = WeightSource::new(&mut weights.weights, &mut weights.quantized)
-            .with_gguf(&mut weights.gguf_weights);
-        let method = quant_factory.build_linear(prefix, &mut source)?;
-        Ok(Linear::from_method(method))
+        anyhow::bail!("{prefix}: missing packed qweight and dense weight");
     }
+
+    let quant_factory =
+        factory_from_config(config.quantization.as_ref(), weights.quant_schema.as_ref())?;
+    let mut source = WeightSource::new(&mut weights.weights, &mut weights.quantized)
+        .with_gguf(&mut weights.gguf_weights);
+    let method = quant_factory.build_linear(prefix, &mut source)?;
+    Ok(Linear::from_method(method))
+}
+
+#[cfg(feature = "candle-backend")]
+pub(crate) fn validate_linear_shape(
+    prefix: &str,
+    linear: &Linear,
+    expected_out: usize,
+    expected_in: usize,
+) -> Result<()> {
+    let actual_in = linear.in_features().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let actual_out = linear.out_features().map_err(|error| anyhow::anyhow!("{error}"))?;
+    anyhow::ensure!(
+        (actual_out, actual_in) == (expected_out, expected_in),
+        "{prefix}: projection shape [{actual_out}, {actual_in}] does not match model config [{expected_out}, {expected_in}]"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "candle-backend")]
@@ -289,6 +293,7 @@ impl LlamaModel {
             tracing::info!("lm_head is tied with embed_tokens, reusing embedding weight");
             Linear::new(embed_tokens.weight()?.clone())
         };
+        validate_linear_shape("lm_head", &lm_head, config.vocab_size, hidden_size)?;
 
         let rms_norm_eps = 1e-6;
 
@@ -307,6 +312,32 @@ impl LlamaModel {
                 load_linear(&format!("{prefix}.self_attn.v_proj"), &mut weights, config, device)?;
             let o_proj =
                 load_linear(&format!("{prefix}.self_attn.o_proj"), &mut weights, config, device)?;
+            let attention_width = num_heads * head_dim;
+            let kv_width = num_kv_heads * head_dim;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.q_proj"),
+                &q_proj,
+                attention_width,
+                hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.k_proj"),
+                &k_proj,
+                kv_width,
+                hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.v_proj"),
+                &v_proj,
+                kv_width,
+                hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.self_attn.o_proj"),
+                &o_proj,
+                hidden_size,
+                attention_width,
+            )?;
 
             let attn = LlamaAttention::new(
                 q_proj,
@@ -324,6 +355,24 @@ impl LlamaModel {
                 load_linear(&format!("{prefix}.mlp.up_proj"), &mut weights, config, device)?;
             let down_proj =
                 load_linear(&format!("{prefix}.mlp.down_proj"), &mut weights, config, device)?;
+            validate_linear_shape(
+                &format!("{prefix}.mlp.gate_proj"),
+                &gate_proj,
+                config.intermediate_size,
+                hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.mlp.up_proj"),
+                &up_proj,
+                config.intermediate_size,
+                hidden_size,
+            )?;
+            validate_linear_shape(
+                &format!("{prefix}.mlp.down_proj"),
+                &down_proj,
+                hidden_size,
+                config.intermediate_size,
+            )?;
             let mlp = LlamaMLP::new(gate_proj, up_proj, down_proj);
 
             let linears = [
@@ -375,6 +424,7 @@ impl LlamaModel {
         // Release any remaining weight allocations before building the model.
         // After this point, only the tensors inside layers/norm/embed/lm_head
         // should be alive.  Log unconsumed names as a diagnostic.
+        validate_quantized_checkpoint(config, quantized_linears, &weights)?;
         weights.shrink_to_fit();
         if !weights.is_empty() {
             tracing::warn!(
@@ -617,7 +667,7 @@ fn collect_attention_calibration(
     let attn_weights =
         q.matmul(&k.t()?)?.broadcast_mul(&Tensor::new(scale, q.device())?.to_dtype(q.dtype())?)?;
     let attn_weights = if seq_len > 1 {
-        let mask = causal_mask(seq_len, q.device())?.to_dtype(q.dtype())?;
+        let mask = causal_mask(seq_len, seq_len, q.device())?.to_dtype(q.dtype())?;
         attn_weights.broadcast_add(&mask)?
     } else {
         attn_weights
@@ -711,6 +761,116 @@ mod tests {
             quantization: None,
             tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
         }
+    }
+
+    #[test]
+    fn packed_loader_preserves_dense_fallback_and_rejects_missing_projection() -> Result<()> {
+        let mut config = toy_config();
+        config.quantization = Some(rllm_core::config::QuantizationConfig {
+            kind: rllm_core::config::QuantizationKind::GPTQ,
+            bits: Some(4),
+            group_size: Some(128),
+        });
+        let device = Device::Cpu;
+        let dense = Tensor::ones((8, 8), DType::F32, &device)?;
+        let mut dense_map = WeightMap {
+            weights: HashMap::from([("model.layers.0.q_proj.weight".into(), dense)]),
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device: device.clone(),
+        };
+        let linear = load_linear("model.layers.0.q_proj", &mut dense_map, &config, &device)?;
+        assert!(!linear.is_quantized(), "explicit dense layer must remain dense");
+
+        let mut incomplete_map = WeightMap {
+            weights: HashMap::from([(
+                "model.layers.0.q_proj.qzeros".into(),
+                Tensor::zeros((1, 1), DType::I32, &device)?,
+            )]),
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device,
+        };
+        let error = match load_linear(
+            "model.layers.0.q_proj",
+            &mut incomplete_map,
+            &config,
+            &Device::Cpu,
+        ) {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("incomplete packed layer unexpectedly loaded"),
+        };
+        assert!(error.to_string().contains("missing qweight"));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_loader_rejects_ambiguous_dense_and_packed_projection() -> Result<()> {
+        let mut config = toy_config();
+        config.quantization = Some(rllm_core::config::QuantizationConfig {
+            kind: rllm_core::config::QuantizationKind::GPTQ,
+            bits: Some(4),
+            group_size: Some(128),
+        });
+        let device = Device::Cpu;
+        let mut weights = WeightMap {
+            weights: HashMap::from([
+                ("model.layers.0.q_proj.weight".into(), Tensor::ones((8, 8), DType::F32, &device)?),
+                (
+                    "model.layers.0.q_proj.qweight".into(),
+                    Tensor::zeros((1, 8), DType::I32, &device)?,
+                ),
+            ]),
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device: device.clone(),
+        };
+        let error = match load_linear("model.layers.0.q_proj", &mut weights, &config, &device) {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("ambiguous dense and packed projection unexpectedly loaded"),
+        };
+        assert!(error.to_string().contains("ambiguous dense weight"));
+        Ok(())
+    }
+
+    #[test]
+    fn declared_packed_quantization_rejects_all_dense_model() {
+        for kind in [
+            rllm_core::config::QuantizationKind::GPTQ,
+            rllm_core::config::QuantizationKind::AWQ,
+            rllm_core::config::QuantizationKind::FP8,
+        ] {
+            let mut config = toy_config();
+            config.quantization = Some(rllm_core::config::QuantizationConfig {
+                kind,
+                bits: Some(if kind == rllm_core::config::QuantizationKind::FP8 { 8 } else { 4 }),
+                group_size: Some(128),
+            });
+            let weights = build_toy_weight_map(&config, true);
+            let error = match LlamaForCausalLM::from_weights(config, weights) {
+                Err(error) => error,
+                Ok(_) => panic!("all-dense checkpoint unexpectedly accepted as {kind:?}"),
+            };
+            assert!(format!("{error:#}").contains("loaded zero quantized projections"));
+        }
+    }
+
+    #[test]
+    fn rejects_projection_shapes_that_disagree_with_model_config() {
+        let config = toy_config();
+        let mut weights = build_toy_weight_map(&config, true);
+        weights.weights.insert(
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            Tensor::zeros((31, config.hidden_size), DType::F32, &Device::Cpu).unwrap(),
+        );
+        let error = match LlamaForCausalLM::from_weights(config, weights) {
+            Err(error) => error,
+            Ok(_) => panic!("incorrect q_proj dimensions unexpectedly loaded"),
+        };
+        assert!(format!("{error:#}").contains("does not match model config"));
     }
 
     fn build_toy_weight_map(config: &ModelConfig, include_lm_head: bool) -> WeightMap {

@@ -8,7 +8,10 @@ use rllm_core::{
 };
 
 use crate::{
-    int8::Int8WeightOnlyFactory, qtensor::QuantTensor, schema::QuantSchema,
+    int8::Int8WeightOnlyFactory,
+    packed::{Fp8WeightOnlyFactory, PackedLinearFactory},
+    qtensor::QuantTensor,
+    schema::QuantSchema,
     unquant::UnquantizedFactory,
 };
 
@@ -35,25 +38,6 @@ pub trait QuantMethodFactory: Send + Sync {
 
     fn kv_cache_dtype(&self) -> RllmDType {
         RllmDType::F16
-    }
-}
-
-/// GPTQ and AWQ packed checkpoint tensors are currently consumed by the
-/// Llama loader's dedicated packed-linear implementation. Other model
-/// loaders must fail instead of silently treating a packed checkpoint as
-/// ordinary floating-point weights.
-struct LlamaPackedOnlyFactory(&'static str);
-
-impl QuantMethodFactory for LlamaPackedOnlyFactory {
-    fn build_linear(
-        &self,
-        prefix: &str,
-        _source: &mut WeightSource<'_>,
-    ) -> Result<Box<dyn LinearMethod>> {
-        bail!(
-            "{} packed quantization is only implemented for Llama linear {prefix:?}; this model path has no packed-weight dispatch",
-            self.0
-        )
     }
 }
 
@@ -147,8 +131,22 @@ pub fn factory_from_config(
 
     match config.kind {
         QuantizationKind::None => Ok(Box::new(UnquantizedFactory)),
-        QuantizationKind::GPTQ => Ok(Box::new(LlamaPackedOnlyFactory("GPTQ"))),
-        QuantizationKind::AWQ => Ok(Box::new(LlamaPackedOnlyFactory("AWQ"))),
+        QuantizationKind::GPTQ => Ok(Box::new(PackedLinearFactory::new(
+            QuantizationKind::GPTQ,
+            config.bits.unwrap_or(4),
+            config.group_size.unwrap_or(128),
+        ))),
+        QuantizationKind::AWQ => Ok(Box::new(PackedLinearFactory::new(
+            QuantizationKind::AWQ,
+            config.bits.unwrap_or(4),
+            config.group_size.unwrap_or(128),
+        ))),
+        QuantizationKind::FP8 => {
+            if config.bits.is_some_and(|bits| bits != 8) {
+                bail!("FP8 quantization requires 8 bits")
+            }
+            Ok(Box::new(Fp8WeightOnlyFactory))
+        }
         QuantizationKind::Int8 | QuantizationKind::CompressedTensors => {
             Ok(Box::new(Int8WeightOnlyFactory::new(Vec::new(), false, true, "channel".to_string())))
         }
@@ -236,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_gptq_and_awq_paths_fail_instead_of_using_unquantized_weights() -> Result<()> {
+    fn generic_gptq_and_awq_paths_require_packed_tensors() -> Result<()> {
         for (kind, format) in [(QuantizationKind::GPTQ, "GPTQ"), (QuantizationKind::AWQ, "AWQ")] {
             let config = QuantizationConfig { kind, group_size: Some(128), bits: Some(4) };
             let factory = factory_from_config(Some(&config), None)?;
@@ -248,8 +246,50 @@ mod tests {
                 Err(error) => error,
             };
             assert!(error.to_string().contains(format));
-            assert!(error.to_string().contains("only implemented for Llama"));
+            assert!(error.to_string().contains("incomplete"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_fp8_factory_requires_e4m3_weight_and_scale() -> Result<()> {
+        let config =
+            QuantizationConfig { kind: QuantizationKind::FP8, group_size: None, bits: Some(8) };
+        let factory = factory_from_config(Some(&config), None)?;
+        let device = Device::Cpu;
+        let mut weights = HashMap::from([
+            (
+                "proj.weight".to_string(),
+                Tensor::from_vec(vec![float8::F8E4M3::from_f32(1.0); 4], (2, 2), &device)?,
+            ),
+            ("proj.weight_scale".to_string(), Tensor::from_vec(vec![2.0f32], (1,), &device)?),
+        ]);
+        let mut quantized = HashMap::new();
+        let mut source = WeightSource::new(&mut weights, &mut quantized);
+        let linear = factory.build_linear("proj", &mut source)?;
+        let input = Tensor::from_vec(vec![1.0f32, 1.0], (1, 2), &device)?;
+        assert_eq!(linear.apply(&input)?.to_vec2::<f32>()?, vec![vec![4.0, 4.0]]);
+
+        let mut missing_scale = HashMap::from([(
+            "proj.weight".to_string(),
+            Tensor::from_vec(vec![float8::F8E4M3::from_f32(1.0); 4], (2, 2), &device)?,
+        )]);
+        let mut missing_quantized = HashMap::new();
+        let mut source = WeightSource::new(&mut missing_scale, &mut missing_quantized);
+        let error = match factory.build_linear("proj", &mut source) {
+            Ok(_) => panic!("FP8 factory must reject a missing scale"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("missing weight_scale"));
+
+        let mut dense_weights = HashMap::from([(
+            "proj.weight".to_string(),
+            Tensor::from_vec(vec![1.0f32; 4], (2, 2), &device)?,
+        )]);
+        let mut dense_quantized = HashMap::new();
+        let mut dense_source = WeightSource::new(&mut dense_weights, &mut dense_quantized);
+        let dense = factory.build_linear("proj", &mut dense_source)?;
+        assert!(!dense.is_quantized());
         Ok(())
     }
 }

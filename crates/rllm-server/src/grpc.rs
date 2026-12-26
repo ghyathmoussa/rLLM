@@ -73,6 +73,7 @@ impl InferenceService for GrpcInferenceService {
             return Err(status);
         }
         let now = now_timestamp();
+        let metadata = self.state.runtime();
         Ok(Response::new(pb::ModelListResponse {
             object: "list".to_string(),
             data: std::iter::once(self.state.model_name().to_owned())
@@ -87,6 +88,20 @@ impl InferenceService for GrpcInferenceService {
                     object: "model".to_string(),
                     created: now,
                     owned_by: "rllm".to_string(),
+                    quantization: metadata.as_ref().and_then(|r| r.quantization.clone()),
+                    quant_bits: metadata.as_ref().and_then(|r| r.quant_bits).map(|v| v as u32),
+                    quantized_layer_count: metadata
+                        .as_ref()
+                        .map(|r| r.quantized_layer_count as u64)
+                        .unwrap_or_default(),
+                    packed_layer_count: metadata
+                        .as_ref()
+                        .map(|r| r.packed_layer_count as u64)
+                        .unwrap_or_default(),
+                    transformer_layer_count: metadata
+                        .as_ref()
+                        .map(|r| r.transformer_layer_count as u64)
+                        .unwrap_or_default(),
                 })
                 .collect(),
         }))

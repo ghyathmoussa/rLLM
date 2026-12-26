@@ -7,7 +7,6 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 struct HfQuantizationConfigJson {
-    quant_method: Option<String>,
     bits: Option<usize>,
     group_size: Option<usize>,
 }
@@ -84,27 +83,13 @@ pub fn parse_hf_config(path: &Path) -> Result<ModelConfig> {
         _ => DType::F16,
     };
 
-    let quantization = hf.quantization_config.as_ref().and_then(|q_val| {
-        // 1. Try parsing using the new GPTQ / AWQ logic
-        if let Ok(q) = serde_json::from_value::<HfQuantizationConfigJson>(q_val.clone()) {
-            if let Some(ref quant_method) = q.quant_method {
-                let kind = match quant_method.to_lowercase().as_str() {
-                    "gptq" => Some(rllm_core::config::QuantizationKind::GPTQ),
-                    "awq" => Some(rllm_core::config::QuantizationKind::AWQ),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    return Some(rllm_core::config::QuantizationConfig {
-                        kind,
-                        group_size: q.group_size,
-                        bits: q.bits,
-                    });
-                }
-            }
-        }
-        // 2. Fall back to QuantSchema::from_hf_value (e.g. for compressed-tensors / int-quantized / INT8)
-        QuantSchema::from_hf_value(q_val).and_then(|schema| schema.to_core_config())
-    });
+    let quantization = hf
+        .quantization_config
+        .as_ref()
+        .filter(|q_val| !q_val.is_null())
+        .map(|q_val| parse_quantization_config(q_val, &architecture, path))
+        .transpose()?
+        .flatten();
 
     Ok(ModelConfig {
         model_id: path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string(),
@@ -123,6 +108,154 @@ pub fn parse_hf_config(path: &Path) -> Result<ModelConfig> {
         quantization,
         tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
     })
+}
+
+fn parse_quantization_config(
+    value: &serde_json::Value,
+    architecture: &str,
+    config_path: &Path,
+) -> Result<Option<rllm_core::config::QuantizationConfig>> {
+    let object = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!("quantization_config in {} must be an object", config_path.display())
+    })?;
+    let method = object
+        .get("quant_method")
+        .and_then(serde_json::Value::as_str)
+        .map(|method| method.to_ascii_lowercase());
+
+    let method = method.as_deref();
+    let native_deepseek_fp8 = method == Some("fp8")
+        && matches!(architecture, "DeepseekV3ForCausalLM" | "DeepseekR1ForCausalLM");
+    if let Some(scheme) = object.get("activation_scheme").and_then(serde_json::Value::as_str)
+        && !scheme.eq_ignore_ascii_case("static")
+        && !native_deepseek_fp8
+    {
+        anyhow::bail!(
+            "unsupported activation_scheme {scheme:?} in quantization_config {}; only static scales are supported",
+            config_path.display()
+        );
+    }
+
+    if object.contains_key("weight_block_size") && !native_deepseek_fp8 {
+        anyhow::bail!(
+            "unsupported FP8 block weight scales in {}; only the native DeepSeek FP8 path accepts block scales",
+            config_path.display()
+        );
+    }
+
+    let config = match method {
+        Some("gptq") | Some("awq") => {
+            if let Some(format) =
+                object.get("checkpoint_format").and_then(serde_json::Value::as_str)
+                && !format.eq_ignore_ascii_case("gptq")
+            {
+                anyhow::bail!(
+                    "unsupported GPTQ checkpoint_format {format:?} in {}; only classic GPTQ is supported",
+                    config_path.display()
+                );
+            }
+            if method == Some("awq") {
+                if let Some(version) = object.get("version").and_then(serde_json::Value::as_str)
+                    && !version.eq_ignore_ascii_case("gemm")
+                {
+                    anyhow::bail!(
+                        "unsupported AWQ version {version:?} in {}; only AWQ GEMM is supported",
+                        config_path.display()
+                    );
+                }
+                if object.get("zero_point").and_then(serde_json::Value::as_bool) == Some(false) {
+                    anyhow::bail!(
+                        "unsupported AWQ zero_point=false in {}; AWQ GEMM requires zero points",
+                        config_path.display()
+                    );
+                }
+            }
+            let parsed: HfQuantizationConfigJson = serde_json::from_value(value.clone())
+                .with_context(|| {
+                    format!("parsing quantization_config in {}", config_path.display())
+                })?;
+            let kind = if method == Some("gptq") {
+                rllm_core::config::QuantizationKind::GPTQ
+            } else {
+                rllm_core::config::QuantizationKind::AWQ
+            };
+            Some(rllm_core::config::QuantizationConfig {
+                kind,
+                group_size: parsed.group_size,
+                bits: parsed.bits,
+            })
+        }
+        Some("fp8") => {
+            let format = object
+                .get("fmt")
+                .or_else(|| object.get("format"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("e4m3");
+            if !matches!(format.to_ascii_lowercase().as_str(), "e4m3" | "e4m3fn") {
+                anyhow::bail!(
+                    "unsupported FP8 weight format {format:?} in {}; only E4M3 is supported",
+                    config_path.display()
+                );
+            }
+            Some(rllm_core::config::QuantizationConfig {
+                kind: rllm_core::config::QuantizationKind::FP8,
+                group_size: None,
+                bits: Some(8),
+            })
+        }
+        Some("modelopt") | Some("torchao") => {
+            anyhow::bail!(
+                "{} quantization is not supported by rLLM weight loaders (model config {})",
+                method.unwrap_or("unknown"),
+                config_path.display()
+            )
+        }
+        Some("compressed-tensors") | None => {
+            let schema = QuantSchema::parse_hf_value(value).with_context(|| {
+                format!("validating quantization_config in {}", config_path.display())
+            })?;
+            if schema.is_compressed_tensors_int8() {
+                if let Some(strategy) = schema.unsupported_int8_strategy() {
+                    anyhow::bail!(
+                        "unsupported compressed-tensors INT8 strategy {strategy:?} in {}",
+                        config_path.display()
+                    );
+                }
+                schema.to_core_config().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "compressed-tensors config in {} is not a supported weight-only INT8 layout",
+                        config_path.display()
+                    )
+                })
+                .map(Some)?
+            } else {
+                anyhow::bail!(
+                    "unsupported quantization config in {}: expected GPTQ, AWQ, FP8 E4M3, or compressed-tensors INT8",
+                    config_path.display()
+                )
+            }
+        }
+        Some(other) => {
+            anyhow::bail!(
+                "unsupported quantization method {other:?} in model config {}",
+                config_path.display()
+            )
+        }
+    };
+
+    if let Some(ref config) = config {
+        config.validate().map_err(|error| {
+            anyhow::anyhow!(
+                "invalid {} quantization in {}: {error}",
+                config.kind,
+                config_path.display()
+            )
+        })?;
+        // Model-family packed dispatch validates the actual tensor layout when
+        // weights are loaded. Keep config parsing format-strict without
+        // duplicating that loader support matrix here.
+    }
+    Ok(config)
 }
 
 fn validate_config(
@@ -435,5 +568,130 @@ mod tests {
         let quant = config.quantization.unwrap();
         assert_eq!(quant.kind, rllm_core::config::QuantizationKind::Int8);
         assert_eq!(quant.bits, Some(8));
+    }
+
+    #[test]
+    fn accepts_packed_quantization_for_qwen_dispatch() {
+        let f = write_config_json(
+            r#"{
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 4096,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "quantization_config": {
+                    "quant_method": "gptq", "bits": 4, "group_size": 128
+                }
+            }"#,
+        );
+        let config = parse_hf_config(f.path()).unwrap();
+        assert_eq!(config.quantization.unwrap().kind, rllm_core::config::QuantizationKind::GPTQ);
+    }
+
+    #[test]
+    fn rejects_non_four_bit_packed_quantization() {
+        let f = write_config_json(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 4096, "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "quantization_config": {
+                    "quant_method": "gptq", "bits": 8, "group_size": 128
+                }
+            }"#,
+        );
+        let error = parse_hf_config(f.path()).unwrap_err().to_string();
+        assert!(error.contains("only 4 bits"), "{error}");
+    }
+
+    #[test]
+    fn rejects_unsupported_gptq_v2_and_awq_layout_variants() {
+        let gptq_v2 = write_config_json(
+            r#"{
+                "architectures": ["LlamaForCausalLM"], "hidden_size": 4096,
+                "num_attention_heads": 32, "num_key_value_heads": 8,
+                "quantization_config": {"quant_method": "gptq", "bits": 4,
+                    "group_size": 128, "checkpoint_format": "gptq_v2"}
+            }"#,
+        );
+        assert!(
+            parse_hf_config(gptq_v2.path()).unwrap_err().to_string().contains("checkpoint_format")
+        );
+
+        for (version, zero_point) in [("GEMV", true), ("Marlin", true), ("GEMM", false)] {
+            let awq = write_config_json(&format!(
+                r#"{{
+                    "architectures": ["LlamaForCausalLM"], "hidden_size": 4096,
+                    "num_attention_heads": 32, "num_key_value_heads": 8,
+                    "quantization_config": {{"quant_method": "awq", "bits": 4,
+                        "group_size": 128, "version": "{version}", "zero_point": {zero_point}}}
+                }}"#
+            ));
+            let error = parse_hf_config(awq.path()).unwrap_err().to_string();
+            assert!(error.contains("AWQ"));
+        }
+    }
+
+    #[test]
+    fn allows_native_deepseek_dynamic_block_fp8_config() {
+        let f = write_config_json(
+            r#"{
+                "architectures": ["DeepseekV3ForCausalLM"], "hidden_size": 2048,
+                "num_attention_heads": 16, "num_key_value_heads": 16,
+                "qk_nope_head_dim": 128, "qk_rope_head_dim": 64,
+                "quantization_config": {"quant_method": "fp8", "fmt": "e4m3",
+                    "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+            }"#,
+        );
+        assert_eq!(
+            parse_hf_config(f.path()).unwrap().quantization.unwrap().kind,
+            rllm_core::config::QuantizationKind::FP8
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_compressed_tensor_groups() {
+        let f = write_config_json(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 4096,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors", "format": "int-quantized",
+                    "config_groups": {
+                        "a": {"weights": {"num_bits": 8, "strategy": "channel"}},
+                        "b": {"weights": {"num_bits": 4, "strategy": "channel"}}
+                    }
+                }
+            }"#,
+        );
+        assert!(parse_hf_config(f.path()).is_err());
+    }
+
+    #[test]
+    fn parses_fp8_e4m3_and_rejects_other_formats() {
+        let f = write_config_json(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 4096, "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}
+            }"#,
+        );
+        assert_eq!(
+            parse_hf_config(f.path()).unwrap().quantization.unwrap().kind,
+            rllm_core::config::QuantizationKind::FP8
+        );
+
+        let f = write_config_json(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 4096, "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "quantization_config": {"quant_method": "fp8", "fmt": "e5m2"}
+            }"#,
+        );
+        assert!(parse_hf_config(f.path()).is_err());
     }
 }

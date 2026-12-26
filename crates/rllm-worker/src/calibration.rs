@@ -9,16 +9,51 @@
 //! scale[layer] = absmax(K_or_V_activations[layer]) / 127.0
 //! ```
 
-use anyhow::Result;
+use std::path::Path;
+
+use anyhow::{Context, Result};
 
 #[cfg(feature = "candle-backend")]
 use crate::worker::Worker;
 
-/// Default number of calibration tokens.
-const DEFAULT_CALIBRATION_TOKENS: usize = 128;
+/// Read a JSON array of token IDs for INT8 KV calibration.
+pub fn load_calibration_tokens(path: &Path) -> Result<Vec<u32>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading INT8 calibration token file {}", path.display()))?;
+    let tokens: Vec<u32> = serde_json::from_str(&content)
+        .with_context(|| format!("parsing INT8 calibration token file {}", path.display()))?;
+    anyhow::ensure!(
+        !tokens.is_empty(),
+        "INT8 calibration token file must contain a non-empty JSON array"
+    );
+    Ok(tokens)
+}
 
-/// Default token ID used for calibration (BOS-like token).
-const DEFAULT_CALIBRATION_TOKEN_ID: u32 = 1;
+/// Validate calibration token IDs against model vocabulary and context bounds.
+pub fn validate_calibration_tokens(
+    tokens: &[u32],
+    vocab_size: usize,
+    max_model_len: usize,
+) -> Result<()> {
+    anyhow::ensure!(!tokens.is_empty(), "INT8 calibration tokens must not be empty");
+    anyhow::ensure!(
+        tokens.len() <= max_model_len,
+        "INT8 calibration sequence has {} tokens but max_model_len is {}",
+        tokens.len(),
+        max_model_len
+    );
+    for (position, &token_id) in tokens.iter().enumerate() {
+        anyhow::ensure!(
+            (token_id as usize) < vocab_size,
+            "INT8 calibration token ID {token_id} at position {position} is outside vocabulary size {vocab_size}"
+        );
+        anyhow::ensure!(
+            position < max_model_len,
+            "INT8 calibration position {position} exceeds max_model_len {max_model_len}"
+        );
+    }
+    Ok(())
+}
 
 /// Run a calibration forward pass and set per-layer KV scales on the GPU cache.
 ///
@@ -35,14 +70,22 @@ pub fn calibrate_kv_cache(worker: &mut Worker) -> Result<()> {
         return Ok(());
     }
 
+    // Scales from synthetic input clip real activations and corrupt output, so
+    // there is no default.
+    let calib_tokens = worker
+        .int8_calibration_tokens()
+        .map(ToOwned::to_owned)
+        .context("an INT8 KV cache requires representative calibration tokens")?;
     tracing::info!(
-        num_calibration_tokens = DEFAULT_CALIBRATION_TOKENS,
+        num_calibration_tokens = calib_tokens.len(),
         num_layers,
         "starting INT8 KV cache scale calibration"
     );
-
-    // Build calibration input: repeated token ID 1 for 128 tokens.
-    let calib_tokens = vec![DEFAULT_CALIBRATION_TOKEN_ID; DEFAULT_CALIBRATION_TOKENS];
+    validate_calibration_tokens(
+        &calib_tokens,
+        worker.model_config().vocab_size,
+        worker.model_config().max_model_len,
+    )?;
 
     // Run the non-paged forward pass to populate local KV cache.
     let model = worker
@@ -117,7 +160,7 @@ pub fn calibrate_kv_cache(_worker: &mut crate::worker::Worker) -> Result<()> {
 
 #[cfg(all(test, feature = "candle-backend"))]
 mod tests {
-    use super::int8_scale;
+    use super::{int8_scale, validate_calibration_tokens};
 
     #[test]
     fn calibration_uses_full_int8_range_for_small_activations() {
@@ -125,5 +168,13 @@ mod tests {
         assert!((scale - 1.0 / 127.0).abs() < 1e-7);
         assert_eq!(int8_scale(0.0).unwrap(), 1.0);
         assert!(int8_scale(f32::NAN).is_err());
+    }
+
+    #[test]
+    fn calibration_tokens_validate_vocab_and_context_bounds() {
+        assert!(validate_calibration_tokens(&[1, 2, 3], 8, 3).is_ok());
+        assert!(validate_calibration_tokens(&[], 8, 3).is_err());
+        assert!(validate_calibration_tokens(&[1, 8], 8, 3).is_err());
+        assert!(validate_calibration_tokens(&[1, 2, 3, 4], 8, 3).is_err());
     }
 }

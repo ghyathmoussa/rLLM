@@ -6,13 +6,27 @@ use std::{
 fn main() {
     // Declare the has_cuda cfg key so cargo check doesn't warn about it.
     println!("cargo::rustc-check-cfg=cfg(has_cuda)");
+    println!("cargo:rerun-if-env-changed=RLLM_REQUIRE_CUDA");
 
     let nvcc = which("nvcc");
-    if env::var("CARGO_FEATURE_CUDA").is_ok()
-        && nvcc.as_ref().is_some_and(|path| find_cuda_home(path).is_some())
-    {
+    let feature_enabled = env::var("CARGO_FEATURE_CUDA").is_ok();
+    let toolkit = nvcc.as_ref().and_then(|path| find_cuda_home(path));
+    if feature_enabled && toolkit.is_some() {
         println!("cargo:rustc-cfg=has_cuda");
+    } else if require_cuda_enabled() {
+        let reason = if !feature_enabled {
+            "the cuda feature is not enabled"
+        } else if nvcc.is_none() {
+            "nvcc was not found on PATH"
+        } else {
+            "the CUDA toolkit headers were not found"
+        };
+        panic!("RLLM_REQUIRE_CUDA=1, but {reason}; refusing to compile CUDA stubs");
     }
+}
+
+fn require_cuda_enabled() -> bool {
+    matches!(env::var("RLLM_REQUIRE_CUDA").as_deref(), Ok("1" | "true" | "yes"))
 }
 
 fn which(name: &str) -> Option<PathBuf> {

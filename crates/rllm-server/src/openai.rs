@@ -384,6 +384,16 @@ pub struct ModelInfo {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant_bits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transformer_layer_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_layer_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed_layer_count: Option<usize>,
 }
 
 // ── Error ──────────────────────────────────────────────────────────────────

@@ -448,17 +448,16 @@ impl LoraBatchMeta {
                 let a = weights.a.to_device(x.device())?.to_dtype(candle_core::DType::F16)?;
                 let b = (weights.b.to_device(x.device())?.to_dtype(candle_core::DType::F16)?
                     * weights.scale)?;
-                let a_pad = Tensor::zeros(
-                    (max_rank - rank, in_features),
-                    candle_core::DType::F16,
-                    x.device(),
-                )?;
-                let b_pad = Tensor::zeros(
-                    (out_features, max_rank - rank),
-                    candle_core::DType::F16,
-                    x.device(),
-                )?;
-                (Tensor::cat(&[&a, &a_pad], 0)?, Tensor::cat(&[&b, &b_pad], 1)?)
+                if rank == max_rank {
+                    // CUDA rejects zero-byte allocations, so an empty pad is an error.
+                    (a, b)
+                } else {
+                    let pad = max_rank - rank;
+                    let dtype = candle_core::DType::F16;
+                    let a_pad = Tensor::zeros((pad, in_features), dtype, x.device())?;
+                    let b_pad = Tensor::zeros((out_features, pad), dtype, x.device())?;
+                    (Tensor::cat(&[&a, &a_pad], 0)?, Tensor::cat(&[&b, &b_pad], 1)?)
+                }
             } else {
                 (
                     Tensor::zeros((max_rank, in_features), candle_core::DType::F16, x.device())?,
@@ -556,7 +555,7 @@ impl candle_core::CustomOp3 for LoraCudaSgmv {
         let (packed_ptr, _gp) = packed_slice.device_ptr(&stream);
         let (slots_ptr, _gs) = slots_slice.device_ptr(&stream);
         let (z_ptr, _gz) = z.device_ptr_mut(&stream);
-        let (out_ptr, _go) = output.device_ptr_mut(&stream);
+        let (out_ptr, out_guard) = output.device_ptr_mut(&stream);
         let cu_stream = stream.cu_stream() as usize;
         let a_len = self.slot_count * self.rank * self.in_features;
         let a_ptr = packed_ptr as *const u16;
@@ -565,7 +564,7 @@ impl candle_core::CustomOp3 for LoraCudaSgmv {
             rllm_kernels::cuda::lora_shrink_f16(
                 x_ptr as *const u16,
                 a_ptr,
-                slots_ptr,
+                slots_ptr as *const u32,
                 z_ptr as *mut u16,
                 self.rows as i64,
                 self.in_features as i64,
@@ -576,7 +575,7 @@ impl candle_core::CustomOp3 for LoraCudaSgmv {
             rllm_kernels::cuda::lora_expand_f16(
                 z_ptr as *const u16,
                 b_ptr,
-                slots_ptr,
+                slots_ptr as *const u32,
                 out_ptr as *mut u16,
                 self.rows as i64,
                 self.out_features as i64,
@@ -585,6 +584,7 @@ impl candle_core::CustomOp3 for LoraCudaSgmv {
             )
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
         }
+        drop(out_guard);
         Ok((
             candle_core::CudaStorage::wrap_cuda_slice(output, device),
             (self.rows, self.out_features).into(),
@@ -760,6 +760,72 @@ mod tests {
         let delta = meta.delta_for(&x, 0, "q_proj").unwrap().unwrap().to_vec2::<f32>().unwrap();
         assert!((delta[1][0] - 3.0 * delta[0][0]).abs() < 1e-5);
         assert_eq!(delta[2][0], 0.0, "base-model row must have no LoRA delta");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA; set RLLM_REQUIRE_CUDA=1"]
+    fn mixed_token_slots_cuda_match_cpu_reference_with_none() -> Result<()> {
+        assert!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for CUDA LoRA parity tests"
+        );
+        let cpu = Device::Cpu;
+        let cuda = Device::new_cuda(0)?;
+        let adapter =
+            |id: &str, rank: usize, scale: f64, salt: usize| -> Result<LoadedLoraAdapter> {
+                let a = (0..rank * 8)
+                    .map(|i| ((i * 7 + salt) % 17) as f32 / 9.0 - 0.8)
+                    .collect::<Vec<_>>();
+                let b = (0..6 * rank)
+                    .map(|i| ((i * 5 + salt) % 13) as f32 / 7.0 - 0.7)
+                    .collect::<Vec<_>>();
+                Ok(LoadedLoraAdapter {
+                    config: LoraAdapterConfig {
+                        adapter_id: id.into(),
+                        path: String::new(),
+                        rank,
+                        alpha: (rank as f64 * scale) as usize,
+                        target_modules: vec!["q_proj".into()],
+                    },
+                    modules: HashMap::from([(
+                        (0, "q_proj".into()),
+                        LoraWeights {
+                            a: Tensor::from_vec(a, (rank, 8), &cpu)?,
+                            b: Tensor::from_vec(b, (6, rank), &cpu)?,
+                            scale,
+                        },
+                    )]),
+                })
+            };
+        let meta = LoraBatchMeta::mixed(
+            vec![
+                std::sync::Arc::new(adapter("a", 2, 0.75, 1)?),
+                std::sync::Arc::new(adapter("b", 3, 1.25, 4)?),
+            ],
+            vec![Some(0), None, Some(1), Some(0)],
+        );
+        let input_values = (0..32).map(|i| (i as f32 - 11.0) / 13.0).collect::<Vec<_>>();
+        let cpu_input = Tensor::from_vec(input_values, (4, 8), &cpu)?;
+        let expected = meta.delta_for(&cpu_input, 0, "q_proj")?.unwrap().to_vec2::<f32>()?;
+        let cuda_input = cpu_input.to_dtype(candle_core::DType::F16)?.to_device(&cuda)?;
+        let actual = meta
+            .delta_for(&cuda_input, 0, "q_proj")?
+            .expect("mixed LoRA CUDA dispatch returned no delta")
+            .to_device(&cpu)?
+            .to_dtype(candle_core::DType::F32)?
+            .to_vec2::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        for (row, (actual_row, expected_row)) in actual.iter().zip(&expected).enumerate() {
+            for (column, (actual, expected)) in actual_row.iter().zip(expected_row).enumerate() {
+                assert!(
+                    (actual - expected).abs() < 0.02,
+                    "row {row}, column {column}: CUDA {actual}, CPU {expected}"
+                );
+            }
+        }
+        assert!(actual[1].iter().all(|value| value.abs() < 1e-6), "None slot must be zero");
+        Ok(())
     }
 
     fn write_fake_adapter(

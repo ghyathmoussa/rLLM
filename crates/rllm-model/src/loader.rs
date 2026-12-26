@@ -23,6 +23,67 @@ pub struct WeightMap {
     pub device: Device,
 }
 
+/// Reject quantization configurations that silently loaded no quantized
+/// projections, and catch quantization tensors that model construction did
+/// not consume (usually a malformed or out-of-range projection name).
+#[cfg(feature = "candle-backend")]
+pub(crate) fn validate_quantized_checkpoint(
+    config: &rllm_core::config::ModelConfig,
+    quantized_linears: usize,
+    weights: &WeightMap,
+) -> Result<()> {
+    use rllm_core::config::QuantizationKind;
+
+    let Some(quantization) = config.quantization.as_ref() else { return Ok(()) };
+    if !matches!(
+        quantization.kind,
+        QuantizationKind::GPTQ | QuantizationKind::AWQ | QuantizationKind::FP8
+    ) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        quantized_linears > 0,
+        "{} checkpoint declares {:?} quantization but loaded zero quantized projections",
+        config.architecture,
+        quantization.kind
+    );
+
+    let names = weights.unconsumed_names();
+    let orphaned = names
+        .iter()
+        .filter(|name| match quantization.kind {
+            QuantizationKind::GPTQ | QuantizationKind::AWQ => {
+                [".qweight", ".qzeros", ".scales", ".g_idx"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            }
+            QuantizationKind::FP8 => {
+                [".weight_scale", ".weight_scale_inv"].iter().any(|suffix| name.ends_with(suffix))
+            }
+            _ => false,
+        })
+        .cloned()
+        .chain(if matches!(quantization.kind, QuantizationKind::GPTQ | QuantizationKind::AWQ) {
+            weights
+                .quantized
+                .keys()
+                .filter(|name| name.ends_with(".weight"))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        orphaned.is_empty(),
+        "{} checkpoint has unconsumed {:?} quantization tensors: {}",
+        config.architecture,
+        quantization.kind,
+        orphaned.join(", ")
+    );
+    Ok(())
+}
+
 #[cfg(feature = "candle-backend")]
 impl WeightMap {
     /// Returns true when all weights have been consumed.
@@ -203,7 +264,8 @@ pub async fn load_weights_from_hub(model_id: &str, device: &Device) -> Result<We
     .await?
 }
 
-/// Resolve a local path or Hugging Face model ID to a local model directory.
+/// Resolve a local path or Hugging Face model ID to a local model directory, or
+/// to the file itself for a local `.gguf` path.
 ///
 /// Remote models are downloaded into the standard Hugging Face cache. If a
 /// gated/private repo rejects unauthenticated access, this prompts for a token
@@ -212,6 +274,10 @@ pub fn resolve_model_dir(model_ref: &str) -> Result<PathBuf> {
     let path = Path::new(model_ref);
     if path.is_dir() {
         tracing::debug!(model = %model_ref, "resolved model as local directory");
+        return Ok(path.to_path_buf());
+    }
+    if path.is_file() && path.extension().is_some_and(|ext| ext == "gguf") {
+        tracing::debug!(model = %model_ref, "resolved model as local GGUF file");
         return Ok(path.to_path_buf());
     }
 
@@ -596,6 +662,102 @@ mod tests {
     fn find_shards_in_missing_dir() {
         let result = find_safetensor_shards(Path::new("/nonexistent"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn local_gguf_file_resolves_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        assert_eq!(resolve_model_dir(file.to_str().unwrap()).unwrap(), file);
+    }
+
+    #[cfg(feature = "candle-backend")]
+    #[test]
+    fn packed_gptq_safetensors_dtypes_and_shapes_are_preserved() {
+        use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let qweight = [0x7654_3210i32; 8];
+        let qzeros = [0x1111_1111i32; 1];
+        let g_idx = (0..8i32).collect::<Vec<_>>();
+        let scales = [half::f16::from_f32(0.5).to_bits(); 8];
+        let qweight_bytes = qweight.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let qzeros_bytes = qzeros.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let g_idx_bytes = g_idx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let scales_bytes = scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let qweight = TensorView::new(Dtype::I32, vec![1, 8], &qweight_bytes).unwrap();
+        let qzeros = TensorView::new(Dtype::I32, vec![1, 1], &qzeros_bytes).unwrap();
+        let g_idx = TensorView::new(Dtype::I32, vec![8], &g_idx_bytes).unwrap();
+        let scales = TensorView::new(Dtype::F16, vec![1, 8], &scales_bytes).unwrap();
+        let metadata: Option<HashMap<String, String>> = None;
+        let path = dir.path().join("model.safetensors");
+        serialize_to_file(
+            vec![
+                ("model.layers.0.q_proj.qweight".to_string(), qweight),
+                ("model.layers.0.q_proj.qzeros".to_string(), qzeros),
+                ("model.layers.0.q_proj.g_idx".to_string(), g_idx),
+                ("model.layers.0.q_proj.scales".to_string(), scales),
+            ],
+            metadata,
+            &path,
+        )
+        .unwrap();
+
+        let (loaded, raw_quantized) = load_safetensors_shard(&path, &Device::Cpu).unwrap();
+        assert!(raw_quantized.is_empty());
+        for name in [
+            "model.layers.0.q_proj.qweight",
+            "model.layers.0.q_proj.qzeros",
+            "model.layers.0.q_proj.g_idx",
+        ] {
+            assert_eq!(loaded[name].dtype(), candle_core::DType::I32, "{name}");
+        }
+        assert_eq!(loaded["model.layers.0.q_proj.scales"].dtype(), candle_core::DType::F16);
+        assert_eq!(loaded["model.layers.0.q_proj.qweight"].dims(), &[1, 8]);
+        assert_eq!(loaded["model.layers.0.q_proj.qzeros"].dims(), &[1, 1]);
+        assert_eq!(loaded["model.layers.0.q_proj.g_idx"].dims(), &[8]);
+        assert_eq!(loaded["model.layers.0.q_proj.scales"].dims(), &[1, 8]);
+    }
+
+    #[cfg(feature = "candle-backend")]
+    #[test]
+    fn quantized_checkpoint_validation_rejects_unconsumed_scale_metadata() {
+        let device = Device::Cpu;
+        let config = rllm_core::config::ModelConfig {
+            model_id: "test".into(),
+            architecture: "LlamaForCausalLM".into(),
+            vocab_size: 8,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_layers: 1,
+            num_attention_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 8,
+            max_model_len: 16,
+            rope_theta: 10000.0,
+            rope_scaling: None,
+            dtype: rllm_core::dtype::DType::F32,
+            quantization: Some(rllm_core::config::QuantizationConfig {
+                kind: rllm_core::config::QuantizationKind::AWQ,
+                bits: Some(4),
+                group_size: Some(8),
+            }),
+            tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
+        };
+        let weights = WeightMap {
+            weights: HashMap::from([(
+                "model.layers.9.mlp.down_proj.scales".into(),
+                candle_core::Tensor::ones((1, 8), candle_core::DType::F32, &device).unwrap(),
+            )]),
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device,
+        };
+        let error = validate_quantized_checkpoint(&config, 1, &weights).unwrap_err();
+        assert!(error.to_string().contains("unconsumed AWQ quantization tensors"));
+        assert!(error.to_string().contains("model.layers.9.mlp.down_proj.scales"));
     }
 
     #[test]

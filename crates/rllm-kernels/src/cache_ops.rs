@@ -558,20 +558,6 @@ pub struct GpuKVCache {
     v_scales: Vec<f32>,
 }
 
-/// Warn once (process-wide) that the INT8 KV cache is running uncalibrated.
-#[cfg(has_cuda)]
-fn warn_uncalibrated_int8_kv_once() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        tracing::warn!(
-            "INT8 KV cache is using uncalibrated scales (k_scale=v_scale=1.0 per layer); \
-             K/V activations are quantized as round(x) clamped to [-127, 127], \
-             which clips magnitudes > 127. Provide calibrated k_scale/v_scale via \
-             GpuKVCache::set_all_kv_scales for accurate results."
-        );
-    });
-}
-
 unsafe impl Send for GpuKVCache {}
 unsafe impl Sync for GpuKVCache {}
 
@@ -604,12 +590,7 @@ impl GpuKVCache {
             }
         }
 
-        // INT8 caches start with uncalibrated unit scales (vLLM's default). Warn
-        // once so the operator knows the cache is lossy until scales are set.
-        if dtype == rllm_core::dtype::DType::INT8 {
-            warn_uncalibrated_int8_kv_once();
-        }
-
+        // INT8 caches start with unit scales; callers must set calibrated ones.
         Ok(Self {
             layer_ptrs,
             layer_sizes,
@@ -1225,6 +1206,94 @@ mod tests {
                 gpu_free(new_key as *mut u8).unwrap();
                 gpu_free(new_value as *mut u8).unwrap();
                 gpu_free(slot_dev as *mut u8).unwrap();
+            }
+        }
+
+        #[test]
+        fn cache_write_fp8_matches_reference_for_e4m3_and_e5m2() {
+            // Exercise both supported software FP8 encodings and a nontrivial
+            // slot mapping. The source is f16 because that is the CUDA ABI.
+            let num_tokens = 2i64;
+            let num_kv_heads = 1i64;
+            let head_dim = 4i64;
+            let block_size = 4i64;
+            let num_blocks = 2i64;
+            let elems = (num_tokens * num_kv_heads * head_dim) as usize;
+            let cache_elems = (num_blocks * num_kv_heads * head_dim * block_size) as usize;
+            let k_vals = [0.10_f32, -0.30, 6.0, 0.02, -0.07, 0.20, -100.0, 0.0];
+            let v_vals = [0.50_f32, -0.05, 0.0, 12.0, -0.20, 0.30, 0.40, -0.50];
+            let k_u16: Vec<u16> =
+                k_vals.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+            let v_u16: Vec<u16> =
+                v_vals.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+            let slots = [0_i64, 5];
+
+            for is_e5m2 in [false, true] {
+                let key_cache = unsafe { gpu_alloc(cache_elems).expect("alloc key") };
+                let value_cache = unsafe { gpu_alloc(cache_elems).expect("alloc value") };
+                let new_key = unsafe { gpu_alloc(elems * 2).expect("alloc new_key") };
+                let new_value = unsafe { gpu_alloc(elems * 2).expect("alloc new_value") };
+                let slot_dev = unsafe { gpu_alloc(slots.len() * 8).expect("alloc slots") };
+                unsafe {
+                    cache_zero_sync(key_cache, cache_elems as i64).unwrap();
+                    cache_zero_sync(value_cache, cache_elems as i64).unwrap();
+                    gpu_memcpy_h2d(new_key, k_u16.as_ptr() as *const u8, elems * 2).unwrap();
+                    gpu_memcpy_h2d(new_value, v_u16.as_ptr() as *const u8, elems * 2).unwrap();
+                    gpu_memcpy_h2d(slot_dev, slots.as_ptr() as *const u8, slots.len() * 8).unwrap();
+                    cache_write_fp8_sync(
+                        key_cache,
+                        value_cache,
+                        new_key as *const u16,
+                        new_value as *const u16,
+                        slot_dev as *const i64,
+                        num_tokens,
+                        num_kv_heads,
+                        head_dim,
+                        block_size,
+                        num_blocks,
+                        is_e5m2,
+                    )
+                    .expect("cache_write_fp8_sync failed");
+                }
+
+                let mut key_host = vec![0_u8; cache_elems];
+                let mut value_host = vec![0_u8; cache_elems];
+                unsafe {
+                    gpu_memcpy_d2h(key_host.as_mut_ptr(), key_cache, cache_elems).unwrap();
+                    gpu_memcpy_d2h(value_host.as_mut_ptr(), value_cache, cache_elems).unwrap();
+                }
+                for token in 0..num_tokens as usize {
+                    let slot = slots[token];
+                    let block = slot / block_size;
+                    let offset = slot % block_size;
+                    for d in 0..head_dim as usize {
+                        let cache_idx = (((block * num_kv_heads) * head_dim + d as i64)
+                            * block_size
+                            + offset) as usize;
+                        let src = token * head_dim as usize + d;
+                        let kf = half::f16::from_f32(k_vals[src]).to_f32();
+                        let vf = half::f16::from_f32(v_vals[src]).to_f32();
+                        assert_eq!(
+                            key_host[cache_idx],
+                            crate::fp8::float_to_fp8_reference(kf, is_e5m2),
+                            "key format={} token={token} d={d}",
+                            if is_e5m2 { "E5M2" } else { "E4M3" }
+                        );
+                        assert_eq!(
+                            value_host[cache_idx],
+                            crate::fp8::float_to_fp8_reference(vf, is_e5m2),
+                            "value format={} token={token} d={d}",
+                            if is_e5m2 { "E5M2" } else { "E4M3" }
+                        );
+                    }
+                }
+                unsafe {
+                    gpu_free(key_cache).unwrap();
+                    gpu_free(value_cache).unwrap();
+                    gpu_free(new_key).unwrap();
+                    gpu_free(new_value).unwrap();
+                    gpu_free(slot_dev).unwrap();
+                }
             }
         }
     }

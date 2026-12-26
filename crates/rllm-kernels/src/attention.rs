@@ -326,6 +326,57 @@ pub fn paged_attention_i8_reference(
     out
 }
 
+/// CPU reference for single-(sequence, head) paged attention over an FP8 KV
+/// cache. `key_fp8` and `value_fp8` are dense `[position, dim]` bytes in the
+/// same format consumed by the CUDA kernels. This is intentionally separate
+/// from the INT8 oracle so E4M3 and E5M2 conversion errors cannot be hidden by
+/// a scale parameter.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_attention_fp8_reference(
+    query: &[f32],
+    key_fp8: &[u8],
+    value_fp8: &[u8],
+    kv_len: usize,
+    head_dim: usize,
+    is_e5m2: bool,
+    scale: f32,
+) -> Vec<f32> {
+    assert_eq!(query.len(), head_dim);
+    assert_eq!(key_fp8.len(), kv_len * head_dim);
+    assert_eq!(value_fp8.len(), kv_len * head_dim);
+
+    if kv_len == 0 {
+        return vec![0.0; head_dim];
+    }
+
+    let mut logits = vec![0.0f32; kv_len];
+    for (t, logit) in logits.iter_mut().enumerate() {
+        let mut dot = 0.0f32;
+        for d in 0..head_dim {
+            dot +=
+                query[d] * crate::fp8::fp8_to_float_reference(key_fp8[t * head_dim + d], is_e5m2);
+        }
+        *logit = dot * scale;
+    }
+
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exp_sum = 0.0f32;
+    for logit in logits.iter_mut() {
+        *logit = (*logit - max_logit).exp();
+        exp_sum += *logit;
+    }
+
+    let mut out = vec![0.0f32; head_dim];
+    for (t, &weight) in logits.iter().enumerate() {
+        let weight = if exp_sum > 0.0 { weight / exp_sum } else { 0.0 };
+        for (d, output) in out.iter_mut().enumerate() {
+            *output +=
+                weight * crate::fp8::fp8_to_float_reference(value_fp8[t * head_dim + d], is_e5m2);
+        }
+    }
+    out
+}
+
 // ── FFI declarations ──────────────────────────────────────────────────────
 
 #[cfg(has_cuda)]
@@ -1742,6 +1793,152 @@ mod tests {
         }
 
         #[test]
+        fn f16_attention_matches_cpu_reference_across_warps() {
+            // More than 32 threads per block, and head sizes that are not powers
+            // of two: both the reduction and its barriers must be right.
+            const KV_LEN: usize = 304;
+            const ROWS: usize = 64;
+            const HEADS: usize = 4;
+            const BLOCK: usize = 16;
+            let blocks = KV_LEN / BLOCK;
+            let mut state = 0x9e37_79b9u32;
+            let mut random = |len: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        half::f16::from_f32(state as f32 / u32::MAX as f32 * 4.0 - 2.0).to_bits()
+                    })
+                    .collect()
+            };
+            let value_of = |bits: u16| half::f16::from_bits(bits).to_f32();
+            unsafe fn upload<T>(data: &[T]) -> *mut u8 {
+                let bytes = std::mem::size_of_val(data);
+                unsafe {
+                    let pointer = gpu_alloc(bytes).unwrap();
+                    gpu_memcpy_h2d(pointer, data.as_ptr() as *const u8, bytes).unwrap();
+                    pointer
+                }
+            }
+
+            let mut failures = Vec::new();
+            for dim in [48usize, 64, 80, 128] {
+                let scale = 1.0 / (dim as f32).sqrt();
+                let keys = random(blocks * HEADS * dim * BLOCK);
+                let values = random(blocks * HEADS * dim * BLOCK);
+                let queries = random(ROWS * HEADS * dim);
+                let cache_index = |pos: usize, head: usize, d: usize| {
+                    ((pos / BLOCK * HEADS + head) * dim + d) * BLOCK + pos % BLOCK
+                };
+                let expected = |row: usize, visible: usize| -> Vec<f32> {
+                    let mut out = Vec::with_capacity(HEADS * dim);
+                    for head in 0..HEADS {
+                        let query = &queries[(row * HEADS + head) * dim..][..dim];
+                        let logits: Vec<f32> = (0..visible)
+                            .map(|pos| {
+                                (0..dim)
+                                    .map(|d| {
+                                        value_of(query[d])
+                                            * value_of(keys[cache_index(pos, head, d)])
+                                    })
+                                    .sum::<f32>()
+                                    * scale
+                            })
+                            .collect();
+                        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+                        let total: f32 = weights.iter().sum();
+                        out.extend((0..dim).map(|d| {
+                            (0..visible)
+                                .map(|pos| {
+                                    weights[pos] * value_of(values[cache_index(pos, head, d)])
+                                })
+                                .sum::<f32>()
+                                / total
+                        }));
+                    }
+                    out
+                };
+
+                for prefill in [true, false] {
+                    // Prefill: one sequence whose last ROWS tokens are queries.
+                    // Decode: ROWS sequences sharing the same cache blocks.
+                    let sequences = if prefill { 1 } else { ROWS };
+                    let tables: Vec<i32> = (0..sequences).flat_map(|_| 0..blocks as i32).collect();
+                    let lengths = vec![KV_LEN as i32; sequences];
+                    let mut output = vec![0u16; queries.len()];
+                    unsafe {
+                        let key = upload(&keys);
+                        let value = upload(&values);
+                        let query = upload(&queries);
+                        let table = upload(&tables);
+                        let length = upload(&lengths);
+                        let start = upload(&[0i32, ROWS as i32]);
+                        let out = upload(&output);
+                        if prefill {
+                            paged_attention_prefill_f16_sync(
+                                out as *mut u16,
+                                query as *const u16,
+                                key as *const u16,
+                                value as *const u16,
+                                table as *const i32,
+                                length as *const i32,
+                                start as *const i32,
+                                1,
+                                ROWS as i64,
+                                HEADS as i64,
+                                HEADS as i64,
+                                dim as i64,
+                                BLOCK as i64,
+                                blocks as i64,
+                                scale,
+                            )
+                        } else {
+                            paged_attention_decode_f16_sync(
+                                out as *mut u16,
+                                query as *const u16,
+                                key as *const u16,
+                                value as *const u16,
+                                table as *const i32,
+                                length as *const i32,
+                                ROWS as i64,
+                                HEADS as i64,
+                                HEADS as i64,
+                                dim as i64,
+                                BLOCK as i64,
+                                blocks as i64,
+                                scale,
+                            )
+                        }
+                        .unwrap();
+                        gpu_memcpy_d2h(
+                            output.as_mut_ptr() as *mut u8,
+                            out,
+                            std::mem::size_of_val(output.as_slice()),
+                        )
+                        .unwrap();
+                        for pointer in [key, value, query, table, length, start, out] {
+                            gpu_free(pointer).unwrap();
+                        }
+                    }
+                    let mut worst = 0.0f32;
+                    for (row, actual) in output.chunks(HEADS * dim).enumerate() {
+                        let visible = if prefill { KV_LEN - ROWS + row + 1 } else { KV_LEN };
+                        for (&bits, want) in actual.iter().zip(expected(row, visible)) {
+                            let error = (value_of(bits) - want).abs();
+                            worst = if error.is_nan() { f32::INFINITY } else { worst.max(error) };
+                        }
+                    }
+                    if worst > 5e-3 {
+                        failures.push(format!("head_dim={dim} prefill={prefill} error={worst}"));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        #[test]
         fn decode_i8_matches_cpu_reference() {
             // 1 seq, 1 q head, 1 kv head, head_dim 4, block_size 4, seq_len 2,
             // 1 physical block. Validates the int8 decode kernel against the CPU
@@ -2043,6 +2240,204 @@ mod tests {
                 gpu_free(sl_dev as *mut u8).unwrap();
                 gpu_free(qsl_dev as *mut u8).unwrap();
                 gpu_free(out_dev as *mut u8).unwrap();
+            }
+        }
+
+        #[test]
+        fn fp8_decode_and_prefill_match_cpu_reference_for_e4m3_and_e5m2() {
+            let head_dim = 4usize;
+            let block_size = 4usize;
+            let kv_len = 2usize;
+            let soft_scale = 1.0 / (head_dim as f32).sqrt();
+            let q_decode = [0.5_f32, -0.3, 1.2, 0.1];
+            let q_prefill = [0.5_f32, -0.3, 1.2, 0.1, 0.2, 0.8, -0.5, 0.4];
+            let key_values = [0.5_f32, -1.25, 2.0, 0.25, -0.75, 1.5, -0.5, 0.875];
+            let value_values = [0.25_f32, 2.0, -1.0, 0.5, 1.25, -0.75, 0.375, 3.0];
+
+            for is_e5m2 in [false, true] {
+                let key_fp8: Vec<u8> = key_values
+                    .iter()
+                    .map(|&x| crate::fp8::float_to_fp8_reference(x, is_e5m2))
+                    .collect();
+                let value_fp8: Vec<u8> = value_values
+                    .iter()
+                    .map(|&x| crate::fp8::float_to_fp8_reference(x, is_e5m2))
+                    .collect();
+                let cache_elems = head_dim * block_size;
+                let mut key_cache_host = vec![0_u8; cache_elems];
+                let mut value_cache_host = vec![0_u8; cache_elems];
+                for position in 0..kv_len {
+                    for d in 0..head_dim {
+                        let idx = d * block_size + position;
+                        key_cache_host[idx] = key_fp8[position * head_dim + d];
+                        value_cache_host[idx] = value_fp8[position * head_dim + d];
+                    }
+                }
+
+                // Decode: one query attends to both cached positions.
+                let key_cache = unsafe { gpu_alloc(cache_elems).unwrap() };
+                let value_cache = unsafe { gpu_alloc(cache_elems).unwrap() };
+                let query = unsafe { gpu_alloc(head_dim * 2).unwrap() } as *mut u16;
+                let block_table = unsafe { gpu_alloc(4).unwrap() } as *mut i32;
+                let seq_len = unsafe { gpu_alloc(4).unwrap() } as *mut i32;
+                let output = unsafe { gpu_alloc(head_dim * 2).unwrap() } as *mut u16;
+                let block_tables = [0_i32];
+                let seq_lens = [kv_len as i32];
+                let q_u16: Vec<u16> =
+                    q_decode.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+                unsafe {
+                    gpu_memcpy_h2d(key_cache, key_cache_host.as_ptr(), cache_elems).unwrap();
+                    gpu_memcpy_h2d(value_cache, value_cache_host.as_ptr(), cache_elems).unwrap();
+                    gpu_memcpy_h2d(query as *mut u8, q_u16.as_ptr() as *const u8, head_dim * 2)
+                        .unwrap();
+                    gpu_memcpy_h2d(block_table as *mut u8, block_tables.as_ptr() as *const u8, 4)
+                        .unwrap();
+                    gpu_memcpy_h2d(seq_len as *mut u8, seq_lens.as_ptr() as *const u8, 4).unwrap();
+                    paged_attention_decode_fp8_sync(
+                        output,
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_table,
+                        seq_len,
+                        1,
+                        1,
+                        1,
+                        head_dim as i64,
+                        block_size as i64,
+                        1,
+                        soft_scale,
+                        is_e5m2,
+                    )
+                    .unwrap();
+                }
+                let mut output_u16 = vec![0_u16; head_dim];
+                unsafe {
+                    gpu_memcpy_d2h(
+                        output_u16.as_mut_ptr() as *mut u8,
+                        output as *const u8,
+                        head_dim * 2,
+                    )
+                    .unwrap();
+                }
+                let output_gpu: Vec<f32> =
+                    output_u16.iter().map(|&bits| half::f16::from_bits(bits).to_f32()).collect();
+                let q_oracle: Vec<f32> =
+                    q_decode.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+                let output_ref = paged_attention_fp8_reference(
+                    &q_oracle, &key_fp8, &value_fp8, kv_len, head_dim, is_e5m2, soft_scale,
+                );
+                for d in 0..head_dim {
+                    assert!(
+                        (output_gpu[d] - output_ref[d]).abs() < 5e-3,
+                        "decode format={} d={d} gpu={} ref={}",
+                        if is_e5m2 { "E5M2" } else { "E4M3" },
+                        output_gpu[d],
+                        output_ref[d]
+                    );
+                }
+                unsafe {
+                    gpu_free(key_cache).unwrap();
+                    gpu_free(value_cache).unwrap();
+                    gpu_free(query as *mut u8).unwrap();
+                    gpu_free(block_table as *mut u8).unwrap();
+                    gpu_free(seq_len as *mut u8).unwrap();
+                    gpu_free(output as *mut u8).unwrap();
+                }
+
+                // Prefill: two query tokens use causal lengths one and two.
+                let key_cache = unsafe { gpu_alloc(cache_elems).unwrap() };
+                let value_cache = unsafe { gpu_alloc(cache_elems).unwrap() };
+                let query = unsafe { gpu_alloc(q_prefill.len() * 2).unwrap() } as *mut u16;
+                let block_table = unsafe { gpu_alloc(4).unwrap() } as *mut i32;
+                let seq_len = unsafe { gpu_alloc(4).unwrap() } as *mut i32;
+                let query_start = unsafe { gpu_alloc(8).unwrap() } as *mut i32;
+                let output = unsafe { gpu_alloc(q_prefill.len() * 2).unwrap() } as *mut u16;
+                let q_u16: Vec<u16> =
+                    q_prefill.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+                let query_start_host = [0_i32, 2];
+                unsafe {
+                    gpu_memcpy_h2d(key_cache, key_cache_host.as_ptr(), cache_elems).unwrap();
+                    gpu_memcpy_h2d(value_cache, value_cache_host.as_ptr(), cache_elems).unwrap();
+                    gpu_memcpy_h2d(
+                        query as *mut u8,
+                        q_u16.as_ptr() as *const u8,
+                        q_prefill.len() * 2,
+                    )
+                    .unwrap();
+                    gpu_memcpy_h2d(block_table as *mut u8, block_tables.as_ptr() as *const u8, 4)
+                        .unwrap();
+                    gpu_memcpy_h2d(seq_len as *mut u8, seq_lens.as_ptr() as *const u8, 4).unwrap();
+                    gpu_memcpy_h2d(
+                        query_start as *mut u8,
+                        query_start_host.as_ptr() as *const u8,
+                        8,
+                    )
+                    .unwrap();
+                    paged_attention_prefill_fp8_sync(
+                        output,
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_table,
+                        seq_len,
+                        query_start,
+                        1,
+                        2,
+                        1,
+                        1,
+                        head_dim as i64,
+                        block_size as i64,
+                        1,
+                        soft_scale,
+                        is_e5m2,
+                    )
+                    .unwrap();
+                }
+                let mut output_u16 = vec![0_u16; q_prefill.len()];
+                unsafe {
+                    gpu_memcpy_d2h(
+                        output_u16.as_mut_ptr() as *mut u8,
+                        output as *const u8,
+                        q_prefill.len() * 2,
+                    )
+                    .unwrap();
+                }
+                let output_gpu: Vec<f32> =
+                    output_u16.iter().map(|&bits| half::f16::from_bits(bits).to_f32()).collect();
+                let q_oracle: Vec<f32> =
+                    q_prefill.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+                let output_ref_0 = paged_attention_fp8_reference(
+                    &q_oracle[..head_dim],
+                    &key_fp8[..head_dim],
+                    &value_fp8[..head_dim],
+                    1,
+                    head_dim,
+                    is_e5m2,
+                    soft_scale,
+                );
+                let output_ref_1 = paged_attention_fp8_reference(
+                    &q_oracle[head_dim..2 * head_dim],
+                    &key_fp8,
+                    &value_fp8,
+                    2,
+                    head_dim,
+                    is_e5m2,
+                    soft_scale,
+                );
+                for d in 0..head_dim {
+                    assert!((output_gpu[d] - output_ref_0[d]).abs() < 5e-3);
+                    assert!((output_gpu[head_dim + d] - output_ref_1[d]).abs() < 5e-3);
+                }
+                unsafe {
+                    gpu_free(key_cache).unwrap();
+                    gpu_free(value_cache).unwrap();
+                    gpu_free(query as *mut u8).unwrap();
+                    gpu_free(block_table as *mut u8).unwrap();
+                    gpu_free(seq_len as *mut u8).unwrap();
+                    gpu_free(query_start as *mut u8).unwrap();
+                    gpu_free(output as *mut u8).unwrap();
+                }
             }
         }
     }

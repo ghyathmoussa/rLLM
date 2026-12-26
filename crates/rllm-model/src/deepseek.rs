@@ -1168,6 +1168,79 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    #[ignore = "requires CUDA; set RLLM_REQUIRE_CUDA=1"]
+    fn toy_v2_mla_cuda_matches_cpu_reference() -> Result<()> {
+        anyhow::ensure!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for DeepSeek MLA CUDA parity tests"
+        );
+        let cuda = Device::new_cuda(0)?;
+        let mut gpu_weights = toy_weights(&cuda, DType::F16)?;
+        let mut cpu_weights = toy_weights(&Device::Cpu, DType::F32)?;
+        for weights in [&mut gpu_weights, &mut cpu_weights] {
+            let mut names = weights.weights.keys().cloned().collect::<Vec<_>>();
+            names.sort();
+            for (ordinal, name) in names.into_iter().enumerate() {
+                let tensor = weights.weights.get(&name).expect("listed tensor");
+                let shape = tensor.dims().to_vec();
+                let count = shape.iter().product::<usize>();
+                let values = if name.ends_with("norm.weight") {
+                    (0..count).map(|i| 0.95 + (i % 5) as f32 * 0.025).collect::<Vec<_>>()
+                } else {
+                    (0..count)
+                        .map(|i| ((ordinal * 19 + i * 13) as f32 * 0.071).sin() * 0.08)
+                        .collect::<Vec<_>>()
+                };
+                let dtype = tensor.dtype();
+                let device = tensor.device().clone();
+                weights.weights.insert(
+                    name,
+                    Tensor::from_vec(values, shape, &Device::Cpu)?
+                        .to_dtype(dtype)?
+                        .to_device(&device)?,
+                );
+            }
+        }
+        let gpu_model = DeepseekForCausalLM::from_weights(
+            core_config("DeepseekV2ForCausalLM", rllm_core::dtype::DType::F16),
+            toy_config(),
+            gpu_weights,
+        )?;
+        let input_gpu = Tensor::new(&[[1u32, 2, 3]], &cuda)?;
+        let mut gpu_cache = vec![None];
+        let gpu_logits = gpu_model.forward(&input_gpu, &[0, 1, 2], &mut gpu_cache, None)?;
+        let gpu_values = gpu_logits
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        drop(gpu_model);
+
+        let cpu_model = DeepseekForCausalLM::from_weights(
+            core_config("DeepseekV2ForCausalLM", rllm_core::dtype::DType::F32),
+            toy_config(),
+            cpu_weights,
+        )?;
+        let mut cpu_cache = vec![None];
+        let cpu_logits = cpu_model.forward(
+            &Tensor::new(&[[1u32, 2, 3]], &Device::Cpu)?,
+            &[0, 1, 2],
+            &mut cpu_cache,
+            None,
+        )?;
+        let cpu_values = cpu_logits.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(gpu_values.len(), cpu_values.len());
+        let max_error = gpu_values
+            .iter()
+            .zip(&cpu_values)
+            .map(|(gpu, cpu)| (gpu - cpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_error < 0.2, "DeepSeek MLA CUDA vs CPU max logit error {max_error}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn toy_r1_full_fp8_decoder_cuda() -> Result<()> {
         let device = Device::new_cuda(0)?;
         let model = DeepseekForCausalLM::from_weights(
@@ -1188,8 +1261,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[1u32]], &device)?, &[0], &cache, &metadata)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[1u32]], &device)?,
+            &[0],
+            &cache,
+            &metadata,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
         Ok(())
     }
@@ -1216,8 +1294,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[1u32, 2]], &device)?, &[0, 1], &cache, &prefill)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[1u32, 2]], &device)?,
+            &[0, 1],
+            &cache,
+            &prefill,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
 
         let decode = rllm_kernels::AttentionMetadata {
@@ -1232,7 +1315,7 @@ mod tests {
             sliding_window: None,
         };
         let logits =
-            model.forward_paged(&Tensor::new(&[[3u32]], &device)?, &[2], &cache, &decode)?;
+            model.forward_paged(&Tensor::new(&[[3u32]], &device)?, &[2], &cache, &decode, None)?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
         Ok(())
     }
@@ -1264,6 +1347,7 @@ mod tests {
             &[0, 1, 0, 1],
             &cache,
             &prefill,
+            None,
         )?;
         assert_eq!(logits.dims(), &[1, 4, 32]);
 
@@ -1278,8 +1362,13 @@ mod tests {
             common_prefix_blocks: 0,
             sliding_window: None,
         };
-        let logits =
-            model.forward_paged(&Tensor::new(&[[5u32, 6]], &device)?, &[2, 2], &cache, &decode)?;
+        let logits = model.forward_paged(
+            &Tensor::new(&[[5u32, 6]], &device)?,
+            &[2, 2],
+            &cache,
+            &decode,
+            None,
+        )?;
         assert_eq!(logits.dims(), &[1, 2, 32]);
         Ok(())
     }
