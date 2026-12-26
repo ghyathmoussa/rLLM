@@ -54,6 +54,16 @@ impl ModelRunner {
         model_dir: &std::path::Path,
         config: Option<ModelConfig>,
     ) -> Result<Self> {
+        let device =
+            Device::cuda_if_available(0).map_err(|e| anyhow::anyhow!("device init: {e}"))?;
+        Self::from_dir_path_with_device(model_dir, config, device)
+    }
+
+    fn from_dir_path_with_device(
+        model_dir: &std::path::Path,
+        config: Option<ModelConfig>,
+        device: Device,
+    ) -> Result<Self> {
         let is_gguf = model_dir.is_file() && model_dir.extension().is_some_and(|ext| ext == "gguf");
         let gguf_file_path = if is_gguf {
             Some(model_dir.to_path_buf())
@@ -72,9 +82,6 @@ impl ModelRunner {
         } else {
             None
         };
-
-        let device =
-            Device::cuda_if_available(0).map_err(|e| anyhow::anyhow!("device init: {e}"))?;
 
         let (mut config, mut weight_map) = if let Some(ref path) = gguf_file_path {
             let config = match config {
@@ -222,7 +229,12 @@ impl ModelRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::ModelRunner;
+
+    #[cfg(feature = "cuda")]
+    static CUDA_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
     fn packed_safetensors_smoke(
         env_name: &str,
@@ -254,6 +266,121 @@ mod tests {
             runner.device_description(),
         );
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn packed_safetensors_cuda_parity(
+        env_name: &str,
+        expected_arch: &str,
+        expected_packed: usize,
+        prompt: &[u32],
+        expected_next: u32,
+    ) -> anyhow::Result<()> {
+        let _guard = CUDA_FIXTURE_LOCK.lock().expect("CUDA fixture lock poisoned");
+        anyhow::ensure!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for CUDA checkpoint parity tests"
+        );
+        let path = std::env::var(env_name)?;
+
+        // Construct an explicit CUDA device. This cannot silently degrade to
+        // CPU as Device::cuda_if_available can.
+        let gpu_device = candle_core::Device::new_cuda(0)?;
+        let gpu_runner =
+            ModelRunner::from_dir_path_with_device(std::path::Path::new(&path), None, gpu_device)?;
+        anyhow::ensure!(gpu_runner.is_cuda(), "checkpoint runner fell back from CUDA");
+        assert_eq!(gpu_runner.config().architecture, expected_arch);
+        assert_eq!(gpu_runner.config().dtype, rllm_core::dtype::DType::F16);
+        assert_eq!(gpu_runner.quantized_layer_count(), expected_packed);
+
+        let input =
+            candle_core::Tensor::new(prompt, gpu_runner.device())?.reshape((1, prompt.len()))?;
+        let positions = (0..prompt.len()).collect::<Vec<_>>();
+        let mut gpu_cache = vec![None; gpu_runner.config().num_layers];
+        let gpu_logits = gpu_runner.forward(&input, &positions, &mut gpu_cache, None)?;
+        let gpu_logits =
+            gpu_logits.to_device(&candle_core::Device::Cpu)?.to_dtype(candle_core::DType::F32)?;
+        let gpu_values = gpu_logits.flatten_all()?.to_vec1::<f32>()?;
+        let generated = gpu_runner.generate(prompt, prompt.len() + 1)?;
+        assert_eq!(generated.get(prompt.len()), Some(&expected_next));
+        drop(gpu_runner);
+
+        // Load an independent CPU instance after dropping the GPU instance so
+        // the large checkpoint fixture uses only one resident model at a time.
+        let cpu_runner = ModelRunner::from_dir_path_with_device(
+            std::path::Path::new(&path),
+            None,
+            candle_core::Device::Cpu,
+        )?;
+        anyhow::ensure!(!cpu_runner.is_cuda());
+        assert_eq!(cpu_runner.quantized_layer_count(), expected_packed);
+        let input =
+            candle_core::Tensor::new(prompt, cpu_runner.device())?.reshape((1, prompt.len()))?;
+        let mut cpu_cache = vec![None; cpu_runner.config().num_layers];
+        let cpu_logits = cpu_runner.forward(&input, &positions, &mut cpu_cache, None)?;
+        let cpu_values = cpu_logits.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(gpu_values.len(), cpu_values.len());
+        let max_error = gpu_values
+            .iter()
+            .zip(&cpu_values)
+            .map(|(gpu, cpu)| (gpu - cpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_error < 0.2, "CUDA vs CPU max logit error was {max_error}");
+        let cpu_generated = cpu_runner.generate(prompt, prompt.len() + 1)?;
+        assert_eq!(cpu_generated.get(prompt.len()), Some(&expected_next));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and local Qwen AWQ checkpoint"]
+    fn qwen_awq_safetensors_cuda_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_cuda_parity(
+            "RLLM16_QWEN_AWQ",
+            "Qwen2ForCausalLM",
+            168,
+            &[785, 6722, 315, 9625, 374],
+            12095,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and local Qwen GPTQ checkpoint"]
+    fn qwen_gptq_safetensors_cuda_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_cuda_parity(
+            "RLLM16_QWEN_GPTQ",
+            "Qwen2ForCausalLM",
+            168,
+            &[785, 6722, 315, 9625, 374],
+            12095,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and local TinyLlama AWQ checkpoint"]
+    fn tinyllama_awq_safetensors_cuda_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_cuda_parity(
+            "RLLM16_TINYLLAMA_AWQ",
+            "LlamaForCausalLM",
+            154,
+            &[1, 450, 7483, 310, 3444, 338],
+            3681,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and local TinyLlama GPTQ checkpoint"]
+    fn tinyllama_gptq_safetensors_cuda_checkpoint() -> anyhow::Result<()> {
+        packed_safetensors_cuda_parity(
+            "RLLM16_TINYLLAMA_GPTQ",
+            "LlamaForCausalLM",
+            154,
+            &[1, 450, 7483, 310, 3444, 338],
+            3681,
+        )
     }
 
     /// Local SafeTensors integration fixture. Set RLLM16_QWEN_AWQ to the

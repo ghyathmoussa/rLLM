@@ -762,6 +762,65 @@ mod tests {
         assert_eq!(delta[2][0], 0.0, "base-model row must have no LoRA delta");
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA; set RLLM_REQUIRE_CUDA=1"]
+    fn mixed_token_slots_cuda_match_cpu_reference_with_none() -> Result<()> {
+        anyhow::ensure!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for CUDA LoRA parity tests"
+        );
+        let cpu = Device::Cpu;
+        let cuda = Device::new_cuda(0)?;
+        let adapter = |id: &str, rank: usize, scale: f64, salt: usize| -> Result<LoadedLoraAdapter> {
+            let a = (0..rank * 8)
+                .map(|i| ((i * 7 + salt) % 17) as f32 / 9.0 - 0.8)
+                .collect::<Vec<_>>();
+            let b = (0..6 * rank)
+                .map(|i| ((i * 5 + salt) % 13) as f32 / 7.0 - 0.7)
+                .collect::<Vec<_>>();
+            Ok(LoadedLoraAdapter {
+                config: LoraAdapterConfig {
+                    adapter_id: id.into(),
+                    path: String::new(),
+                    rank,
+                    alpha: (rank as f64 * scale) as usize,
+                    target_modules: vec!["q_proj".into()],
+                },
+                modules: HashMap::from([((0, "q_proj".into()), LoraWeights {
+                    a: Tensor::from_vec(a, (rank, 8), &cpu)?,
+                    b: Tensor::from_vec(b, (6, rank), &cpu)?,
+                    scale,
+                })]),
+            })
+        };
+        let meta = LoraBatchMeta::mixed(
+            vec![std::sync::Arc::new(adapter("a", 2, 0.75, 1)?), std::sync::Arc::new(adapter("b", 3, 1.25, 4)?)],
+            vec![Some(0), None, Some(1), Some(0)],
+        );
+        let input_values = (0..32).map(|i| (i as f32 - 11.0) / 13.0).collect::<Vec<_>>();
+        let cpu_input = Tensor::from_vec(input_values, (4, 8), &cpu)?;
+        let expected = meta.delta_for(&cpu_input, 0, "q_proj")?.unwrap().to_vec2::<f32>()?;
+        let cuda_input = cpu_input.to_dtype(candle_core::DType::F16)?.to_device(&cuda)?;
+        let actual = meta
+            .delta_for(&cuda_input, 0, "q_proj")?
+            .ok_or_else(|| anyhow::anyhow!("mixed LoRA CUDA dispatch returned no delta"))?
+            .to_device(&cpu)?
+            .to_dtype(candle_core::DType::F32)?
+            .to_vec2::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        for (row, (actual_row, expected_row)) in actual.iter().zip(&expected).enumerate() {
+            for (column, (actual, expected)) in actual_row.iter().zip(expected_row).enumerate() {
+                assert!(
+                    (actual - expected).abs() < 0.02,
+                    "row {row}, column {column}: CUDA {actual}, CPU {expected}"
+                );
+            }
+        }
+        assert!(actual[1].iter().all(|value| value.abs() < 1e-6), "None slot must be zero");
+        Ok(())
+    }
+
     fn write_fake_adapter(
         dir: &std::path::Path,
         rank: usize,

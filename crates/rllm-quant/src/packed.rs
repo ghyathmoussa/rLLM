@@ -792,7 +792,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_gptq_awq_match_cpu_reference_for_packing_and_group_indices() -> Result<()> {
-        let device = Device::new_cuda(0)?;
+        let Some(device) = crate::cuda_test_device() else { return Ok(()) };
         let input_values = (0..16).map(|i| (i as f32 - 5.0) / 7.0).collect::<Vec<_>>();
         let input_cpu = Tensor::from_vec(input_values.clone(), (2, 8), &Device::Cpu)?;
         let input_gpu = input_cpu.to_dtype(DType::F16)?.to_device(&device)?;
@@ -827,8 +827,11 @@ mod tests {
             gptq_scales.to_device(&device)?,
             Some(g_idx.to_device(&device)?),
         )?;
-        let actual_gptq = gptq_gpu
-            .apply(&input_gpu)?
+        let direct_gptq = gptq_gpu
+            .try_cuda_apply(&input_gpu)?
+            .expect("eligible GPTQ input must select the packed CUDA kernel");
+        assert!(matches!(direct_gptq.device(), Device::Cuda(_)));
+        let actual_gptq = direct_gptq
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .to_vec2::<f32>()?;
@@ -868,14 +871,56 @@ mod tests {
             awq_scales.to_device(&device)?,
             None,
         )?;
-        let actual_awq = awq_gpu
-            .apply(&input_gpu)?
+        let direct_awq = awq_gpu
+            .try_cuda_apply(&input_gpu)?
+            .expect("eligible AWQ input must select the packed CUDA kernel");
+        assert!(matches!(direct_awq.device(), Device::Cuda(_)));
+        let actual_awq = direct_awq
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .to_vec2::<f32>()?;
         for (actual_row, expected_row) in actual_awq.iter().zip(&expected_awq) {
             for (actual, expected) in actual_row.iter().zip(expected_row) {
                 assert!((actual - expected).abs() < 0.15, "AWQ CUDA {actual} != CPU {expected}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fp8_e4m3_tensor_and_channel_scales_match_cpu_matmul() -> Result<()> {
+        let Some(device) = crate::cuda_test_device() else { return Ok(()) };
+        let weights = [1.0f32, -2.0, 3.0, 0.5, -1.5, 2.5];
+        let fp8 = weights.iter().copied().map(float8::F8E4M3::from_f32).collect::<Vec<_>>();
+        let cpu_weight = Tensor::from_vec(fp8, (2, 3), &Device::Cpu)?;
+        let input_values = [0.5f32, -1.0, 2.0, 1.5, 0.25, -0.5];
+        let input_cpu = Tensor::from_vec(input_values.to_vec(), (2, 3), &Device::Cpu)?;
+        let input_gpu = input_cpu.to_device(&device)?;
+
+        for scales in [
+            Tensor::from_vec(vec![0.75f32], (1,), &Device::Cpu)?,
+            Tensor::from_vec(vec![0.5f32, 1.25], (2,), &Device::Cpu)?,
+        ] {
+            let cpu = Fp8WeightOnlyLinear::new(cpu_weight.clone(), scales.clone())?;
+            let gpu = Fp8WeightOnlyLinear::new(
+                cpu_weight.to_device(&device)?,
+                scales.to_device(&device)?,
+            )?;
+            let expected = cpu.apply(&input_cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            let actual_tensor = gpu.apply(&input_gpu)?;
+            assert!(matches!(actual_tensor.device(), Device::Cuda(_)));
+            let actual = actual_tensor
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?;
+            for (row, (actual_row, expected_row)) in actual.iter().zip(&expected).enumerate() {
+                for (column, (actual, expected)) in actual_row.iter().zip(expected_row).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 0.01 * expected.abs().max(1.0),
+                        "FP8 E4M3 mismatch at ({row}, {column}): CPU {expected}, CUDA {actual}"
+                    );
+                }
             }
         }
         Ok(())
