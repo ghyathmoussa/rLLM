@@ -558,20 +558,6 @@ pub struct GpuKVCache {
     v_scales: Vec<f32>,
 }
 
-/// Warn once (process-wide) that the INT8 KV cache is running uncalibrated.
-#[cfg(has_cuda)]
-fn warn_uncalibrated_int8_kv_once() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        tracing::warn!(
-            "INT8 KV cache is using uncalibrated scales (k_scale=v_scale=1.0 per layer); \
-             K/V activations are quantized as round(x) clamped to [-127, 127], \
-             which clips magnitudes > 127. Provide calibrated k_scale/v_scale via \
-             GpuKVCache::set_all_kv_scales for accurate results."
-        );
-    });
-}
-
 unsafe impl Send for GpuKVCache {}
 unsafe impl Sync for GpuKVCache {}
 
@@ -604,12 +590,7 @@ impl GpuKVCache {
             }
         }
 
-        // INT8 caches start with uncalibrated unit scales (vLLM's default). Warn
-        // once so the operator knows the cache is lossy until scales are set.
-        if dtype == rllm_core::dtype::DType::INT8 {
-            warn_uncalibrated_int8_kv_once();
-        }
-
+        // INT8 caches start with unit scales; callers must set calibrated ones.
         Ok(Self {
             layer_ptrs,
             layer_sizes,

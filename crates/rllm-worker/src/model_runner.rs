@@ -174,6 +174,13 @@ impl ModelRunner {
             }
         }
 
+        // Prefill starts after the blocks supplied by the prefix cache.
+        for (rid, &cached) in &scheduler_output.num_cached_tokens {
+            if let Some(state) = self.request_states.get_mut(rid) {
+                state.num_computed_tokens = cached;
+            }
+        }
+
         // A fully cached prompt has no token rows in this batch, but the next
         // decode position still starts after its cached prefix.
         for rid in &scheduler_output.scheduled_cached {
@@ -320,96 +327,36 @@ impl ModelRunner {
 
     /// Build `AttentionMetadata` from an `InputBatch`.
     ///
-    /// Splits the batch into prefill and decode groups and constructs
-    /// the appropriate metadata for each.
+    /// Sequences stay in batch order. Query rows, slots, and logits are laid out
+    /// in that order, and it can interleave decodes with later prompt chunks, so
+    /// regrouping here would attach rows to another sequence's cache blocks.
     pub fn build_attention_metadata(&self, batch: &InputBatch) -> AttentionMetadata {
         if batch.num_seqs == 0 {
             return AttentionMetadata::new();
         }
 
-        let mut prefill_seq_lens = Vec::new();
-        let mut prefill_tokens_per_seq = Vec::new();
-        let mut prefill_block_tables: Vec<Vec<i32>> = Vec::new();
-        let mut decode_seq_lens = Vec::new();
-        let mut decode_block_tables: Vec<Vec<i32>> = Vec::new();
-
-        for i in 0..batch.num_seqs {
-            let bt_i32: Vec<i32> = batch.block_tables[i].iter().map(|&b| b as i32).collect();
-
-            if batch.is_prefill[i] {
-                prefill_seq_lens.push(batch.seq_lens[i]);
-                prefill_tokens_per_seq.push(batch.tokens_per_seq[i] as u32);
-                prefill_block_tables.push(bt_i32);
-            } else {
-                decode_seq_lens.push(batch.seq_lens[i]);
-                decode_block_tables.push(bt_i32);
-            }
-        }
-
-        let max_blocks = batch.max_num_blocks_per_seq;
-
-        // Build combined metadata.
-        if prefill_seq_lens.is_empty() && decode_seq_lens.is_empty() {
-            return AttentionMetadata::new();
-        }
-
-        // If only decode, use for_decode.
-        if prefill_seq_lens.is_empty() {
-            let mut meta =
-                AttentionMetadata::for_decode(decode_seq_lens, decode_block_tables, max_blocks);
-            // `for_decode` leaves slot_mapping empty; the cache-write kernel needs
-            // one slot per token, so populate it from the batch.
-            meta.slot_mapping = batch.slot_mappings.clone();
-            return meta;
-        }
-
-        // If only prefill, use for_prefill.
-        if decode_seq_lens.is_empty() {
-            let mut meta = AttentionMetadata::for_prefill(
-                prefill_seq_lens,
-                prefill_tokens_per_seq,
-                prefill_block_tables,
-                max_blocks,
-            );
-            // `for_prefill` likewise leaves slot_mapping empty.
-            meta.slot_mapping = batch.slot_mappings.clone();
-            return meta;
-        }
-
-        // Mixed batch: build combined metadata manually.
-        let all_seq_lens: Vec<u32> =
-            prefill_seq_lens.iter().chain(decode_seq_lens.iter()).copied().collect();
-        let all_block_tables: Vec<Vec<i32>> =
-            prefill_block_tables.into_iter().chain(decode_block_tables).collect();
-
-        let total_prefill = prefill_tokens_per_seq.iter().map(|&t| t as usize).sum::<usize>();
-        let num_decode = decode_seq_lens.len();
-
-        // Build query_start_loc from prefill tokens_per_seq + decode (1 each).
-        let mut query_start_loc = Vec::with_capacity(all_seq_lens.len() + 1);
-        query_start_loc.push(0u32);
-        let mut cumulative = 0u32;
-        for &t in &prefill_tokens_per_seq {
-            cumulative += t;
-            query_start_loc.push(cumulative);
-        }
-        for _ in 0..num_decode {
-            cumulative += 1;
-            query_start_loc.push(cumulative);
-        }
-
-        let mut meta = AttentionMetadata {
-            seq_lens: all_seq_lens,
-            query_start_loc,
-            block_tables: all_block_tables,
-            slot_mapping: batch.slot_mappings.clone(),
-            num_prefill_tokens: total_prefill,
-            num_decode_tokens: num_decode,
-            max_num_blocks_per_seq: max_blocks,
-            common_prefix_blocks: 0,
-            sliding_window: None,
-        };
-        // Detect common prefix blocks for the mixed batch.
+        // A decode row carries more than one token when it verifies drafts.
+        let tokens_per_seq = batch.tokens_per_seq.iter().map(|&count| count as u32).collect();
+        let block_tables = batch
+            .block_tables
+            .iter()
+            .map(|table| table.iter().map(|&block| block as i32).collect())
+            .collect();
+        let mut meta = AttentionMetadata::for_prefill(
+            batch.seq_lens.clone(),
+            tokens_per_seq,
+            block_tables,
+            batch.max_num_blocks_per_seq,
+        );
+        meta.num_prefill_tokens = batch
+            .tokens_per_seq
+            .iter()
+            .zip(&batch.is_prefill)
+            .filter_map(|(&count, &is_prefill)| is_prefill.then_some(count))
+            .sum();
+        meta.num_decode_tokens =
+            batch.tokens_per_seq.iter().sum::<usize>() - meta.num_prefill_tokens;
+        meta.slot_mapping = batch.slot_mappings.clone();
         meta.detect_common_prefix_blocks();
         meta
     }
@@ -831,6 +778,7 @@ mod tests {
         SchedulerOutput {
             scheduled_new: new,
             scheduled_cached: Vec::new(),
+            num_cached_tokens: HashMap::new(),
             scheduled_running: running,
             continuing_prefill: Vec::new(),
             num_scheduled_tokens,
@@ -937,6 +885,26 @@ mod tests {
         assert_eq!(batch.seq_lens, vec![16]);
         assert_eq!(batch.num_prefill_tokens, 8);
         assert_eq!(batch.num_decode_tokens, 0);
+    }
+
+    #[test]
+    fn test_partial_prefix_hit_starts_after_cached_blocks() {
+        let mut runner = ModelRunner::new(test_model_config(), 16);
+        let rid = RequestId::new();
+        runner.add_request(rid, (100..120).collect());
+
+        let block_tables = HashMap::from([(rid, vec![BlockId(3), BlockId(9)])]);
+        let mut output =
+            make_scheduler_output(vec![rid], vec![], HashMap::from([(rid, 4)]), block_tables);
+        output.num_cached_tokens.insert(rid, 16);
+
+        let batch = runner.build_tensors(&output).unwrap();
+
+        assert_eq!(batch.token_ids, vec![116, 117, 118, 119]);
+        assert_eq!(batch.positions, vec![16, 17, 18, 19]);
+        assert_eq!(batch.seq_lens, vec![20]);
+        // New rows go to the fresh block, never the shared cached one.
+        assert_eq!(batch.slot_mappings, vec![144, 145, 146, 147]);
     }
 
     // ── Test 2: Slot mapping matches block table ──
@@ -1188,6 +1156,28 @@ mod tests {
         assert_eq!(meta.seq_lens.len(), 3);
         assert_eq!(meta.query_start_loc, vec![0, 10, 30, 31]);
         assert_eq!(meta.slot_mapping.len(), 31);
+    }
+
+    #[test]
+    fn test_build_attention_metadata_keeps_batch_order() {
+        // A running decode, a decode verifying two drafts, then a later chunk of
+        // a long prompt: the order the scheduler's running queue produces.
+        let runner = ModelRunner::new(test_model_config(), 16);
+        let mut batch = InputBatch::empty();
+        batch.num_seqs = 3;
+        batch.seq_lens = vec![7, 9, 32];
+        batch.tokens_per_seq = vec![1, 3, 16];
+        batch.is_prefill = vec![false, false, true];
+        batch.block_tables = vec![vec![5u32], vec![6], vec![8, 9]];
+        batch.max_num_blocks_per_seq = 2;
+        batch.slot_mappings = (0..20).collect();
+
+        let meta = runner.build_attention_metadata(&batch);
+
+        assert_eq!(meta.seq_lens, vec![7, 9, 32]);
+        assert_eq!(meta.block_tables, vec![vec![5], vec![6], vec![8, 9]]);
+        assert_eq!(meta.query_start_loc, vec![0, 1, 4, 20]);
+        assert_eq!((meta.num_prefill_tokens, meta.num_decode_tokens), (16, 4));
     }
 
     #[test]

@@ -328,18 +328,20 @@ impl PackedLinear {
             }
             _ => unreachable!(),
         };
-        if kind == QuantizationKind::GPTQ {
-            let groups_idx = g_idx
-                .as_ref()
-                .map(read_indices)
-                .transpose()?
-                .unwrap_or_else(|| (0..in_features).map(|i| (i / group_size) as u32).collect());
-            ensure!(
-                groups_idx.len() == in_features
-                    && groups_idx.iter().all(|&idx| (idx as usize) < groups),
-                "GPTQ g_idx values must contain {in_features} entries in 0..{groups}"
-            );
-        }
+        // Checkpoints store g_idx as I32, but the CUDA kernel reads U32 and
+        // Candle has no I32 cast on CUDA, so normalize once on the host.
+        let g_idx = match g_idx {
+            Some(idx) if kind == QuantizationKind::GPTQ => {
+                let values = read_indices(&idx)?;
+                ensure!(
+                    values.len() == in_features
+                        && values.iter().all(|&group| (group as usize) < groups),
+                    "GPTQ g_idx values must contain {in_features} entries in 0..{groups}"
+                );
+                Some(Tensor::from_vec(values, in_features, idx.device())?)
+            }
+            other => other,
+        };
         let scale_values = scales
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -394,7 +396,7 @@ impl PackedLinear {
     fn try_cuda_apply(&self, x: &Tensor) -> candle_core::Result<Option<Tensor>> {
         use candle_core::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
         if self.bits != 4
-            || x.dtype() != DType::F16
+            || !matches!(x.dtype(), DType::F16 | DType::BF16)
             || self.scales.dtype() != DType::F16
             || !matches!(x.device(), Device::Cuda(_))
             || !x.device().same_device(self.qweight.device())
@@ -422,13 +424,16 @@ impl PackedLinear {
         if rows.div_ceil(16) > 65_535 || self.out_features.div_ceil(16) > i32::MAX as usize {
             return Ok(None);
         }
-        let x = x.contiguous()?;
+        // The kernels read F16. Convert BF16 activations around them instead of
+        // falling back to dense weights, which would lose the memory saving.
+        let input_dtype = x.dtype();
+        let x = x.to_dtype(DType::F16)?.contiguous()?;
         let qweight = self.qweight.contiguous()?;
         let qzeros = self.qzeros.contiguous()?;
         let scales = self.scales.contiguous()?;
         let g_idx = match self.kind {
             QuantizationKind::GPTQ => Some(match &self.g_idx {
-                Some(idx) => idx.to_dtype(DType::U32)?.contiguous()?,
+                Some(idx) => idx.contiguous()?,
                 None => Tensor::from_vec(
                     (0..self.in_features).map(|i| (i / self.group_size) as u32).collect::<Vec<_>>(),
                     self.in_features,
@@ -540,7 +545,7 @@ impl PackedLinear {
         );
         let mut shape = x_shape[..trailing].to_vec();
         shape.push(self.out_features);
-        output.reshape(shape).map(Some)
+        output.reshape(shape)?.to_dtype(input_dtype).map(Some)
     }
 }
 
@@ -807,7 +812,8 @@ mod tests {
             &Device::Cpu,
         )?
         .to_dtype(DType::F16)?;
-        let g_idx = Tensor::from_vec(vec![1u32, 0, 1, 0, 1, 0, 1, 0], (8,), &Device::Cpu)?;
+        // Real checkpoints store g_idx as I32.
+        let g_idx = tensor_i32(vec![1, 0, 1, 0, 1, 0, 1, 0], (1, 8)).flatten_all()?;
         let gptq_cpu = PackedLinear::new(
             QuantizationKind::GPTQ,
             4,
@@ -837,6 +843,18 @@ mod tests {
             for (actual, expected) in actual_row.iter().zip(expected_row) {
                 assert!((actual - expected).abs() < 0.15, "GPTQ CUDA {actual} != CPU {expected}");
             }
+        }
+
+        // BF16 models must also use the packed kernel, not the dense fallback.
+        let bf16_gptq = gptq_gpu
+            .try_cuda_apply(&input_cpu.to_dtype(DType::BF16)?.to_device(&device)?)?
+            .expect("BF16 input must select the packed CUDA kernel");
+        assert_eq!(bf16_gptq.dtype(), DType::BF16);
+        let bf16_gptq =
+            bf16_gptq.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        for (actual, expected) in bf16_gptq.iter().flatten().zip(expected_gptq.iter().flatten()) {
+            let tolerance = 0.15 + expected.abs() * 0.01;
+            assert!((actual - expected).abs() < tolerance, "BF16 {actual} != CPU {expected}");
         }
 
         // AWQ stores each output's nibble in the interleaved order

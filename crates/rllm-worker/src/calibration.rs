@@ -16,12 +16,6 @@ use anyhow::{Context, Result};
 #[cfg(feature = "candle-backend")]
 use crate::worker::Worker;
 
-/// Default number of calibration tokens.
-const DEFAULT_CALIBRATION_TOKENS: usize = 128;
-
-/// Default token ID used for calibration (BOS-like token).
-const DEFAULT_CALIBRATION_TOKEN_ID: u32 = 1;
-
 /// Read a JSON array of token IDs for INT8 KV calibration.
 pub fn load_calibration_tokens(path: &Path) -> Result<Vec<u32>> {
     let content = std::fs::read_to_string(path)
@@ -76,18 +70,17 @@ pub fn calibrate_kv_cache(worker: &mut Worker) -> Result<()> {
         return Ok(());
     }
 
-    tracing::info!(
-        num_calibration_tokens = DEFAULT_CALIBRATION_TOKENS,
-        num_layers,
-        "starting INT8 KV cache scale calibration"
-    );
-
-    // Build calibration input from the operator-provided token IDs, or retain
-    // the historical repeated BOS-like token as the safe default.
+    // Scales from synthetic input clip real activations and corrupt output, so
+    // there is no default.
     let calib_tokens = worker
         .int8_calibration_tokens()
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| vec![DEFAULT_CALIBRATION_TOKEN_ID; DEFAULT_CALIBRATION_TOKENS]);
+        .context("an INT8 KV cache requires representative calibration tokens")?;
+    tracing::info!(
+        num_calibration_tokens = calib_tokens.len(),
+        num_layers,
+        "starting INT8 KV cache scale calibration"
+    );
     validate_calibration_tokens(
         &calib_tokens,
         worker.model_config().vocab_size,

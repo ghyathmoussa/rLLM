@@ -264,7 +264,8 @@ pub async fn load_weights_from_hub(model_id: &str, device: &Device) -> Result<We
     .await?
 }
 
-/// Resolve a local path or Hugging Face model ID to a local model directory.
+/// Resolve a local path or Hugging Face model ID to a local model directory, or
+/// to the file itself for a local `.gguf` path.
 ///
 /// Remote models are downloaded into the standard Hugging Face cache. If a
 /// gated/private repo rejects unauthenticated access, this prompts for a token
@@ -273,6 +274,10 @@ pub fn resolve_model_dir(model_ref: &str) -> Result<PathBuf> {
     let path = Path::new(model_ref);
     if path.is_dir() {
         tracing::debug!(model = %model_ref, "resolved model as local directory");
+        return Ok(path.to_path_buf());
+    }
+    if path.is_file() && path.extension().is_some_and(|ext| ext == "gguf") {
+        tracing::debug!(model = %model_ref, "resolved model as local GGUF file");
         return Ok(path.to_path_buf());
     }
 
@@ -657,6 +662,14 @@ mod tests {
     fn find_shards_in_missing_dir() {
         let result = find_safetensor_shards(Path::new("/nonexistent"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn local_gguf_file_resolves_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        assert_eq!(resolve_model_dir(file.to_str().unwrap()).unwrap(), file);
     }
 
     #[cfg(feature = "candle-backend")]

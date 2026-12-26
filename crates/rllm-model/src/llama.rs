@@ -667,7 +667,7 @@ fn collect_attention_calibration(
     let attn_weights =
         q.matmul(&k.t()?)?.broadcast_mul(&Tensor::new(scale, q.device())?.to_dtype(q.dtype())?)?;
     let attn_weights = if seq_len > 1 {
-        let mask = causal_mask(seq_len, q.device())?.to_dtype(q.dtype())?;
+        let mask = causal_mask(seq_len, seq_len, q.device())?.to_dtype(q.dtype())?;
         attn_weights.broadcast_add(&mask)?
     } else {
         attn_weights

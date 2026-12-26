@@ -768,7 +768,8 @@ impl LlamaAttention {
 
         // Apply causal mask for prefill (seq_len > 1)
         let attn_weights = if seq_len > 1 {
-            let mask = causal_mask(seq_len, q.device())?.to_dtype(q.dtype())?;
+            let mask = causal_mask(seq_len, attn_weights.dim(D::Minus1)?, q.device())?
+                .to_dtype(q.dtype())?;
             attn_weights.broadcast_add(&mask)?
         } else {
             attn_weights
@@ -812,21 +813,6 @@ impl LlamaAttention {
         #[cfg(has_cuda)]
         {
             let _ = (rope, positions);
-
-            // Opt-in gate. The paged path must be validated against the eager
-            // forward on the GPU box before it becomes the default; until then,
-            // without the env flag we signal the caller to use the proven legacy
-            // per-request forward (`execute_model_step` in rllm-executor), which is
-            // numerically correct. Set `RLLM_PAGED_ATTENTION=1` to exercise this
-            // path. See docs/quantization-int8-kvcache-plan.md (Layer 0).
-            if !paged_attention_enabled() {
-                let _ = (gpu_kv_cache, attn_meta, layer_idx, &q, &k, &v);
-                return Err(candle_core::Error::Msg(
-                    "paged-attention disabled (set RLLM_PAGED_ATTENTION=1 to enable); \
-                     using legacy forward"
-                        .to_string(),
-                ));
-            }
 
             let num_tokens = bsz * seq_len;
 
@@ -900,7 +886,8 @@ impl LlamaAttention {
                 .broadcast_mul(&Tensor::new(scale, q.device())?.to_dtype(q.dtype())?)?;
 
             let attn_weights = if seq_len > 1 {
-                let mask = causal_mask(seq_len, q.device())?.to_dtype(q.dtype())?;
+                let mask = causal_mask(seq_len, attn_weights.dim(D::Minus1)?, q.device())?
+                    .to_dtype(q.dtype())?;
                 attn_weights.broadcast_add(&mask)?
             } else {
                 attn_weights
@@ -964,14 +951,15 @@ pub(crate) fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
 }
 
 #[cfg(feature = "candle-backend")]
-pub(crate) fn causal_mask(seq_len: usize, device: &Device) -> Result<Tensor> {
-    // Upper triangular mask with -inf for positions that should be masked
-    let mask: Vec<f32> = (0..seq_len)
-        .flat_map(|i| (0..seq_len).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0 }))
+pub(crate) fn causal_mask(query_len: usize, key_len: usize, device: &Device) -> Result<Tensor> {
+    // Keys may include cached tokens from earlier prefill chunks; all of those are visible.
+    let past_len = key_len.saturating_sub(query_len);
+    let mask: Vec<f32> = (0..query_len)
+        .flat_map(|i| {
+            (0..key_len).map(move |j| if j > i + past_len { f32::NEG_INFINITY } else { 0.0 })
+        })
         .collect();
-    let mask = Tensor::from_vec(mask, (seq_len, seq_len), device)?;
-    // Broadcast to [1, 1, seq_len, seq_len]
-    mask.reshape((1, 1, seq_len, seq_len))
+    Tensor::from_vec(mask, (1, 1, query_len, key_len), device)
 }
 
 // ── Paged-attention CUDA op (Layers 0 + 3) ───────────────────────────────
@@ -993,10 +981,29 @@ pub(crate) fn causal_mask(seq_len: usize, device: &Device) -> Result<Tensor> {
 // not been compiled on this dev host (no nvcc) and must be built/validated on
 // the GPU box. See docs/quantization-int8-kvcache-plan.md (Layers 0–3).
 
-/// Whether the opt-in paged-attention path is enabled (`RLLM_PAGED_ATTENTION=1`).
-#[cfg(has_cuda)]
-pub(crate) fn paged_attention_enabled() -> bool {
-    std::env::var("RLLM_PAGED_ATTENTION").map(|v| v == "1" || v == "true").unwrap_or(false)
+/// Whether paged attention is enabled. It is on unless `RLLM_PAGED_ATTENTION`
+/// is `0`, `false`, or `off`, which selects the eager per-request forward.
+pub fn paged_attention_enabled() -> bool {
+    !std::env::var("RLLM_PAGED_ATTENTION").is_ok_and(|value| is_disabled_flag(&value))
+}
+
+fn is_disabled_flag(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+}
+
+#[cfg(test)]
+mod paged_flag_tests {
+    use super::is_disabled_flag;
+
+    #[test]
+    fn only_explicit_off_values_disable_paged_attention() {
+        for value in ["0", "false", "OFF", " 0 "] {
+            assert!(is_disabled_flag(value), "{value:?} must disable paged attention");
+        }
+        for value in ["", "1", "true", "on"] {
+            assert!(!is_disabled_flag(value), "{value:?} must keep paged attention on");
+        }
+    }
 }
 
 /// Inputs: q `[num_tokens, num_q_heads, head_dim]`, k/v `[num_tokens, num_kv_heads, head_dim]`
@@ -1509,9 +1516,42 @@ mod tests {
     }
 
     #[test]
+    fn eager_attention_chunked_prefill_matches_whole_prompt() -> Result<()> {
+        let device = Device::Cpu;
+        let (hidden, heads, kv_heads, head_dim) = (64, 4, 2, 16);
+        let linear = |out: usize, input: usize| -> Result<Linear> {
+            Ok(Linear::new(Tensor::randn(0.0f32, 0.2f32, (out, input), &device)?))
+        };
+        let attn = LlamaAttention::new(
+            linear(heads * head_dim, hidden)?,
+            linear(kv_heads * head_dim, hidden)?,
+            linear(kv_heads * head_dim, hidden)?,
+            linear(hidden, heads * head_dim)?,
+            heads,
+            kv_heads,
+            head_dim,
+        );
+        let rope = RotaryEmbedding::new(head_dim, 512, 10000.0, &device)?;
+        let x = Tensor::randn(0.0f32, 1.0f32, (1, 7, hidden), &device)?;
+        let positions = [0, 1, 2, 3, 4, 5, 6];
+
+        let whole = attn.forward(&x, &positions, &mut None, &rope, 0, None)?;
+        let mut cache = None;
+        let mut chunks = Vec::new();
+        for (start, len) in [(0, 3), (3, 2), (5, 2)] {
+            let chunk = x.narrow(1, start, len)?;
+            let pos = &positions[start..start + len];
+            chunks.push(attn.forward(&chunk, pos, &mut cache, &rope, 0, None)?);
+        }
+        let diff = (whole - Tensor::cat(&chunks, 1)?)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-4, "chunked prefill differs by {diff}");
+        Ok(())
+    }
+
+    #[test]
     fn causal_mask_correctness() -> Result<()> {
         let device = Device::Cpu;
-        let mask = causal_mask(4, &device)?;
+        let mask = causal_mask(4, 4, &device)?;
         // mask shape: [1, 1, 4, 4]
         assert_eq!(mask.dims(), &[1, 1, 4, 4]);
         let vals = mask.reshape((4, 4))?.to_vec2::<f32>()?;

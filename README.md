@@ -175,16 +175,18 @@ We provide multi-stage, optimized Docker builds for CPU-only and GPU-accelerated
   docker build -t rllm:latest .
 
   # Run the container
-  docker run -d -p 8000:8000 --name rllm rllm:latest serve --model meta-llama/Llama-3.2-1B-Instruct
+  docker run -d -p 8000:8000 --name rllm rllm:latest serve meta-llama/Llama-3.2-1B-Instruct
   ```
 
 * **For GPU/CUDA deployment:**
   ```bash
-  # Build the CUDA container
+  # Build the CUDA container (defaults to CUDA_COMPUTE_CAP=89, RTX 40/Ada)
   docker build -f Dockerfile.cuda -t rllm:cuda .
+  # ...or match another GPU, e.g. 80 for A100
+  docker build -f Dockerfile.cuda --build-arg CUDA_COMPUTE_CAP=80 -t rllm:cuda .
 
   # Run the container with GPU access (requires NVIDIA Container Toolkit)
-  docker run --gpus all -d -p 8000:8000 --name rllm-cuda rllm:cuda serve --model meta-llama/Llama-3.2-1B-Instruct
+  docker run --gpus all -d -p 8000:8000 --name rllm-cuda rllm:cuda serve meta-llama/Llama-3.2-1B-Instruct
   ```
 
 ### Local model

@@ -452,15 +452,27 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     }
 
     let worker = Worker::new(0, model_config.clone(), worker_device.clone(), BLOCK_SIZE);
+    if worker_device.is_cuda() && !worker.uses_paged_attention() {
+        tracing::warn!(
+            "RLLM_PAGED_ATTENTION=0: using the eager per-request forward; \
+             --kv-cache-dtype and --enable-prefix-caching have no effect"
+        );
+        cache_config.enable_prefix_caching = false;
+    }
     let mut executor = UniProcExecutor::new(worker);
     if let Some(path) = args.int8_calibration_tokens.as_deref() {
         anyhow::ensure!(
             cache_config.cache_dtype == DType::INT8,
-            "--int8-calibration-tokens requires an INT8 KV cache (set --kv-cache-dtype int8 or use INT8 quantization)"
+            "--int8-calibration-tokens requires --kv-cache-dtype int8"
         );
         let tokens = rllm_worker::calibration::load_calibration_tokens(path)?;
         executor.worker_mut().set_int8_calibration_tokens(tokens)?;
         tracing::info!(path = %path.display(), "using custom INT8 KV calibration tokens");
+    } else {
+        anyhow::ensure!(
+            cache_config.cache_dtype != DType::INT8,
+            "--kv-cache-dtype int8 requires --int8-calibration-tokens with representative token IDs"
+        );
     }
     let lora_config = LoraConfig {
         max_loras: args.max_loras,
@@ -500,7 +512,12 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     let quantization = actual_model_config.quantization.as_ref().map(|q| q.kind.to_string());
     let quant_bits = actual_model_config.quantization.as_ref().and_then(|q| q.bits);
     let quant_group_size = actual_model_config.quantization.as_ref().and_then(|q| q.group_size);
-    let kv_cache_dtype = format!("{:?}", cache_config.cache_dtype);
+    // Report what is in use: the eager forward keeps K/V in the model dtype.
+    let kv_cache_dtype = if executor.worker().uses_paged_attention() {
+        format!("{:?}", cache_config.cache_dtype)
+    } else {
+        format!("{:?}", actual_model_config.dtype)
+    };
     let transformer_layer_count = actual_model_config.num_layers;
 
     let mut scheduler =
@@ -596,7 +613,7 @@ fn parse_quantization(
             );
             return Ok(None);
         }
-        "fp8" => QuantizationKind::FP8,
+        "fp8" | "fp8-e4m3" | "fp8_e4m3" => QuantizationKind::FP8,
         "mxfp8" => QuantizationKind::MXFP8,
         "mxfp4" => QuantizationKind::MXFP4,
         "nvfp4" => QuantizationKind::NVFP4,
@@ -692,7 +709,7 @@ fn resolve_cache_dtype(kv_cache_dtype: &str, model_config: &ModelConfig) -> Resu
         "fp8_e5m2" | "fp8-e5m2" | "e5m2" => rllm_core::dtype::DType::FP8E5M2,
         "int8" | "i8" => rllm_core::dtype::DType::INT8,
         _ => {
-            if let Some(ref q) = model_config.quantization {
+            let inferred = if let Some(ref q) = model_config.quantization {
                 // FP8 weight metadata describes the weight representation, not
                 // the KV cache. Never infer an FP8 cache from FP8 weights.
                 if q.kind == rllm_core::config::QuantizationKind::FP8 {
@@ -704,6 +721,12 @@ fn resolve_cache_dtype(kv_cache_dtype: &str, model_config: &ModelConfig) -> Resu
                 }
             } else {
                 model_config.dtype
+            };
+            match inferred {
+                // INT8 needs calibration tokens, so it is never chosen implicitly,
+                // and the paged kernels have no F32 cache.
+                DType::INT8 | DType::F32 => DType::F16,
+                other => other,
             }
         }
     })
@@ -752,6 +775,10 @@ mod tests {
 
     #[test]
     fn parse_unknown_quantization_fails() {
+        for name in ["fp8", "fp8-e4m3", "fp8_e4m3"] {
+            let config = parse_quantization(name, None, None).unwrap().unwrap();
+            assert_eq!(config.kind, rllm_core::config::QuantizationKind::FP8);
+        }
         let err = parse_quantization("made-up-format", None, None).unwrap_err().to_string();
         assert!(err.contains("unsupported quantization format"));
     }
@@ -796,7 +823,7 @@ mod tests {
 
     #[test]
     fn fp8_weight_quantization_does_not_imply_fp8_kv_cache() {
-        let config = ModelConfig {
+        let mut config = ModelConfig {
             model_id: "test".into(),
             architecture: "LlamaForCausalLM".into(),
             vocab_size: 16,
@@ -818,6 +845,11 @@ mod tests {
             tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
         };
         assert_eq!(resolve_cache_dtype("auto", &config).unwrap(), DType::F16);
+
+        // INT8 weights must not silently select an uncalibrated INT8 cache.
+        config.quantization = parse_quantization("int8", Some(8), None).unwrap();
+        assert_eq!(resolve_cache_dtype("auto", &config).unwrap(), DType::F16);
+        assert_eq!(resolve_cache_dtype("int8", &config).unwrap(), DType::INT8);
     }
 }
 

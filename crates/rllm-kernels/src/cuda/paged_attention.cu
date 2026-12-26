@@ -67,6 +67,25 @@ __device__ inline float fp8_to_float(uint8_t val, bool is_e5m2) {
     }
 }
 
+// Sum `value` over the block's first `count` threads. Every thread gets the total.
+__device__ inline float block_sum(float* s_data, int64_t tid, int64_t count, float value) {
+    s_data[tid] = value;
+    __syncthreads();
+    // Halve with rounding up so an odd element is carried, not dropped.
+    while (count > 1) {
+        int64_t half_count = (count + 1) / 2;
+        if (tid + half_count < count) {
+            s_data[tid] += s_data[tid + half_count];
+        }
+        __syncthreads();
+        count = half_count;
+    }
+    float total = s_data[0];
+    // Keep thread 0 from starting the next sum before every warp has read this one.
+    __syncthreads();
+    return total;
+}
+
 extern "C" {
 
 
@@ -142,19 +161,7 @@ __global__ void paged_attention_decode_kernel(
                             * block_size + blk_off;
             float k_val = __half2float(key_cache[k_idx]);
 
-            // Partial QK dot product
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            // Parallel reduction in shared memory
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             // Online softmax update
             float old_max = max_logits;
@@ -318,17 +325,7 @@ __global__ void paged_attention_prefill_kernel(
                             * block_size + blk_off;
             float k_val = __half2float(key_cache[k_idx]);
 
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             float old_max = max_logits;
             max_logits = fmaxf(max_logits, logit);
@@ -468,19 +465,7 @@ __global__ void paged_attention_decode_fp8_kernel(
                             * block_size + blk_off;
             float k_val = fp8_to_float(key_cache[k_idx], is_e5m2 != 0);
 
-            // Partial QK dot product
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            // Parallel reduction in shared memory
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             // Online softmax update
             float old_max = max_logits;
@@ -572,17 +557,7 @@ __global__ void paged_attention_prefill_fp8_kernel(
                             * block_size + blk_off;
             float k_val = fp8_to_float(key_cache[k_idx], is_e5m2 != 0);
 
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             float old_max = max_logits;
             max_logits = fmaxf(max_logits, logit);
@@ -787,17 +762,7 @@ __global__ void paged_attention_decode_i8_kernel(
                             * block_size + blk_off;
             float k_val = (float)key_cache[k_idx] * k_scale;
 
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             float old_max = max_logits;
             max_logits = fmaxf(max_logits, logit);
@@ -884,17 +849,7 @@ __global__ void paged_attention_prefill_i8_kernel(
                             * block_size + blk_off;
             float k_val = (float)key_cache[k_idx] * k_scale;
 
-            s_data[tid] = q_val * k_val;
-            __syncthreads();
-
-            for (int64_t stride = (head_dim + 1) / 2; stride > 0; stride >>= 1) {
-                if (tid < stride && (tid + stride) < head_dim) {
-                    s_data[tid] += s_data[tid + stride];
-                }
-                __syncthreads();
-            }
-
-            float logit = s_data[0] * scale;
+            float logit = block_sum(s_data, tid, head_dim, q_val * k_val) * scale;
 
             float old_max = max_logits;
             max_logits = fmaxf(max_logits, logit);

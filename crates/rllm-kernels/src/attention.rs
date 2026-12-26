@@ -1793,6 +1793,152 @@ mod tests {
         }
 
         #[test]
+        fn f16_attention_matches_cpu_reference_across_warps() {
+            // More than 32 threads per block, and head sizes that are not powers
+            // of two: both the reduction and its barriers must be right.
+            const KV_LEN: usize = 304;
+            const ROWS: usize = 64;
+            const HEADS: usize = 4;
+            const BLOCK: usize = 16;
+            let blocks = KV_LEN / BLOCK;
+            let mut state = 0x9e37_79b9u32;
+            let mut random = |len: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        half::f16::from_f32(state as f32 / u32::MAX as f32 * 4.0 - 2.0).to_bits()
+                    })
+                    .collect()
+            };
+            let value_of = |bits: u16| half::f16::from_bits(bits).to_f32();
+            unsafe fn upload<T>(data: &[T]) -> *mut u8 {
+                let bytes = std::mem::size_of_val(data);
+                unsafe {
+                    let pointer = gpu_alloc(bytes).unwrap();
+                    gpu_memcpy_h2d(pointer, data.as_ptr() as *const u8, bytes).unwrap();
+                    pointer
+                }
+            }
+
+            let mut failures = Vec::new();
+            for dim in [48usize, 64, 80, 128] {
+                let scale = 1.0 / (dim as f32).sqrt();
+                let keys = random(blocks * HEADS * dim * BLOCK);
+                let values = random(blocks * HEADS * dim * BLOCK);
+                let queries = random(ROWS * HEADS * dim);
+                let cache_index = |pos: usize, head: usize, d: usize| {
+                    ((pos / BLOCK * HEADS + head) * dim + d) * BLOCK + pos % BLOCK
+                };
+                let expected = |row: usize, visible: usize| -> Vec<f32> {
+                    let mut out = Vec::with_capacity(HEADS * dim);
+                    for head in 0..HEADS {
+                        let query = &queries[(row * HEADS + head) * dim..][..dim];
+                        let logits: Vec<f32> = (0..visible)
+                            .map(|pos| {
+                                (0..dim)
+                                    .map(|d| {
+                                        value_of(query[d])
+                                            * value_of(keys[cache_index(pos, head, d)])
+                                    })
+                                    .sum::<f32>()
+                                    * scale
+                            })
+                            .collect();
+                        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+                        let total: f32 = weights.iter().sum();
+                        out.extend((0..dim).map(|d| {
+                            (0..visible)
+                                .map(|pos| {
+                                    weights[pos] * value_of(values[cache_index(pos, head, d)])
+                                })
+                                .sum::<f32>()
+                                / total
+                        }));
+                    }
+                    out
+                };
+
+                for prefill in [true, false] {
+                    // Prefill: one sequence whose last ROWS tokens are queries.
+                    // Decode: ROWS sequences sharing the same cache blocks.
+                    let sequences = if prefill { 1 } else { ROWS };
+                    let tables: Vec<i32> = (0..sequences).flat_map(|_| 0..blocks as i32).collect();
+                    let lengths = vec![KV_LEN as i32; sequences];
+                    let mut output = vec![0u16; queries.len()];
+                    unsafe {
+                        let key = upload(&keys);
+                        let value = upload(&values);
+                        let query = upload(&queries);
+                        let table = upload(&tables);
+                        let length = upload(&lengths);
+                        let start = upload(&[0i32, ROWS as i32]);
+                        let out = upload(&output);
+                        if prefill {
+                            paged_attention_prefill_f16_sync(
+                                out as *mut u16,
+                                query as *const u16,
+                                key as *const u16,
+                                value as *const u16,
+                                table as *const i32,
+                                length as *const i32,
+                                start as *const i32,
+                                1,
+                                ROWS as i64,
+                                HEADS as i64,
+                                HEADS as i64,
+                                dim as i64,
+                                BLOCK as i64,
+                                blocks as i64,
+                                scale,
+                            )
+                        } else {
+                            paged_attention_decode_f16_sync(
+                                out as *mut u16,
+                                query as *const u16,
+                                key as *const u16,
+                                value as *const u16,
+                                table as *const i32,
+                                length as *const i32,
+                                ROWS as i64,
+                                HEADS as i64,
+                                HEADS as i64,
+                                dim as i64,
+                                BLOCK as i64,
+                                blocks as i64,
+                                scale,
+                            )
+                        }
+                        .unwrap();
+                        gpu_memcpy_d2h(
+                            output.as_mut_ptr() as *mut u8,
+                            out,
+                            std::mem::size_of_val(output.as_slice()),
+                        )
+                        .unwrap();
+                        for pointer in [key, value, query, table, length, start, out] {
+                            gpu_free(pointer).unwrap();
+                        }
+                    }
+                    let mut worst = 0.0f32;
+                    for (row, actual) in output.chunks(HEADS * dim).enumerate() {
+                        let visible = if prefill { KV_LEN - ROWS + row + 1 } else { KV_LEN };
+                        for (&bits, want) in actual.iter().zip(expected(row, visible)) {
+                            let error = (value_of(bits) - want).abs();
+                            worst = if error.is_nan() { f32::INFINITY } else { worst.max(error) };
+                        }
+                    }
+                    if worst > 5e-3 {
+                        failures.push(format!("head_dim={dim} prefill={prefill} error={worst}"));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        #[test]
         fn decode_i8_matches_cpu_reference() {
             // 1 seq, 1 q head, 1 kv head, head_dim 4, block_size 4, seq_len 2,
             // 1 physical block. Validates the int8 decode kernel against the CPU
@@ -2263,8 +2409,8 @@ mod tests {
                     q_prefill.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
                 let output_ref_0 = paged_attention_fp8_reference(
                     &q_oracle[..head_dim],
-                    &key_fp8,
-                    &value_fp8,
+                    &key_fp8[..head_dim],
+                    &value_fp8[..head_dim],
                     1,
                     head_dim,
                     is_e5m2,

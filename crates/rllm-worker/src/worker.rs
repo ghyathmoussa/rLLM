@@ -136,8 +136,15 @@ impl Worker {
         self.max_lora_rank = Some(max_lora_rank);
         Ok(())
     }
-    pub fn requires_per_request_forward(&self) -> bool {
-        false
+    /// Whether this worker reads and writes the shared paged KV cache. When
+    /// false, each request keeps its own eager Candle KV tensors.
+    pub fn uses_paged_attention(&self) -> bool {
+        // Native DeepSeek MLA has no eager serving path on CUDA.
+        let always_paged = matches!(
+            self.model_config.architecture.as_str(),
+            "DeepseekV2ForCausalLM" | "DeepseekV3ForCausalLM" | "DeepseekR1ForCausalLM"
+        );
+        self.device.is_cuda() && (always_paged || rllm_model::layers::paged_attention_enabled())
     }
     /// Validates and registers a PEFT adapter. Adapter weights are held in a
     /// bounded CPU LRU and copied to a bounded execution-device LRU on demand.
@@ -943,9 +950,6 @@ impl Worker {
     /// batch. Mixing *different* adapters within one batched paged call
     /// needs per-token slot routing (SGMV/BGMV), which is CUDA-kernel work
     /// out of scope for the CPU-reference pass — see docs/multi-lora.md.
-    /// The caller (`uniproc.rs`) currently always passes `None` here since
-    /// this path requires CUDA (`RLLM_PAGED_ATTENTION=1`) to even run; it
-    /// is unreachable in the CPU-only testing this was verified under.
     #[cfg(feature = "candle-backend")]
     pub fn forward_paged_batch(
         &self,
