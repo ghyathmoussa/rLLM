@@ -176,16 +176,16 @@ impl Executor for UniProcExecutor {
         // 3. Model forward pass.
         let vocab_size = self.worker.model_runner().vocab_size();
 
-        // Try CUDA Graph replay first (Phase 2 optimization) for decode-only iterations.
+        // Serving-level CUDA graph capture and executor replay are disabled.
+        // An isolated `cudarc` RAII capture/replay primitive exists in
+        // `rllm-worker` (`CudaGraphInstance` / `CudaGraphCapture`), and paged
+        // attention is implemented on CUDA, but executor replay remains off
+        // until non-default stream initialization, address-stable device
+        // input/metadata/output/LoRA buffers, and NVIDIA parity gates are
+        // wired (see `docs/plans/v1.7.0/PLAN.md`). Decode goes straight to the
+        // eager paged forward below.
         #[cfg(feature = "candle-backend")]
         let mut batched_logits = None;
-
-        // CUDA graph replay path is disabled: graph capture is not yet implemented
-        // (see CudaGraphInstance in rllm-worker), so `replay()` always reports
-        // "not captured" and `input_ids`/`logits` are never populated. Decode goes
-        // straight to the eager forward below. The previous implementation here
-        // also depended on a raw device pointer from a candle tensor and the CUDA
-        // runtime `cudaMemcpy`, neither of which is available in this crate.
 
         // Batched paged forward. Errors must propagate: the per-request forward
         // cannot take over because its KV tensors are empty in paged mode.

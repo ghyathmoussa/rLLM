@@ -34,6 +34,9 @@ pub struct Worker {
     /// Global GPU KV cache for PagedAttention.
     /// Allocated during `initialize_kv_cache()` when CUDA is available.
     gpu_kv_cache: Option<GpuKVCache>,
+    /// Monotonic generation incremented whenever KV cache ownership changes
+    /// (initialized/reallocated or released by sleep).
+    kv_cache_generation: u64,
     /// CUDA graph replay/capture manager.
     pub cuda_graphs: crate::model_runner::CudaGraphCapture,
     /// Loaded LoRA adapters, by adapter id. CPU-held; see
@@ -77,6 +80,7 @@ impl Worker {
             #[cfg(feature = "candle-backend")]
             candle_model: None,
             gpu_kv_cache: None,
+            kv_cache_generation: 0,
             cuda_graphs: crate::model_runner::CudaGraphCapture::new(),
             #[cfg(feature = "candle-backend")]
             lora_adapters: HashMap::new(),
@@ -209,6 +213,7 @@ impl Worker {
         self.lora_adapters.insert(adapter_id.to_string(), std::sync::Arc::new(adapter));
         self.touch_cpu_lora(adapter_id);
         self.trim_cpu_lora_cache();
+        self.invalidate_cuda_graphs("lora_adapter_loaded");
         Ok(())
     }
 
@@ -230,6 +235,9 @@ impl Worker {
         self.lora_gpu_adapters.remove(adapter_id);
         self.lora_cpu_lru.retain(|id| id != adapter_id);
         self.lora_gpu_lru.retain(|id| id != adapter_id);
+        if removed {
+            self.invalidate_cuda_graphs("lora_adapter_unloaded");
+        }
         removed
     }
 
@@ -274,14 +282,60 @@ impl Worker {
         if !self.lora_adapter_paths.contains_key(&adapter_id) {
             anyhow::bail!("LoRA adapter {adapter_id:?} is not loaded");
         }
-        self.request_lora.insert(request_id, adapter_id);
+        let changed =
+            self.request_lora.get(&request_id).map(String::as_str) != Some(adapter_id.as_str());
+        if changed {
+            self.request_lora.insert(request_id, adapter_id);
+            self.invalidate_cuda_graphs("lora_request_slot_changed");
+        }
         Ok(())
     }
 
     /// Removes a request's LoRA adapter assignment, if any (the request
     /// will be served with the base model from then on).
     pub fn clear_request_lora_adapter(&mut self, request_id: &RequestId) {
-        self.request_lora.remove(request_id);
+        if self.request_lora.remove(request_id).is_some() {
+            self.invalidate_cuda_graphs("lora_request_slot_cleared");
+        }
+    }
+
+    /// Whether any sequence in `batch` currently has a LoRA adapter assigned.
+    pub fn batch_has_active_lora(&self, batch: &crate::batch::InputBatch) -> bool {
+        batch.request_ids.iter().any(|rid| self.request_lora.contains_key(rid))
+    }
+
+    /// Monotonic generation incremented when the worker's KV cache is
+    /// initialized, reallocated, or released by sleep.
+    pub fn kv_cache_generation(&self) -> u64 {
+        self.kv_cache_generation
+    }
+
+    /// Conservatively check whether `batch` could be eligible for CUDA decode
+    /// graph replay given current worker state (active LoRA assignments,
+    /// preemption in the last `build_tensors` step, and KV cache generation).
+    ///
+    /// Serving-level CUDA graph replay is not wired yet, so this method never
+    /// returns `Ok(())`: if all pre-checks pass, it returns
+    /// [`crate::model_runner::CudaGraphFallbackReason::ExecutorReplayNotWired`].
+    ///
+    /// Deferred boundary: prefix-cached decode transitions and stream/buffer
+    /// stability checks are not derived here and remain deferred to Slice 2/3.
+    pub fn check_cuda_graph_decode_eligibility(
+        &self,
+        batch: &crate::batch::InputBatch,
+    ) -> std::result::Result<(), crate::model_runner::CudaGraphFallbackReason> {
+        let ctx = crate::model_runner::CudaGraphDecodeContext {
+            has_active_lora: self.batch_has_active_lora(batch),
+            has_preemption: self.model_runner.last_step_had_preemption(),
+            kv_cache_generation: Some(self.kv_cache_generation),
+        };
+        self.cuda_graphs.check_decode_batch_eligibility_with_context(batch, ctx)?;
+        Err(crate::model_runner::CudaGraphFallbackReason::ExecutorReplayNotWired)
+    }
+
+    fn invalidate_cuda_graphs(&mut self, reason: &'static str) {
+        tracing::debug!(worker_id = self.id, reason, "Invalidating CUDA graphs");
+        self.cuda_graphs.clear_all();
     }
 
     #[cfg(feature = "candle-backend")]
@@ -398,6 +452,7 @@ impl Worker {
             self.touch_cpu_lora(adapter_id);
             return Ok(cpu_adapter);
         }
+        let mut evicted_gpu_slot = false;
         while self.lora_gpu_adapters.len() >= self.max_loras {
             let candidate = self.lora_gpu_lru.front().cloned();
             let Some(candidate) = candidate else {
@@ -405,10 +460,20 @@ impl Worker {
             };
             self.lora_gpu_adapters.remove(&candidate);
             self.lora_gpu_lru.retain(|id| id != &candidate);
+            evicted_gpu_slot = true;
         }
-        let adapter = std::sync::Arc::new(cpu_adapter.to_device(&device)?);
+        let adapter = match cpu_adapter.to_device(&device) {
+            Ok(adapter) => std::sync::Arc::new(adapter),
+            Err(err) => {
+                if evicted_gpu_slot {
+                    self.invalidate_cuda_graphs("lora_gpu_slot_evicted");
+                }
+                return Err(err.into());
+            }
+        };
         self.lora_gpu_adapters.insert(adapter_id.to_string(), adapter.clone());
         self.lora_gpu_lru.push_back(adapter_id.to_string());
+        self.invalidate_cuda_graphs("lora_gpu_slot_updated");
         Ok(adapter)
     }
 
@@ -487,6 +552,7 @@ impl Worker {
             self.model_config = loaded.config().clone();
             self.model_runner = ModelRunner::new(self.model_config.clone(), self.block_size);
             self.candle_model = Some(loaded);
+            self.invalidate_cuda_graphs("model_reloaded");
         }
         #[cfg(not(feature = "candle-backend"))]
         {
@@ -764,6 +830,8 @@ impl Worker {
         }
 
         self.cache_config = Some(config.clone());
+        self.kv_cache_generation = self.kv_cache_generation.saturating_add(1);
+        self.invalidate_cuda_graphs("kv_cache_initialized");
         Ok(())
     }
 
@@ -778,12 +846,20 @@ impl Worker {
         crate::calibration::calibrate_kv_cache(self)
     }
 
-    /// Warm up kernels with dummy batches of common sizes and capture CUDA graphs.
+    /// Warm up worker kernels.
+    ///
+    /// Paged attention (`forward_paged_batch` / `PagedAttentionOp`) and the
+    /// isolated `cudarc` capture/replay primitive (`CudaGraphInstance`) exist,
+    /// but serving-level CUDA graph warmup capture and replay remain disabled
+    /// until non-default stream initialization and address-stable device
+    /// buffers are wired (see `docs/plans/v1.7.0/PLAN.md`).
     pub fn warm_up(&mut self) -> Result<()> {
-        // CUDA graph capture is not yet implemented (it depends on the paged
-        // forward kernel path, which is also pending), so warmup does not capture
-        // graphs. Decode runs on the eager forward path.
-        tracing::info!(worker_id = self.id, "Warmup completed (CUDA graph capture disabled)");
+        // Serving-level CUDA graph capture/replay is disabled; decode runs on
+        // the eager paged forward path.
+        tracing::info!(
+            worker_id = self.id,
+            "Warmup completed (serving CUDA graph capture disabled)"
+        );
         Ok(())
     }
 
@@ -833,13 +909,16 @@ impl Worker {
         tracing::info!(worker_id = self.id, level, "Worker sleeping");
         match level {
             0 => {}
-            1 => {
-                self.cache_config = None;
+            1 | 2 => {
+                let released_kv =
+                    self.cache_config.take().is_some() | self.gpu_kv_cache.take().is_some();
                 rllm_metrics::record_gpu_memory_allocated(0);
-            }
-            2 => {
-                self.cache_config = None;
-                rllm_metrics::record_gpu_memory_allocated(0);
+                if released_kv {
+                    self.kv_cache_generation = self.kv_cache_generation.saturating_add(1);
+                    self.invalidate_cuda_graphs("worker_sleep");
+                } else if self.cuda_graphs.num_captured() > 0 {
+                    self.invalidate_cuda_graphs("worker_sleep");
+                }
             }
             _ => {}
         }
@@ -849,6 +928,12 @@ impl Worker {
     /// Wake up from sleep, re-initializing resources as needed.
     pub fn wake_up(&mut self) -> Result<()> {
         tracing::info!(worker_id = self.id, "Worker waking up");
+        // KV cache reallocation occurs in a subsequent `initialize_kv_cache`
+        // call (which invalidates graphs). Only clear here if captured handles
+        // somehow remain so no-op wake_up calls do not unnecessarily invalidate.
+        if self.cuda_graphs.num_captured() > 0 {
+            self.invalidate_cuda_graphs("worker_wake_up");
+        }
         Ok(())
     }
 
@@ -1127,5 +1212,225 @@ mod tests {
         let request_id = rllm_core::ids::RequestId::new();
         let result = worker.set_request_lora_adapter(request_id, "does-not-exist".to_string());
         assert!(result.is_err());
+        assert_eq!(
+            worker.cuda_graphs.invalidation_count(),
+            0,
+            "failed adapter assignment must not invalidate CUDA graphs"
+        );
+    }
+
+    #[test]
+    fn lora_lifecycle_invalidates_graphs_only_on_actual_state_changes() {
+        let mut worker = Worker::new(0, toy_config(), Device::cpu(), 16);
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_adapter(dir.path());
+        let request_id = rllm_core::ids::RequestId::new();
+
+        // Successful load invalidates once.
+        worker.load_lora_adapter("adapter-a", dir.path()).unwrap();
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 1);
+
+        // Duplicate load fails and does not invalidate.
+        assert!(worker.load_lora_adapter("adapter-a", dir.path()).is_err());
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 1);
+
+        // Assigning adapter invalidates once; repeating the same assignment is a no-op.
+        worker.set_request_lora_adapter(request_id, "adapter-a".to_string()).unwrap();
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 2);
+        worker.set_request_lora_adapter(request_id, "adapter-a".to_string()).unwrap();
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 2);
+
+        // Active LoRA triggers conservative fallback in worker eligibility check.
+        let batch = crate::batch::InputBatch {
+            request_ids: vec![request_id],
+            token_ids: vec![1],
+            positions: vec![0],
+            seq_lens: vec![1],
+            block_tables: vec![vec![0]],
+            slot_mappings: vec![0],
+            num_prefill_tokens: 0,
+            num_decode_tokens: 1,
+            num_seqs: 1,
+            max_num_blocks_per_seq: 1,
+            tokens_per_seq: vec![1],
+            is_prefill: vec![false],
+        };
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(crate::model_runner::CudaGraphFallbackReason::ActiveLora)
+        );
+
+        // Unloading an in-use adapter fails and does not invalidate.
+        assert!(!worker.unload_lora_adapter("adapter-a"));
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 2);
+
+        // Clearing assignment invalidates once; clearing again is a no-op.
+        worker.clear_request_lora_adapter(&request_id);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 3);
+        worker.clear_request_lora_adapter(&request_id);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 3);
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(crate::model_runner::CudaGraphFallbackReason::GraphNotCaptured { batch_size: 1 })
+        );
+
+        // Successful unload invalidates once; unloading again is a no-op.
+        assert!(worker.unload_lora_adapter("adapter-a"));
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 4);
+        assert!(!worker.unload_lora_adapter("adapter-a"));
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 4);
+    }
+
+    #[test]
+    fn failed_model_weight_load_does_not_invalidate_cuda_graphs() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let mut config = toy_config();
+        config.model_id = empty_dir.path().to_string_lossy().to_string();
+        let mut worker = Worker::new(0, config, Device::cpu(), 16);
+
+        assert!(worker.load_model_weights().is_err());
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod cuda_graph_lifecycle_tests {
+    use super::*;
+
+    fn test_config() -> ModelConfig {
+        ModelConfig {
+            model_id: "test".into(),
+            architecture: "LlamaForCausalLM".into(),
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_layers: 1,
+            num_attention_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            max_model_len: 32,
+            rope_theta: 10000.0,
+            rope_scaling: None,
+            dtype: rllm_core::dtype::DType::F32,
+            quantization: None,
+            tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
+        }
+    }
+
+    fn test_kv_config(num_blocks: usize) -> KVCacheConfig {
+        KVCacheConfig {
+            num_blocks,
+            spec: KVCacheSpec {
+                block_size: 16,
+                num_layers: 1,
+                num_kv_heads: 1,
+                head_dim: 4,
+                dtype: rllm_core::dtype::DType::F16,
+                sliding_window: None,
+            },
+        }
+    }
+
+    fn decode_batch_for(request_ids: Vec<RequestId>) -> crate::batch::InputBatch {
+        let num_seqs = request_ids.len();
+        crate::batch::InputBatch {
+            request_ids,
+            token_ids: vec![1; num_seqs],
+            positions: vec![0; num_seqs],
+            seq_lens: vec![1; num_seqs],
+            block_tables: vec![vec![0]; num_seqs],
+            slot_mappings: vec![0; num_seqs],
+            num_prefill_tokens: 0,
+            num_decode_tokens: num_seqs,
+            num_seqs,
+            max_num_blocks_per_seq: 1,
+            tokens_per_seq: vec![1; num_seqs],
+            is_prefill: vec![false; num_seqs],
+        }
+    }
+
+    #[test]
+    fn kv_cache_init_reallocation_and_sleep_wake_invalidation() {
+        let mut worker = Worker::new(0, test_config(), Device::cpu(), 16);
+        assert_eq!(worker.kv_cache_generation(), 0);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 0);
+
+        // Seed observable slot metadata to verify clear_all resets it.
+        {
+            let slot = worker.cuda_graphs.get_slot_mut(1).unwrap();
+            slot.capture_duration_ns = 99;
+            slot.captured_kv_generation = Some(0);
+        }
+
+        // Initial KV cache setup invalidates and bumps generation.
+        worker.initialize_kv_cache(&test_kv_config(8)).unwrap();
+        assert_eq!(worker.kv_cache_generation(), 1);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 1);
+        assert_eq!(worker.cuda_graphs.get_slot_mut(1).unwrap().capture_duration_ns, 0);
+        assert_eq!(worker.cuda_graphs.get_slot_mut(1).unwrap().captured_kv_generation, None);
+
+        // Reallocation invalidates and bumps generation again.
+        worker.initialize_kv_cache(&test_kv_config(16)).unwrap();
+        assert_eq!(worker.kv_cache_generation(), 2);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 2);
+
+        // Level 0 and unknown sleep levels are no-ops.
+        worker.sleep(0).unwrap();
+        worker.sleep(99).unwrap();
+        assert_eq!(worker.kv_cache_generation(), 2);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 2);
+        assert!(worker.cache_config().is_some());
+
+        // Level 1 releases KV cache, bumps generation, and invalidates once.
+        worker.sleep(1).unwrap();
+        assert!(worker.cache_config().is_none());
+        assert!(worker.gpu_kv_cache().is_none());
+        assert_eq!(worker.kv_cache_generation(), 3);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 3);
+
+        // Repeated sleep and no-op wake_up do not unnecessarily invalidate.
+        worker.sleep(2).unwrap();
+        worker.wake_up().unwrap();
+        assert_eq!(worker.kv_cache_generation(), 3);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 3);
+
+        // Clearing an absent LoRA assignment is also a no-op.
+        worker.clear_request_lora_adapter(&RequestId::new());
+        assert_eq!(worker.cuda_graphs.invalidation_count(), 3);
+    }
+
+    #[test]
+    fn worker_eligibility_checks_preemption_and_kv_generation_mismatch() {
+        let mut worker = Worker::new(0, test_config(), Device::cpu(), 16);
+        worker.initialize_kv_cache(&test_kv_config(8)).unwrap();
+        let rid = RequestId::new();
+        let batch = decode_batch_for(vec![rid]);
+
+        // Stale KV generation recorded on a slot is rejected explicitly.
+        worker.cuda_graphs.get_slot_mut(1).unwrap().captured_kv_generation = Some(0);
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(crate::model_runner::CudaGraphFallbackReason::KvCacheGenerationChanged {
+                captured_generation: 0,
+                current_generation: 1,
+            })
+        );
+
+        // Matching generation falls back to GraphNotCaptured (never implies replay).
+        worker.cuda_graphs.get_slot_mut(1).unwrap().captured_kv_generation = Some(1);
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(crate::model_runner::CudaGraphFallbackReason::GraphNotCaptured { batch_size: 1 })
+        );
+
+        // Preemption observed by ModelRunner::build_tensors triggers PreemptionInStep.
+        worker.model_runner_mut().add_request(rid, vec![1, 2]);
+        let mut preempt_out = rllm_scheduler::SchedulerOutput::empty();
+        preempt_out.preempted.push(rid);
+        worker.model_runner_mut().build_tensors(&preempt_out).unwrap();
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(crate::model_runner::CudaGraphFallbackReason::PreemptionInStep)
+        );
     }
 }
