@@ -658,6 +658,15 @@ impl Worker {
         }
     }
 
+    /// Install an already-constructed Candle `ModelRunner`.
+    #[cfg(feature = "candle-backend")]
+    pub fn set_candle_model(&mut self, model: CandleModelRunner) {
+        self.model_config = model.config().clone();
+        self.model_runner = ModelRunner::new(self.model_config.clone(), self.block_size);
+        self.candle_model = Some(model);
+        self.invalidate_cuda_graphs("model_reloaded");
+    }
+
     /// Generate the next token using the loaded Candle model, if available.
     ///
     /// This first integration path uses the model crate's greedy generation API

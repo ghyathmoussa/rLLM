@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Which endpoint to benchmark.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeEndpoint {
     ChatCompletions,
     Completions,

@@ -54,6 +54,7 @@ pub(crate) struct ModelRuntime {
     adapter_paths: Arc<std::collections::HashMap<String, String>>,
     pub(crate) engine: Arc<AsyncLLMEngine>,
     pub(crate) tokenizer: Arc<AsyncTokenizerPool>,
+    pub(crate) speculative_decoding: Option<rllm_core::request::SpeculativeDecodingConfig>,
     model_dir: String,
     architecture: String,
     device: String,
@@ -64,6 +65,30 @@ pub(crate) struct ModelRuntime {
     pub(crate) transformer_layer_count: usize,
     pub(crate) quantized_layer_count: usize,
     pub(crate) packed_layer_count: usize,
+}
+
+impl ModelRuntime {
+    /// Apply the server's default speculative decoding configuration when the
+    /// request did not specify one.
+    ///
+    /// Structured-output and multi-choice (`n > 1`) requests are left without
+    /// speculative decoding so `SamplingParams::validate()` does not reject
+    /// structured-output requests and per-choice `n = 1` fan-out cannot enable
+    /// speculative decode on multi-choice requests. Stochastic single-choice
+    /// requests safely fall back to normal decode via
+    /// `SamplingParams::speculative_ngram_config()`.
+    pub(crate) fn apply_default_speculative_decoding(
+        &self,
+        sampling_params: &mut rllm_core::request::SamplingParams,
+    ) {
+        if sampling_params.speculative_decoding.is_none()
+            && sampling_params.structured_outputs.is_none()
+            && sampling_params.beam_search.is_none()
+            && sampling_params.n == 1
+        {
+            sampling_params.speculative_decoding = self.speculative_decoding.clone();
+        }
+    }
 }
 
 /// Application state shared across handlers.
@@ -297,6 +322,7 @@ fn build_cors_layer(origins: &str) -> CorsLayer {
 
 /// Build and run the HTTP server.
 pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    let _ = args.speculative_decoding_config().map_err(anyhow::Error::msg)?;
     let metrics_handle = rllm_metrics::install_recorder();
     rllm_metrics::describe_metrics();
 
@@ -374,6 +400,7 @@ async fn build_runtime(args: &ServeArgs) -> Result<ModelRuntime> {
 
 fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRuntime> {
     tracing::info!(model = %model_ref, "initializing real inference runtime");
+    let speculative_decoding = args.speculative_decoding_config().map_err(anyhow::Error::msg)?;
 
     let model_dir = loader::resolve_model_dir(model_ref)
         .with_context(|| format!("resolving model reference {model_ref}"))?;
@@ -561,6 +588,7 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
         adapter_paths: Arc::new(adapter_paths),
         engine,
         tokenizer,
+        speculative_decoding,
         model_dir: model_dir.to_string_lossy().to_string(),
         architecture,
         device,
@@ -851,6 +879,1291 @@ mod tests {
         assert_eq!(resolve_cache_dtype("auto", &config).unwrap(), DType::F16);
         assert_eq!(resolve_cache_dtype("int8", &config).unwrap(), DType::INT8);
     }
+
+    struct RecordedSubmission {
+        request_id: RequestId,
+        sampling_params: rllm_core::request::SamplingParams,
+        prompt_len: usize,
+    }
+
+    struct ScriptedExecutorState {
+        scripts: std::collections::VecDeque<Vec<u32>>,
+        active: std::collections::HashMap<RequestId, std::collections::VecDeque<u32>>,
+        submissions: Vec<RecordedSubmission>,
+        aborted: Vec<RequestId>,
+        step_delay: Option<Duration>,
+    }
+
+    struct ScriptedExecutor {
+        state: Arc<std::sync::Mutex<ScriptedExecutorState>>,
+    }
+
+    impl ScriptedExecutor {
+        fn new(scripts: Vec<Vec<u32>>) -> (Self, Arc<std::sync::Mutex<ScriptedExecutorState>>) {
+            let state = Arc::new(std::sync::Mutex::new(ScriptedExecutorState {
+                scripts: scripts.into_iter().collect(),
+                active: std::collections::HashMap::new(),
+                submissions: Vec::new(),
+                aborted: Vec::new(),
+                step_delay: None,
+            }));
+            (Self { state: state.clone() }, state)
+        }
+    }
+
+    impl Executor for ScriptedExecutor {
+        fn initialize(
+            &mut self,
+            _kv_cache_configs: &[KVCacheConfig],
+            _gpu_memory_utilization: f32,
+        ) -> Result<usize> {
+            Ok(64)
+        }
+
+        fn determine_available_memory(&self) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn execute_model(
+            &mut self,
+            scheduler_output: &rllm_scheduler::SchedulerOutput,
+        ) -> Result<rllm_executor::executor::ExecutorOutput> {
+            let step_delay = self.state.lock().unwrap().step_delay;
+            if let Some(delay) = step_delay {
+                std::thread::sleep(delay);
+            }
+            let mut state = self.state.lock().unwrap();
+            let mut per_request_outputs = Vec::new();
+            for request_id in scheduler_output
+                .scheduled_new
+                .iter()
+                .chain(scheduler_output.scheduled_cached.iter())
+                .chain(scheduler_output.scheduled_running.iter())
+            {
+                if scheduler_output.continuing_prefill.contains(request_id) {
+                    continue;
+                }
+                let token_id = state
+                    .active
+                    .get_mut(request_id)
+                    .and_then(std::collections::VecDeque::pop_front)
+                    .unwrap_or(0);
+                per_request_outputs.push(rllm_executor::executor::PerRequestOutput {
+                    request_id: *request_id,
+                    token_ids: vec![token_id],
+                    logprobs: vec![None],
+                });
+            }
+            Ok(rllm_executor::executor::ExecutorOutput { per_request_outputs })
+        }
+
+        fn add_request(
+            &mut self,
+            request_id: RequestId,
+            prompt_token_ids: Vec<u32>,
+            sampling_params: rllm_core::request::SamplingParams,
+            _lora_adapter_id: Option<String>,
+        ) -> Result<()> {
+            let mut state = self.state.lock().unwrap();
+            state.submissions.push(RecordedSubmission {
+                request_id,
+                sampling_params,
+                prompt_len: prompt_token_ids.len(),
+            });
+            let script = state.scripts.pop_front().unwrap_or_else(|| vec![0]);
+            state.active.insert(request_id, script.into_iter().collect());
+            Ok(())
+        }
+
+        fn abort_request(&mut self, request_id: &RequestId) {
+            let mut state = self.state.lock().unwrap();
+            state.active.remove(request_id);
+            state.aborted.push(*request_id);
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn test_tokenizer_pool() -> Arc<AsyncTokenizerPool> {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [{
+                "id": 0,
+                "content": "</s>",
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "</s>": 0,
+                    "hello": 1,
+                    "world": 2,
+                    "alpha": 3,
+                    "beta": 4,
+                    "gamma": 5,
+                    "more": 6,
+                    "<think>": 7,
+                    "plan": 8,
+                    "</think>": 9,
+                    "<unk>": 10
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        let path =
+            std::env::temp_dir().join(format!("rllm-n-test-tok-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, json.to_string()).unwrap();
+        let tokenizer = Tokenizer::from_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        Arc::new(AsyncTokenizerPool::new(tokenizer, 2))
+    }
+
+    fn test_state_with_scripts(
+        scripts: Vec<Vec<u32>>,
+        reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
+    ) -> (AppState, Arc<std::sync::Mutex<ScriptedExecutorState>>) {
+        test_state_with_scripts_and_speculative(scripts, reasoning_parser, None)
+    }
+
+    fn test_state_with_scripts_and_speculative(
+        scripts: Vec<Vec<u32>>,
+        reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
+        speculative_decoding: Option<rllm_core::request::SpeculativeDecodingConfig>,
+    ) -> (AppState, Arc<std::sync::Mutex<ScriptedExecutorState>>) {
+        let (executor, exec_state) = ScriptedExecutor::new(scripts);
+        let scheduler_config = SchedulerConfig {
+            max_num_seqs: 16,
+            max_num_batched_tokens: 256,
+            max_num_scheduled_tokens: 256,
+            long_prefill_token_threshold: 2048,
+            enable_chunked_prefill: true,
+            scheduling_policy: SchedulingPolicy::FCFS,
+            stream_interval: 1,
+            async_scheduling: false,
+        };
+        let cache_config = CacheConfig {
+            block_size: BLOCK_SIZE,
+            hash_block_size: BLOCK_SIZE,
+            gpu_memory_utilization: 0.9,
+            cpu_swap_bytes: 0,
+            cache_dtype: DType::F16,
+            num_gpu_blocks: 64,
+            enable_prefix_caching: false,
+            prefix_hash_algorithm: PrefixHashAlgorithm::Sha256Cbor,
+            sliding_window: None,
+        };
+        let scheduler = Scheduler::new(scheduler_config, &cache_config, 64, 256);
+        let core = EngineCore::new(Box::new(executor), scheduler, 0).with_stop_token_ids(vec![0]);
+        let engine = Arc::new(AsyncLLMEngine::new(core));
+        let runtime = ModelRuntime {
+            adapter: None,
+            lora_enabled: false,
+            adapter_paths: Arc::new(std::collections::HashMap::new()),
+            engine,
+            tokenizer: test_tokenizer_pool(),
+            speculative_decoding,
+            model_dir: String::new(),
+            architecture: "TestArch".to_string(),
+            device: "cpu".to_string(),
+            quantization: None,
+            quant_bits: None,
+            quant_group_size: None,
+            kv_cache_dtype: "F16".to_string(),
+            transformer_layer_count: 1,
+            quantized_layer_count: 0,
+            packed_layer_count: 0,
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let state = AppState::with_runtime(
+            "test-model".to_string(),
+            recorder.handle(),
+            runtime,
+            None,
+            "*".to_string(),
+            false,
+            64,
+            30,
+            256,
+            reasoning_parser,
+        );
+        (state, exec_state)
+    }
+
+    fn placeholder_state() -> AppState {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        AppState::new("test-model".to_string(), recorder.handle())
+    }
+
+    async fn post_json(
+        router: &mut Router,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        std::future::poll_fn(|cx| {
+            <Router as tower::Service<axum::http::Request<axum::body::Body>>>::poll_ready(
+                router, cx,
+            )
+        })
+        .await
+        .expect("router ready");
+        <Router as tower::Service<axum::http::Request<axum::body::Body>>>::call(router, req)
+            .await
+            .expect("router response")
+    }
+
+    #[tokio::test]
+    async fn chat_completions_multi_choice_ordering_finish_usage_and_seeds() {
+        // Choice 0: "alpha" + EOS (2 tokens, stop)
+        // Choice 1: "beta gamma more" (3 tokens, length at max_tokens=3)
+        // Choice 2: "gamma" + EOS (2 tokens, stop)
+        let (state, exec_state) =
+            test_state_with_scripts(vec![vec![3, 0], vec![4, 5, 6], vec![5, 0]], None);
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "n": 3,
+                "max_tokens": 3,
+                "temperature": 0.8,
+                "seed": 42
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body.choices.len(), 3);
+        assert_eq!(body.choices[0].index, 0);
+        assert_eq!(body.choices[1].index, 1);
+        assert_eq!(body.choices[2].index, 2);
+        assert_eq!(body.choices[0].message.content.as_deref(), Some("alpha"));
+        assert_eq!(body.choices[1].message.content.as_deref(), Some("beta gamma more"));
+        assert_eq!(body.choices[2].message.content.as_deref(), Some("gamma"));
+        assert_eq!(body.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(body.choices[1].finish_reason.as_deref(), Some("length"));
+        assert_eq!(body.choices[2].finish_reason.as_deref(), Some("stop"));
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 3);
+        let prompt_len = guard.submissions[0].prompt_len as u32;
+        assert!(prompt_len > 0);
+        assert_eq!(body.usage.prompt_tokens, prompt_len);
+        assert_eq!(body.usage.completion_tokens, 7);
+        assert_eq!(body.usage.total_tokens, prompt_len + 7);
+
+        let unique_ids: std::collections::HashSet<RequestId> =
+            guard.submissions.iter().map(|s| s.request_id).collect();
+        assert_eq!(unique_ids.len(), 3);
+        assert!(guard.submissions.iter().all(|s| s.sampling_params.n == 1));
+        let seeds: Vec<Option<u64>> =
+            guard.submissions.iter().map(|s| s.sampling_params.seed).collect();
+        assert_eq!(seeds, vec![Some(42), Some(43), Some(44)]);
+    }
+
+    #[tokio::test]
+    async fn completions_multi_choice_ordering_finish_usage_and_seeds() {
+        let (state, exec_state) =
+            test_state_with_scripts(vec![vec![3, 0], vec![4, 5, 6], vec![5, 0]], None);
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello world",
+                "n": 3,
+                "max_tokens": 3,
+                "temperature": 0.7,
+                "seed": 100
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body.choices.len(), 3);
+        assert_eq!(body.choices[0].index, 0);
+        assert_eq!(body.choices[1].index, 1);
+        assert_eq!(body.choices[2].index, 2);
+        assert_eq!(body.choices[0].text, "alpha");
+        assert_eq!(body.choices[1].text, "beta gamma more");
+        assert_eq!(body.choices[2].text, "gamma");
+        assert_eq!(body.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(body.choices[1].finish_reason.as_deref(), Some("length"));
+        assert_eq!(body.choices[2].finish_reason.as_deref(), Some("stop"));
+
+        assert_eq!(body.usage.prompt_tokens, 2);
+        assert_eq!(body.usage.completion_tokens, 7);
+        assert_eq!(body.usage.total_tokens, 9);
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 3);
+        assert!(guard.submissions.iter().all(|s| s.sampling_params.n == 1));
+        let seeds: Vec<Option<u64>> =
+            guard.submissions.iter().map(|s| s.sampling_params.seed).collect();
+        assert_eq!(seeds, vec![Some(100), Some(101), Some(102)]);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_streaming_multi_choice_emits_indexed_finish_and_final_usage() {
+        let (state, exec_state) =
+            test_state_with_scripts(vec![vec![3, 0], vec![4, 5, 6], vec![5, 0]], None);
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "n": 3,
+                "max_tokens": 3,
+                "temperature": 0.8,
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let sse = String::from_utf8(bytes.to_vec()).unwrap();
+        let events: Vec<&str> =
+            sse.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(events.last().copied(), Some("[DONE]"));
+
+        let chunks: Vec<ChatCompletionChunk> = events[..events.len() - 1]
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+
+        let mut role_indices = Vec::new();
+        let mut content_by_index: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut finish_by_index: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut usage_chunks = Vec::new();
+
+        for chunk in &chunks {
+            if let Some(usage) = &chunk.usage {
+                assert!(chunk.choices.is_empty());
+                usage_chunks.push(usage.clone());
+            }
+            for choice in &chunk.choices {
+                if choice.delta.role.is_some() {
+                    role_indices.push(choice.index);
+                }
+                if let Some(content) = &choice.delta.content {
+                    content_by_index.entry(choice.index).or_default().push_str(content);
+                }
+                if let Some(reason) = &choice.finish_reason {
+                    finish_by_index.insert(choice.index, reason.clone());
+                }
+            }
+        }
+
+        assert_eq!(role_indices, vec![0, 1, 2]);
+        assert_eq!(content_by_index.get(&0).map(String::as_str), Some("alpha"));
+        assert_eq!(content_by_index.get(&1).map(String::as_str), Some("beta gamma more"));
+        assert_eq!(content_by_index.get(&2).map(String::as_str), Some("gamma"));
+        assert_eq!(finish_by_index.get(&0).map(String::as_str), Some("stop"));
+        assert_eq!(finish_by_index.get(&1).map(String::as_str), Some("length"));
+        assert_eq!(finish_by_index.get(&2).map(String::as_str), Some("stop"));
+
+        assert_eq!(usage_chunks.len(), 1);
+        let prompt_len = exec_state.lock().unwrap().submissions[0].prompt_len as u32;
+        assert_eq!(usage_chunks[0].prompt_tokens, prompt_len);
+        assert_eq!(usage_chunks[0].completion_tokens, 7);
+        assert_eq!(usage_chunks[0].total_tokens, prompt_len + 7);
+        // Final chunk before [DONE] must be the usage chunk.
+        assert!(chunks.last().unwrap().usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn chat_completions_multi_choice_parses_reasoning_per_choice() {
+        let parser: Arc<dyn crate::reasoning::ReasoningParser> =
+            Arc::from(crate::reasoning::parser_by_name("deepseek_r1").unwrap());
+        let (state, _) =
+            test_state_with_scripts(vec![vec![7, 8, 9, 3, 0], vec![4, 0]], Some(parser));
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "n": 2,
+                "max_tokens": 8,
+                "temperature": 0.7
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body.choices.len(), 2);
+        assert_eq!(body.choices[0].message.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(body.choices[0].message.content.as_deref(), Some("alpha"));
+        assert_eq!(body.choices[1].message.reasoning_content, None);
+        assert_eq!(body.choices[1].message.content.as_deref(), Some("beta"));
+    }
+
+    #[tokio::test]
+    async fn placeholders_match_requested_n_cardinality() {
+        let mut router = build_router(placeholder_state());
+
+        let chat_resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 3
+            }),
+        )
+        .await;
+        assert_eq!(chat_resp.status(), axum::http::StatusCode::OK);
+        let chat_bytes = axum::body::to_bytes(chat_resp.into_body(), usize::MAX).await.unwrap();
+        let chat: ChatCompletionResponse = serde_json::from_slice(&chat_bytes).unwrap();
+        let chat_indices: Vec<u32> = chat.choices.iter().map(|c| c.index).collect();
+        assert_eq!(chat_indices, vec![0, 1, 2]);
+
+        let stream_resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 3,
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+        )
+        .await;
+        assert_eq!(stream_resp.status(), axum::http::StatusCode::OK);
+        let stream_bytes = axum::body::to_bytes(stream_resp.into_body(), usize::MAX).await.unwrap();
+        let sse = String::from_utf8(stream_bytes.to_vec()).unwrap();
+        let events: Vec<&str> =
+            sse.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(events.len(), 5); // 3 indexed choice chunks + 1 usage chunk + [DONE]
+        assert_eq!(events[4], "[DONE]");
+        let usage_chunk: ChatCompletionChunk = serde_json::from_str(events[3]).unwrap();
+        assert!(usage_chunk.choices.is_empty());
+        assert!(usage_chunk.usage.is_some());
+
+        let cmpl_resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "n": 3
+            }),
+        )
+        .await;
+        assert_eq!(cmpl_resp.status(), axum::http::StatusCode::OK);
+        let cmpl_bytes = axum::body::to_bytes(cmpl_resp.into_body(), usize::MAX).await.unwrap();
+        let cmpl: CompletionResponse = serde_json::from_slice(&cmpl_bytes).unwrap();
+        let cmpl_indices: Vec<u32> = cmpl.choices.iter().map(|c| c.index).collect();
+        assert_eq!(cmpl_indices, vec![0, 1, 2]);
+
+        let cmpl_stream_resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": ["hi", "there"],
+                "n": 2,
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+        )
+        .await;
+        assert_eq!(cmpl_stream_resp.status(), axum::http::StatusCode::OK);
+        let cmpl_stream_bytes =
+            axum::body::to_bytes(cmpl_stream_resp.into_body(), usize::MAX).await.unwrap();
+        let cmpl_sse = String::from_utf8(cmpl_stream_bytes.to_vec()).unwrap();
+        let cmpl_events: Vec<&str> =
+            cmpl_sse.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(cmpl_events.len(), 6); // 4 indexed choice chunks + 1 usage chunk + [DONE]
+        assert_eq!(cmpl_events[5], "[DONE]");
+        let cmpl_usage_chunk: CompletionChunk = serde_json::from_str(cmpl_events[4]).unwrap();
+        assert_eq!(cmpl_usage_chunk.object, "text_completion");
+        assert!(cmpl_usage_chunk.choices.is_empty());
+        assert!(cmpl_usage_chunk.usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn completions_multi_prompt_cardinality_ordering_usage_and_seeds() {
+        // Prompt 0 ("hello world", 2 tokens):
+        //   choice 0 -> "alpha" + EOS (2 tokens, stop)
+        //   choice 1 -> "beta gamma more" (3 tokens, length)
+        // Prompt 1 ("alpha", 1 token):
+        //   choice 2 -> "gamma" + EOS (2 tokens, stop)
+        //   choice 3 -> "more alpha beta" (3 tokens, length)
+        let (state, exec_state) = test_state_with_scripts(
+            vec![vec![3, 0], vec![4, 5, 6], vec![5, 0], vec![6, 3, 4]],
+            None,
+        );
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": ["hello world", "alpha"],
+                "n": 2,
+                "max_tokens": 3,
+                "temperature": 0.8,
+                "seed": 200
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body.choices.len(), 4);
+        let indices: Vec<u32> = body.choices.iter().map(|c| c.index).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+        assert_eq!(body.choices[0].text, "alpha");
+        assert_eq!(body.choices[1].text, "beta gamma more");
+        assert_eq!(body.choices[2].text, "gamma");
+        assert_eq!(body.choices[3].text, "more alpha beta");
+        assert_eq!(body.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(body.choices[1].finish_reason.as_deref(), Some("length"));
+        assert_eq!(body.choices[2].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(body.choices[3].finish_reason.as_deref(), Some("length"));
+
+        // Prompt tokens counted once per prompt (2 + 1 = 3); completion tokens summed across all 4 choices.
+        assert_eq!(body.usage.prompt_tokens, 3);
+        assert_eq!(body.usage.completion_tokens, 10);
+        assert_eq!(body.usage.total_tokens, 13);
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 4);
+        let prompt_lens: Vec<usize> = guard.submissions.iter().map(|s| s.prompt_len).collect();
+        assert_eq!(prompt_lens, vec![2, 2, 1, 1]);
+        let seeds: Vec<Option<u64>> =
+            guard.submissions.iter().map(|s| s.sampling_params.seed).collect();
+        assert_eq!(seeds, vec![Some(200), Some(201), Some(202), Some(203)]);
+    }
+
+    #[tokio::test]
+    async fn completions_streaming_multi_choice_finish_reasons_stop_and_usage() {
+        // Choice 0: "alpha" + EOS (2 tokens, stop)
+        // Choice 1: "alpha beta gamma" -> hits stop string "beta" on token 4 (2 tokens, stop, early abort)
+        // Choice 2: "gamma more alpha" (3 tokens, length at max_tokens=3)
+        let (state, exec_state) =
+            test_state_with_scripts(vec![vec![3, 0], vec![3, 4, 5], vec![5, 6, 3]], None);
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello world",
+                "n": 3,
+                "max_tokens": 3,
+                "temperature": 0.8,
+                "stop": ["beta"],
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let content_type =
+            resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(content_type.contains("text/event-stream"));
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let sse = String::from_utf8(bytes.to_vec()).unwrap();
+        let events: Vec<&str> =
+            sse.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(events.last().copied(), Some("[DONE]"));
+        assert_eq!(events.iter().filter(|&&e| e == "[DONE]").count(), 1);
+
+        let chunks: Vec<CompletionChunk> = events[..events.len() - 1]
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+
+        let mut text_by_index: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut finish_by_index: std::collections::HashMap<u32, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut usage_chunks = Vec::new();
+
+        for chunk in &chunks {
+            assert_eq!(chunk.object, "text_completion");
+            if let Some(usage) = &chunk.usage {
+                assert!(chunk.choices.is_empty());
+                usage_chunks.push(usage.clone());
+            }
+            for choice in &chunk.choices {
+                text_by_index.entry(choice.index).or_default().push_str(&choice.text);
+                if let Some(reason) = &choice.finish_reason {
+                    finish_by_index.entry(choice.index).or_default().push(reason.clone());
+                }
+            }
+        }
+
+        assert_eq!(text_by_index.get(&0).map(String::as_str), Some("alpha"));
+        assert_eq!(text_by_index.get(&1).map(String::as_str), Some("alpha "));
+        assert_eq!(text_by_index.get(&2).map(String::as_str), Some("gamma more alpha"));
+
+        // Each choice emits exactly one finish_reason.
+        assert_eq!(finish_by_index.get(&0).map(Vec::as_slice), Some(&["stop".to_string()][..]));
+        assert_eq!(finish_by_index.get(&1).map(Vec::as_slice), Some(&["stop".to_string()][..]));
+        assert_eq!(finish_by_index.get(&2).map(Vec::as_slice), Some(&["length".to_string()][..]));
+
+        assert_eq!(usage_chunks.len(), 1);
+        assert!(chunks.last().unwrap().usage.is_some());
+        assert_eq!(usage_chunks[0].prompt_tokens, 2);
+        assert_eq!(usage_chunks[0].completion_tokens, 7);
+        assert_eq!(usage_chunks[0].total_tokens, 9);
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn completions_streaming_multi_prompt_and_omits_usage_when_disabled() {
+        let (state, exec_state) =
+            test_state_with_scripts(vec![vec![3, 0], vec![4, 0], vec![5, 0], vec![6, 0]], None);
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": ["hello world", "alpha"],
+                "n": 2,
+                "max_tokens": 3,
+                "temperature": 0.8,
+                "seed": 300,
+                "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let sse = String::from_utf8(bytes.to_vec()).unwrap();
+        let events: Vec<&str> =
+            sse.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(events.last().copied(), Some("[DONE]"));
+
+        let chunks: Vec<CompletionChunk> = events[..events.len() - 1]
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert!(chunks.iter().all(|c| c.usage.is_none()));
+
+        let mut text_by_index: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        for chunk in &chunks {
+            for choice in &chunk.choices {
+                text_by_index.entry(choice.index).or_default().push_str(&choice.text);
+            }
+        }
+        assert_eq!(text_by_index.get(&0).map(String::as_str), Some("alpha"));
+        assert_eq!(text_by_index.get(&1).map(String::as_str), Some("beta"));
+        assert_eq!(text_by_index.get(&2).map(String::as_str), Some("gamma"));
+        assert_eq!(text_by_index.get(&3).map(String::as_str), Some("more"));
+
+        let guard = exec_state.lock().unwrap();
+        let seeds: Vec<Option<u64>> =
+            guard.submissions.iter().map(|s| s.sampling_params.seed).collect();
+        assert_eq!(seeds, vec![Some(300), Some(301), Some(302), Some(303)]);
+    }
+
+    #[tokio::test]
+    async fn completions_streaming_client_disconnect_aborts_outstanding_requests() {
+        use tokio_stream::StreamExt;
+
+        let (state, exec_state) = test_state_with_scripts(vec![vec![3; 200], vec![4; 200]], None);
+        exec_state.lock().unwrap().step_delay = Some(Duration::from_millis(10));
+        let mut router = build_router(state);
+
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello world",
+                "n": 2,
+                "max_tokens": 200,
+                "temperature": 0.8,
+                "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let mut stream = resp.into_body().into_data_stream();
+        let first_frame = stream.next().await;
+        assert!(first_frame.is_some());
+        drop(stream);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (submitted_count, all_aborted) = {
+                let guard = exec_state.lock().unwrap();
+                let all_aborted = guard.submissions.len() == 2
+                    && guard.submissions.iter().all(|s| guard.aborted.contains(&s.request_id));
+                (guard.submissions.len(), all_aborted)
+            };
+            if all_aborted {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for engine requests to abort (submitted={submitted_count})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_multi_choice_combinations_with_http_400() {
+        let mut router = build_router(placeholder_state());
+
+        let invalid_chat_bodies = [
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 0
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": MAX_COMPLETION_CHOICES + 1
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+                "n": 2
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"},
+                "n": 2
+            }),
+        ];
+        for body in invalid_chat_bodies {
+            let resp = post_json(&mut router, "/v1/chat/completions", body).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+
+        let invalid_completion_bodies = [
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "n": 0
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "n": MAX_COMPLETION_CHOICES + 1
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "temperature": 0.0,
+                "n": 2
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": [],
+                "n": 1
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": ["first", "second"],
+                "temperature": 0.8,
+                "n": MAX_COMPLETION_CHOICES / 2 + 1
+            }),
+        ];
+        for body in invalid_completion_bodies {
+            let resp = post_json(&mut router, "/v1/completions", body).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn speculative_ngram_propagates_to_http_chat_completions_and_anthropic_paths() {
+        let expected = rllm_core::request::SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: 4,
+            min_ngram: 2,
+            max_ngram: 5,
+        };
+        let (state, exec_state) = test_state_with_scripts_and_speculative(
+            vec![vec![3, 0], vec![4, 0], vec![5, 0], vec![3, 0], vec![4, 0]],
+            None,
+            Some(expected.clone()),
+        );
+        let mut router = build_router(state);
+
+        // 1. HTTP OpenAI chat non-stream
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "temperature": 0.0,
+                "max_tokens": 4
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        // 2. HTTP OpenAI chat stream
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "temperature": 0.0,
+                "max_tokens": 4,
+                "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        // 3. HTTP OpenAI text completions
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello world",
+                "temperature": 0.0,
+                "max_tokens": 4
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        // 4. HTTP Anthropic messages non-stream
+        let resp = post_json(
+            &mut router,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "test-model",
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "messages": [{"role": "user", "content": "hello world"}]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        // 5. HTTP Anthropic messages stream
+        let resp = post_json(
+            &mut router,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "test-model",
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hello world"}]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 5);
+        for submission in &guard.submissions {
+            assert_eq!(submission.sampling_params.speculative_decoding.as_ref(), Some(&expected));
+            assert_eq!(submission.sampling_params.speculative_ngram_config(), Some(&expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn speculative_ngram_safely_gates_stochastic_multi_choice_and_disabled_requests() {
+        let configured = rllm_core::request::SpeculativeDecodingConfig::default();
+        let (state, exec_state) = test_state_with_scripts_and_speculative(
+            vec![vec![3, 0], vec![4, 0], vec![5, 0]],
+            None,
+            Some(configured.clone()),
+        );
+        let mut router = build_router(state);
+
+        // Stochastic single-choice request gets config attached but gated off by speculative_ngram_config.
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "temperature": 0.8,
+                "max_tokens": 4
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        // Multi-choice (n > 1) request safely uses normal decode.
+        let resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "temperature": 0.8,
+                "n": 2,
+                "max_tokens": 4
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 3);
+        assert_eq!(guard.submissions[0].sampling_params.speculative_decoding, Some(configured));
+        assert!(guard.submissions[0].sampling_params.speculative_ngram_config().is_none());
+        assert!(guard.submissions[1].sampling_params.speculative_ngram_config().is_none());
+        assert!(guard.submissions[2].sampling_params.speculative_ngram_config().is_none());
+        drop(guard);
+
+        // When disabled on the runtime, greedy requests leave speculative_decoding as None.
+        let (disabled_state, disabled_exec_state) =
+            test_state_with_scripts_and_speculative(vec![vec![3, 0]], None, None);
+        let mut disabled_router = build_router(disabled_state);
+        let resp = post_json(
+            &mut disabled_router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello",
+                "temperature": 0.0,
+                "max_tokens": 4
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+
+        let disabled_guard = disabled_exec_state.lock().unwrap();
+        assert_eq!(disabled_guard.submissions.len(), 1);
+        assert!(disabled_guard.submissions[0].sampling_params.speculative_decoding.is_none());
+        assert!(disabled_guard.submissions[0].sampling_params.speculative_ngram_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn speculative_ngram_propagates_to_grpc_chat_and_completion_paths() {
+        use tokio_stream::StreamExt;
+
+        use crate::grpc::pb::{self, inference_service_server::InferenceService};
+
+        let expected = rllm_core::request::SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: 5,
+            min_ngram: 2,
+            max_ngram: 6,
+        };
+        let (state, exec_state) = test_state_with_scripts_and_speculative(
+            vec![vec![3, 0], vec![4, 0], vec![5, 0], vec![3, 0]],
+            None,
+            Some(expected.clone()),
+        );
+        let service = grpc::GrpcInferenceService::new(state);
+
+        let chat_req = || pb::ChatCompletionRequest {
+            model: "test-model".to_string(),
+            messages: vec![pb::ChatMessage {
+                role: "user".to_string(),
+                content: Some("hello world".to_string()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }],
+            temperature: Some(0.0),
+            top_p: None,
+            max_tokens: Some(4),
+            stop: vec![],
+            n: None,
+            logprobs: None,
+            top_logprobs: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            seed: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+            structured_outputs_json: None,
+            response_format_json: None,
+            chat_template_kwargs_json: None,
+        };
+        let cmpl_req = || pb::CompletionRequest {
+            model: "test-model".to_string(),
+            prompt: "hello world".to_string(),
+            temperature: Some(0.0),
+            top_p: None,
+            max_tokens: Some(4),
+            stop: vec![],
+            n: None,
+            logprobs: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            seed: None,
+            structured_outputs_json: None,
+            response_format_json: None,
+        };
+
+        // 1. gRPC chat non-stream
+        service.chat_completion(tonic::Request::new(chat_req())).await.unwrap();
+
+        // 2. gRPC chat stream
+        let mut chat_stream = service
+            .stream_chat_completion(tonic::Request::new(chat_req()))
+            .await
+            .unwrap()
+            .into_inner();
+        while let Some(chunk) = chat_stream.next().await {
+            chunk.unwrap();
+        }
+
+        // 3. gRPC text completion non-stream
+        service.completion(tonic::Request::new(cmpl_req())).await.unwrap();
+
+        // 4. gRPC text completion stream
+        let mut cmpl_stream =
+            service.stream_completion(tonic::Request::new(cmpl_req())).await.unwrap().into_inner();
+        while let Some(chunk) = cmpl_stream.next().await {
+            chunk.unwrap();
+        }
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 4);
+        for submission in &guard.submissions {
+            assert_eq!(submission.sampling_params.speculative_decoding.as_ref(), Some(&expected));
+            assert_eq!(submission.sampling_params.speculative_ngram_config(), Some(&expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn beam_search_http_chat_and_completions_cardinality_finish_and_speculative_gating() {
+        let default_spec = rllm_core::request::SpeculativeDecodingConfig::default();
+        // Request 1 (chat): "alpha" + EOS -> stop
+        // Request 2 (completions): "beta gamma" (2 tokens, max_tokens=2) -> length
+        let (state, exec_state) = test_state_with_scripts_and_speculative(
+            vec![vec![3, 0], vec![4, 5]],
+            None,
+            Some(default_spec),
+        );
+        let mut router = build_router(state);
+
+        let chat_resp = post_json(
+            &mut router,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "beam_width": 3,
+                "length_penalty": 1.2,
+                "early_stopping": true
+            }),
+        )
+        .await;
+        assert_eq!(chat_resp.status(), axum::http::StatusCode::OK);
+        let chat_bytes = axum::body::to_bytes(chat_resp.into_body(), usize::MAX).await.unwrap();
+        let chat: ChatCompletionResponse = serde_json::from_slice(&chat_bytes).unwrap();
+        assert_eq!(chat.choices.len(), 1);
+        assert_eq!(chat.choices[0].index, 0);
+        assert_eq!(chat.choices[0].message.content.as_deref(), Some("alpha"));
+        assert_eq!(chat.choices[0].finish_reason.as_deref(), Some("stop"));
+
+        let cmpl_resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello world",
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "beam_width": 2
+            }),
+        )
+        .await;
+        assert_eq!(cmpl_resp.status(), axum::http::StatusCode::OK);
+        let cmpl_bytes = axum::body::to_bytes(cmpl_resp.into_body(), usize::MAX).await.unwrap();
+        let cmpl: CompletionResponse = serde_json::from_slice(&cmpl_bytes).unwrap();
+        assert_eq!(cmpl.choices.len(), 1);
+        assert_eq!(cmpl.choices[0].index, 0);
+        assert_eq!(cmpl.choices[0].text, "beta gamma");
+        assert_eq!(cmpl.choices[0].finish_reason.as_deref(), Some("length"));
+
+        let guard = exec_state.lock().unwrap();
+        assert_eq!(guard.submissions.len(), 2);
+        assert_eq!(
+            guard.submissions[0].sampling_params.beam_search,
+            Some(rllm_core::request::BeamSearchParams {
+                beam_width: 3,
+                length_penalty: 1.2,
+                early_stopping: true,
+            })
+        );
+        assert!(guard.submissions[0].sampling_params.speculative_decoding.is_none());
+        assert_eq!(
+            guard.submissions[1].sampling_params.beam_search,
+            Some(rllm_core::request::BeamSearchParams {
+                beam_width: 2,
+                length_penalty: 1.0,
+                early_stopping: false,
+            })
+        );
+        assert!(guard.submissions[1].sampling_params.speculative_decoding.is_none());
+    }
+
+    #[tokio::test]
+    async fn beam_search_http_rejects_unsupported_and_invalid_modes_with_400() {
+        let mut router = build_router(placeholder_state());
+
+        let invalid_chat_bodies = [
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 1
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 9
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 2,
+                "n": 2
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 2,
+                "stop": ["END"]
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 2,
+                "response_format": {"type": "json_object"}
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 2,
+                "stream": true
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "beam_width": 2,
+                "max_tokens": 0
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "length_penalty": 1.5
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "early_stopping": true
+            }),
+        ];
+        for body in invalid_chat_bodies {
+            let resp = post_json(&mut router, "/v1/chat/completions", body).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+
+        let invalid_completion_bodies = [
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "beam_width": 0
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "beam_width": 9
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "beam_width": 2,
+                "n": 2
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "beam_width": 2,
+                "stop": ["END"]
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "beam_width": 2,
+                "stream": true
+            }),
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "length_penalty": 1.5
+            }),
+        ];
+        for body in invalid_completion_bodies {
+            let resp = post_json(&mut router, "/v1/completions", body).await;
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
 }
 
 fn scheduler_config(args: &ServeArgs) -> SchedulerConfig {
@@ -1030,6 +2343,19 @@ async fn chat_completions_handler(
             started,
         );
     }
+    if let Err(error) = validate_beam_search_request(
+        req.beam_width,
+        req.length_penalty,
+        req.early_stopping,
+        req.stream,
+    ) {
+        return typed_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            &error,
+            "invalid_request_error",
+            started,
+        );
+    }
 
     let request_sampling_params = chat_request_to_sampling_params(&req);
     if let Err(error) = validate_request_sampling_params(&request_sampling_params) {
@@ -1060,6 +2386,9 @@ async fn chat_completions_handler(
     }
 
     let is_stream = req.stream.unwrap_or(false);
+    let include_stream_usage =
+        req.stream_options.as_ref().is_some_and(|options| options.include_usage);
+    let n = request_sampling_params.n;
     let model = req.model.clone();
     let Some(runtime) = (match state.resolve_model(&req.model) {
         Ok(rt) => rt,
@@ -1073,9 +2402,9 @@ async fn chat_completions_handler(
         }
     }) else {
         if is_stream {
-            return placeholder_chat_stream_response(model, started);
+            return placeholder_chat_stream_response(model, n, include_stream_usage, started);
         }
-        return placeholder_chat_response(&state.model_name, started);
+        return placeholder_chat_response(&state.model_name, n, started);
     };
 
     let messages = match messages_for_chat_template(&req) {
@@ -1144,16 +2473,8 @@ async fn chat_completions_handler(
             );
         }
     };
-    let sampling_params = chat_request_to_sampling_params(&req);
-    if let Err(e) = sampling_params.validate() {
-        return typed_error_response(
-            axum::http::StatusCode::BAD_REQUEST,
-            &format!("invalid sampling params: {e}"),
-            "invalid_request_error",
-            started,
-        );
-    }
-
+    let mut sampling_params = request_sampling_params;
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
     let response_tools =
         if matches!(req.tool_choice.as_ref(), Some(ToolChoice::Mode(ToolChoiceMode::None))) {
             None
@@ -1161,75 +2482,142 @@ async fn chat_completions_handler(
             req.tools.clone()
         };
     let response_tool_choice = req.tool_choice.clone();
-    let include_stream_usage =
-        req.stream_options.as_ref().is_some_and(|options| options.include_usage);
     let reasoning_parser = state.reasoning_parser().cloned();
+    let request_timeout = Duration::from_secs(state.request_timeout_secs);
 
     if is_stream {
-        let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
-        let inference_req = InferenceRequest {
-            request_id: RequestId::new(),
-            prompt: Some(prompt.clone()),
-            token_ids: Some(token_ids),
-            messages: None,
-            sampling_params,
-            arrival_time: std::time::Instant::now(),
-            priority: 0,
-            stream: true,
-            cache_salt: None,
-            lora_adapter_id: runtime.adapter.clone(),
-        };
-        let request_id = inference_req.request_id;
-        let mut receiver = match runtime.engine.add_request_stream(inference_req) {
-            Ok(rx) => rx,
-            Err(e) => {
-                return typed_error_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("failed to submit stream request: {e}"),
-                    "internal_error",
-                    started,
-                );
-            }
-        };
+        let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
+        let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), n as usize);
+        let mut choice_states = Vec::with_capacity(n as usize);
+        let mut receivers = Vec::with_capacity(n as usize);
+
+        for choice_index in 0..n {
+            let choice_params = choice_sampling_params(&sampling_params, choice_index);
+            let request_id = RequestId::new();
+            let stops = choice_params.stop.clone();
+            let inference_req = InferenceRequest {
+                request_id,
+                prompt: Some(prompt.clone()),
+                token_ids: Some(token_ids.clone()),
+                messages: None,
+                sampling_params: choice_params,
+                arrival_time: std::time::Instant::now(),
+                priority: 0,
+                stream: true,
+                cache_salt: None,
+                lora_adapter_id: runtime.adapter.clone(),
+            };
+            let receiver = match runtime.engine.add_request_stream(inference_req) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    return typed_error_response(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("failed to submit stream request: {e}"),
+                        "internal_error",
+                        started,
+                    );
+                }
+            };
+            abort_guard.push(request_id);
+            receivers.push(receiver);
+            choice_states.push(ChatChoiceStreamState {
+                request_id,
+                decoder: crate::server::StreamText::new(stops),
+                tool_text: String::new(),
+                arguments: crate::tool_parser::ArgumentStream::default(),
+                reasoning_state: reasoning_parser.as_ref().map(|p| p.new_stream_state()),
+                reasoning_text_so_far: String::new(),
+                finished: false,
+                completion_tokens: 0,
+            });
+        }
+
+        let (merged_tx, mut merged_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            usize,
+            Option<rllm_core::output::RequestOutput>,
+        )>();
+        let mut forwarders = tokio::task::JoinSet::new();
+        for (choice_index, mut rx) in receivers.into_iter().enumerate() {
+            let tx = merged_tx.clone();
+            forwarders.spawn(async move {
+                while let Some(output) = rx.recv().await {
+                    if tx.send((choice_index, Some(output))).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send((choice_index, None));
+            });
+        }
+        drop(merged_tx);
 
         let sse_stream = async_stream::stream! {
+            let _forwarders = forwarders;
+            let mut abort_guard = abort_guard;
+            let mut choice_states = choice_states;
             let id = generate_completion_id("chatcmpl");
             let created = now_timestamp();
-            let role_chunk = ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: ChunkDelta {
-                        role: Some("assistant".into()),
-                        content: None,
-                        reasoning_content: None,
-                        tool_calls: None,
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-                generation_time: None,
-            };
-            yield Ok::<_, std::convert::Infallible>(Event::default().data(serialize_sse(&role_chunk)));
+
+            for choice_index in 0..n {
+                let role_chunk = ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: choice_index,
+                        delta: ChunkDelta {
+                            role: Some("assistant".into()),
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                    generation_time: None,
+                };
+                yield Ok::<_, std::convert::Infallible>(
+                    Event::default().data(serialize_sse(&role_chunk))
+                );
+            }
 
             let elapsed_start = std::time::Instant::now();
-            let mut tool_text = String::new();
-            let mut arguments = crate::tool_parser::ArgumentStream::default();
-            let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
-            let mut reasoning_text_so_far = String::new();
-            while let Some(output) = receiver.recv().await {
-                let Ok(chunk_text) = decoder.push(&runtime, &output).await else {
-                    let _ = runtime.engine.abort_request(request_id);
+            let deadline = tokio::time::Instant::now() + request_timeout;
+            let mut remaining = n as usize;
+
+            while remaining > 0 {
+                let next = tokio::time::timeout_at(deadline, merged_rx.recv()).await;
+                let Some((choice_index, maybe_output)) = (match next {
+                    Ok(item) => item,
+                    Err(_) => {
+                        abort_guard.abort_all_unfinished();
+                        yield Ok(Event::default().data(r#"{"error":{"message":"request timed out"}}"#));
+                        return;
+                    }
+                }) else {
+                    break;
+                };
+
+                let choice_state = &mut choice_states[choice_index];
+                if choice_state.finished {
+                    continue;
+                }
+                let Some(output) = maybe_output else {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(Event::default().data(r#"{"error":{"message":"stream closed unexpectedly"}}"#));
+                    return;
+                };
+
+                choice_state.completion_tokens = output.usage.completion_tokens;
+                let Ok(chunk_text) = choice_state.decoder.push(&runtime, &output).await else {
+                    abort_guard.abort_all_unfinished();
                     yield Ok(Event::default().data(r#"{"error":{"message":"decode failed"}}"#));
                     return;
                 };
                 if response_tools.is_some() {
-                    tool_text.push_str(&chunk_text);
-                    if let Some(delta) = arguments.update(
-                        &tool_text,
+                    choice_state.tool_text.push_str(&chunk_text);
+                    if let Some(delta) = choice_state.arguments.update(
+                        &choice_state.tool_text,
                         response_tools.as_deref().unwrap_or_default(),
                         crate::tool_call_parser_name(),
                         response_tool_choice.as_ref(),
@@ -1245,28 +2633,43 @@ async fn chat_completions_handler(
                             object: "chat.completion.chunk".into(),
                             created,
                             model: model.clone(),
-                            choices: vec![ChunkChoice { index: 0, delta, finish_reason: None }],
+                            choices: vec![ChunkChoice {
+                                index: choice_index as u32,
+                                delta,
+                                finish_reason: None,
+                            }],
                             usage: None,
                             generation_time: None,
                         })));
                     }
                 }
-                let finished = output.finished || decoder.matched.is_some();
-                if finished && !output.finished {
-                    let _ = runtime.engine.abort_request(request_id);
+
+                let finished = output.finished || choice_state.decoder.matched.is_some();
+                if finished {
+                    if !output.finished {
+                        let _ = runtime.engine.abort_request(choice_state.request_id);
+                    }
+                    abort_guard.mark_finished(choice_index);
+                    choice_state.finished = true;
+                    remaining -= 1;
                 }
-                let engine_finish_reason =
-                    decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
+                let engine_finish_reason = choice_state
+                    .decoder
+                    .matched
+                    .as_ref()
+                    .map(|_| "stop".to_owned())
+                    .or_else(|| {
                         output
                             .outputs
                             .first()
                             .and_then(|completion| completion.finish_reason)
                             .map(finish_reason_to_openai)
-                    });
+                    })
+                    .or_else(|| finished.then(|| "stop".to_string()));
 
                 if response_tools.is_some() {
                     if finished {
-                        let buffered_tool_text = std::mem::take(&mut tool_text);
+                        let buffered_tool_text = std::mem::take(&mut choice_state.tool_text);
                         // Reasoning, if any, always precedes the tool call in
                         // the model's output; strip it before tool parsing
                         // sees the text, same as the non-streaming path.
@@ -1283,10 +2686,13 @@ async fn chat_completions_handler(
                             crate::tool_call_parser_name(),
                             response_tool_choice.as_ref(),
                         );
-                        let has_tool_calls = arguments.started() || parsed.tool_calls.is_some();
+                        let has_tool_calls =
+                            choice_state.arguments.started() || parsed.tool_calls.is_some();
                         let delta = ChunkDelta {
                             role: None,
-                            content: if arguments.started() && parsed.tool_calls.is_none() {
+                            content: if choice_state.arguments.started()
+                                && parsed.tool_calls.is_none()
+                            {
                                 None
                             } else {
                                 parsed.content
@@ -1294,7 +2700,7 @@ async fn chat_completions_handler(
                             reasoning_content,
                             tool_calls: parsed.tool_calls.as_deref().and_then(|calls| {
                                 let mut deltas = tool_calls_to_deltas(calls);
-                                let emitted = arguments.emitted_call_count() as u32;
+                                let emitted = choice_state.arguments.emitted_call_count() as u32;
                                 deltas.retain(|d| d.index >= emitted);
                                 (!deltas.is_empty()).then_some(deltas)
                             }),
@@ -1309,21 +2715,21 @@ async fn chat_completions_handler(
                             object: "chat.completion.chunk".to_string(),
                             created,
                             model: model.clone(),
-                            choices: vec![ChunkChoice { index: 0, delta, finish_reason }],
-                            usage: include_stream_usage.then_some(UsageInfo {
-                                prompt_tokens: output.usage.prompt_tokens,
-                                completion_tokens: output.usage.completion_tokens,
-                                total_tokens: output.usage.total_tokens,
-                            }),
+                            choices: vec![ChunkChoice {
+                                index: choice_index as u32,
+                                delta,
+                                finish_reason,
+                            }],
+                            usage: None,
                             generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
                         };
                         yield Ok(Event::default().data(serialize_sse(&content_chunk)));
                     }
                 } else if !chunk_text.is_empty() || engine_finish_reason.is_some() {
-                    let delta = match &mut reasoning_state {
+                    let delta = match &mut choice_state.reasoning_state {
                         Some(state) if !chunk_text.is_empty() => {
-                            reasoning_text_so_far.push_str(&chunk_text);
-                            let d = state.push(&chunk_text, &reasoning_text_so_far);
+                            choice_state.reasoning_text_so_far.push_str(&chunk_text);
+                            let d = state.push(&chunk_text, &choice_state.reasoning_text_so_far);
                             ChunkDelta {
                                 role: None,
                                 content: d.content,
@@ -1347,15 +2753,9 @@ async fn chat_completions_handler(
                             object: "chat.completion.chunk".to_string(),
                             created,
                             model: model.clone(),
-                            usage: (include_stream_usage && engine_finish_reason.is_some()).then_some(
-                                UsageInfo {
-                                    prompt_tokens: output.usage.prompt_tokens,
-                                    completion_tokens: output.usage.completion_tokens,
-                                    total_tokens: output.usage.total_tokens,
-                                },
-                            ),
+                            usage: None,
                             choices: vec![ChunkChoice {
-                                index: 0,
+                                index: choice_index as u32,
                                 delta,
                                 finish_reason: engine_finish_reason,
                             }],
@@ -1364,10 +2764,26 @@ async fn chat_completions_handler(
                         yield Ok(Event::default().data(serialize_sse(&content_chunk)));
                     }
                 }
+            }
 
-                if finished {
-                    break;
-                }
+            if include_stream_usage {
+                let completion_tokens = choice_states
+                    .iter()
+                    .fold(0u32, |acc, s| acc.saturating_add(s.completion_tokens));
+                let usage_chunk = ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![],
+                    usage: Some(UsageInfo {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                    }),
+                    generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
+                };
+                yield Ok(Event::default().data(serialize_sse(&usage_chunk)));
             }
 
             yield Ok(Event::default().data("[DONE]"));
@@ -1380,55 +2796,58 @@ async fn chat_completions_handler(
             .into_response();
     }
 
-    let result = submit_and_collect(
-        runtime,
-        Some(prompt),
-        token_ids,
-        sampling_params,
-        Duration::from_secs(state.request_timeout_secs),
-    )
-    .await;
+    let result =
+        submit_and_collect_n(runtime, Some(prompt), token_ids, sampling_params, request_timeout)
+            .await;
 
     match result {
-        Ok(completion) => {
-            // Reasoning always precedes the answer/tool call in the model's
-            // output, so it is stripped out before tool-call parsing sees
-            // the text.
-            let (reasoning_content, tool_source) = match &reasoning_parser {
-                Some(p) => {
-                    let parsed = p.parse(&completion.text);
-                    (parsed.reasoning_content, parsed.content.unwrap_or_default())
-                }
-                None => (None, completion.text.clone()),
-            };
-            let parsed = parse_chat_output_with_parser(
-                &tool_source,
-                response_tools.as_deref(),
-                crate::tool_call_parser_name(),
-                response_tool_choice.as_ref(),
-            );
-            let finish_reason = if parsed.tool_calls.is_some() {
-                "tool_calls".to_string()
-            } else {
-                completion.finish_reason
-            };
+        Ok(multi) => {
+            let choices = multi
+                .completions
+                .into_iter()
+                .enumerate()
+                .map(|(index, completion)| {
+                    // Reasoning always precedes the answer/tool call in the
+                    // model's output, so it is stripped out before tool-call
+                    // parsing sees the text.
+                    let (reasoning_content, tool_source) = match &reasoning_parser {
+                        Some(p) => {
+                            let parsed = p.parse(&completion.text);
+                            (parsed.reasoning_content, parsed.content.unwrap_or_default())
+                        }
+                        None => (None, completion.text),
+                    };
+                    let parsed = parse_chat_output_with_parser(
+                        &tool_source,
+                        response_tools.as_deref(),
+                        crate::tool_call_parser_name(),
+                        response_tool_choice.as_ref(),
+                    );
+                    let finish_reason = if parsed.tool_calls.is_some() {
+                        "tool_calls".to_string()
+                    } else {
+                        completion.finish_reason
+                    };
+                    ChatChoice {
+                        index: index as u32,
+                        message: ChatResponseMessage {
+                            role: "assistant".into(),
+                            content: parsed.content,
+                            reasoning_content,
+                            tool_calls: parsed.tool_calls,
+                        },
+                        finish_reason: Some(finish_reason),
+                    }
+                })
+                .collect();
             let response = ChatCompletionResponse {
                 id: generate_completion_id("chatcmpl"),
                 object: "chat.completion".to_string(),
                 created: now_timestamp(),
                 model,
-                choices: vec![ChatChoice {
-                    index: 0,
-                    message: ChatResponseMessage {
-                        role: "assistant".into(),
-                        content: parsed.content,
-                        reasoning_content,
-                        tool_calls: parsed.tool_calls,
-                    },
-                    finish_reason: Some(finish_reason),
-                }],
-                usage: completion.usage,
-                generation_time: Some(completion.generation_time),
+                choices,
+                usage: multi.usage,
+                generation_time: Some(multi.generation_time),
             };
             rllm_metrics::histogram!("rllm_http_request_duration_seconds")
                 .record(started.elapsed().as_secs_f64());
@@ -1474,6 +2893,19 @@ async fn completions_handler(
             started,
         );
     }
+    if let Err(error) = validate_beam_search_request(
+        req.beam_width,
+        req.length_penalty,
+        req.early_stopping,
+        req.stream,
+    ) {
+        return typed_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            &error,
+            "invalid_request_error",
+            started,
+        );
+    }
 
     let request_sampling_params = completion_request_to_sampling_params(&req);
     if let Err(error) = validate_request_sampling_params(&request_sampling_params) {
@@ -1485,17 +2917,34 @@ async fn completions_handler(
         );
     }
 
-    if let PromptInput::Multiple(items) = &req.prompt {
-        if items.len() > 16 {
+    let is_stream = req.stream.unwrap_or(false);
+    let include_stream_usage =
+        req.stream_options.as_ref().is_some_and(|options| options.include_usage);
+    let n = request_sampling_params.n;
+    let prompts = match extract_completion_prompts(&req.prompt) {
+        Ok(prompts) => prompts,
+        Err(error) => {
             return typed_error_response(
                 axum::http::StatusCode::BAD_REQUEST,
-                "too many prompt variants: max is 16",
+                &error,
                 "invalid_request_error",
                 started,
             );
         }
-    }
+    };
+    let total_choices = match total_completion_choices(prompts.len(), n) {
+        Ok(total) => total,
+        Err(error) => {
+            return typed_error_response(
+                axum::http::StatusCode::BAD_REQUEST,
+                &error,
+                "invalid_request_error",
+                started,
+            );
+        }
+    };
 
+    let model = req.model.clone();
     let Some(runtime) = (match state.resolve_model(&req.model) {
         Ok(rt) => rt,
         Err(e) => {
@@ -1507,24 +2956,241 @@ async fn completions_handler(
             );
         }
     }) else {
-        return placeholder_completion_response(&state.model_name, started);
+        if is_stream {
+            return placeholder_completion_stream_response(
+                model,
+                total_choices,
+                include_stream_usage,
+                started,
+            );
+        }
+        return placeholder_completion_response(&state.model_name, total_choices, started);
     };
 
-    let model = req.model.clone();
-    match run_text_completion(runtime, req, Duration::from_secs(state.request_timeout_secs)).await {
-        Ok(completion) => {
+    let request_timeout = Duration::from_secs(state.request_timeout_secs);
+    if is_stream {
+        let tokenized = match tokenize_completion_prompts(&runtime, prompts).await {
+            Ok(tokenized) => tokenized,
+            Err(e) => {
+                return typed_error_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("failed to tokenize completion prompt: {e}"),
+                    "internal_error",
+                    started,
+                );
+            }
+        };
+        let mut sampling_params = request_sampling_params;
+        runtime.apply_default_speculative_decoding(&mut sampling_params);
+        let prompt_tokens = tokenized.iter().fold(0u32, |acc, (_, ids)| {
+            acc.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+        });
+        let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), total_choices as usize);
+        let mut choice_states = Vec::with_capacity(total_choices as usize);
+        let mut receivers = Vec::with_capacity(total_choices as usize);
+
+        for (prompt_index, (prompt, token_ids)) in tokenized.into_iter().enumerate() {
+            for sample_index in 0..n {
+                let flat_index = prompt_index * (n as usize) + (sample_index as usize);
+                let choice_params = choice_sampling_params(&sampling_params, flat_index as u32);
+                let request_id = RequestId::new();
+                let stops = choice_params.stop.clone();
+                let inference_req = InferenceRequest {
+                    request_id,
+                    prompt: Some(prompt.clone()),
+                    token_ids: Some(token_ids.clone()),
+                    messages: None,
+                    sampling_params: choice_params,
+                    arrival_time: std::time::Instant::now(),
+                    priority: 0,
+                    stream: true,
+                    cache_salt: None,
+                    lora_adapter_id: runtime.adapter.clone(),
+                };
+                let receiver = match runtime.engine.add_request_stream(inference_req) {
+                    Ok(rx) => rx,
+                    Err(e) => {
+                        return typed_error_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("failed to submit stream request: {e}"),
+                            "internal_error",
+                            started,
+                        );
+                    }
+                };
+                abort_guard.push(request_id);
+                receivers.push(receiver);
+                choice_states.push(TextChoiceStreamState {
+                    request_id,
+                    decoder: StreamText::new(stops),
+                    finished: false,
+                    completion_tokens: 0,
+                });
+            }
+        }
+
+        let (merged_tx, mut merged_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            usize,
+            Option<rllm_core::output::RequestOutput>,
+        )>();
+        let mut forwarders = tokio::task::JoinSet::new();
+        for (choice_index, mut rx) in receivers.into_iter().enumerate() {
+            let tx = merged_tx.clone();
+            forwarders.spawn(async move {
+                while let Some(output) = rx.recv().await {
+                    if tx.send((choice_index, Some(output))).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send((choice_index, None));
+            });
+        }
+        drop(merged_tx);
+
+        let sse_stream = async_stream::stream! {
+            let _forwarders = forwarders;
+            let mut abort_guard = abort_guard;
+            let mut choice_states = choice_states;
+            let id = generate_completion_id("cmpl");
+            let created = now_timestamp();
+            let elapsed_start = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + request_timeout;
+            let mut remaining = total_choices as usize;
+
+            while remaining > 0 {
+                let next = tokio::time::timeout_at(deadline, merged_rx.recv()).await;
+                let Some((choice_index, maybe_output)) = (match next {
+                    Ok(item) => item,
+                    Err(_) => {
+                        abort_guard.abort_all_unfinished();
+                        yield Ok::<_, std::convert::Infallible>(
+                            Event::default().data(r#"{"error":{"message":"request timed out"}}"#)
+                        );
+                        return;
+                    }
+                }) else {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(Event::default().data(r#"{"error":{"message":"stream closed unexpectedly"}}"#));
+                    return;
+                };
+
+                let choice_state = &mut choice_states[choice_index];
+                if choice_state.finished {
+                    continue;
+                }
+                let Some(output) = maybe_output else {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(Event::default().data(r#"{"error":{"message":"stream closed unexpectedly"}}"#));
+                    return;
+                };
+                if output.outputs.iter().any(|c| c.finish_reason == Some(FinishReason::Error)) {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(Event::default().data(r#"{"error":{"message":"inference executor failed"}}"#));
+                    return;
+                }
+
+                choice_state.completion_tokens = output.usage.completion_tokens;
+                let Ok(chunk_text) = choice_state.decoder.push(&runtime, &output).await else {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(Event::default().data(r#"{"error":{"message":"decode failed"}}"#));
+                    return;
+                };
+
+                let finished = output.finished || choice_state.decoder.matched.is_some();
+                if finished {
+                    if !output.finished {
+                        let _ = runtime.engine.abort_request(choice_state.request_id);
+                    }
+                    abort_guard.mark_finished(choice_index);
+                    choice_state.finished = true;
+                    remaining -= 1;
+                }
+                let finish_reason = if finished {
+                    choice_state
+                        .decoder
+                        .matched
+                        .as_ref()
+                        .map(|_| "stop".to_owned())
+                        .or_else(|| {
+                            output
+                                .outputs
+                                .first()
+                                .and_then(|completion| completion.finish_reason)
+                                .map(finish_reason_to_openai)
+                        })
+                        .or_else(|| Some("stop".to_string()))
+                } else {
+                    None
+                };
+
+                if !chunk_text.is_empty() || finish_reason.is_some() {
+                    let chunk = CompletionChunk {
+                        id: id.clone(),
+                        object: "text_completion".to_string(),
+                        created,
+                        model: model.clone(),
+                        choices: vec![CompletionChoice {
+                            index: choice_index as u32,
+                            text: chunk_text,
+                            finish_reason,
+                        }],
+                        usage: None,
+                        generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
+                    };
+                    yield Ok(Event::default().data(serialize_sse(&chunk)));
+                }
+            }
+
+            if include_stream_usage {
+                let completion_tokens = choice_states
+                    .iter()
+                    .fold(0u32, |acc, s| acc.saturating_add(s.completion_tokens));
+                let usage_chunk = CompletionChunk {
+                    id: id.clone(),
+                    object: "text_completion".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![],
+                    usage: Some(UsageInfo {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                    }),
+                    generation_time: Some(elapsed_start.elapsed().as_secs_f64()),
+                };
+                yield Ok(Event::default().data(serialize_sse(&usage_chunk)));
+            }
+
+            yield Ok(Event::default().data("[DONE]"));
+        };
+
+        rllm_metrics::histogram!("rllm_http_request_duration_seconds")
+            .record(started.elapsed().as_secs_f64());
+        return axum::response::Sse::new(sse_stream)
+            .keep_alive(axum::response::sse::KeepAlive::default())
+            .into_response();
+    }
+
+    match run_text_completion_n(runtime, req, request_timeout).await {
+        Ok(multi) => {
+            let choices = multi
+                .completions
+                .into_iter()
+                .enumerate()
+                .map(|(index, completion)| CompletionChoice {
+                    index: index as u32,
+                    text: completion.text,
+                    finish_reason: Some(completion.finish_reason),
+                })
+                .collect();
             let response = CompletionResponse {
                 id: generate_completion_id("cmpl"),
                 object: "text_completion".to_string(),
                 created: now_timestamp(),
                 model,
-                choices: vec![CompletionChoice {
-                    index: 0,
-                    text: completion.text,
-                    finish_reason: Some(completion.finish_reason),
-                }],
-                usage: completion.usage,
-                generation_time: Some(completion.generation_time),
+                choices,
+                usage: multi.usage,
+                generation_time: Some(multi.generation_time),
             };
             rllm_metrics::histogram!("rllm_http_request_duration_seconds")
                 .record(started.elapsed().as_secs_f64());
@@ -1600,6 +3266,117 @@ fn split_unicode_stop() {
     assert_eq!(d.delta("hi終止more", true), "");
     assert_eq!(d.matched.as_deref(), Some("終止"));
 }
+struct AbortOnDrop {
+    engine: Arc<AsyncLLMEngine>,
+    request_ids: Vec<RequestId>,
+    finished: Vec<bool>,
+}
+
+impl AbortOnDrop {
+    fn new(engine: Arc<AsyncLLMEngine>, capacity: usize) -> Self {
+        Self {
+            engine,
+            request_ids: Vec::with_capacity(capacity),
+            finished: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, request_id: RequestId) {
+        self.request_ids.push(request_id);
+        self.finished.push(false);
+    }
+
+    fn mark_finished(&mut self, index: usize) {
+        if let Some(done) = self.finished.get_mut(index) {
+            *done = true;
+        }
+    }
+
+    fn abort_all_unfinished(&mut self) {
+        for (request_id, done) in self.request_ids.iter().zip(self.finished.iter_mut()) {
+            if !*done {
+                let _ = self.engine.abort_request(*request_id);
+                *done = true;
+            }
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_all_unfinished();
+    }
+}
+
+struct ChatChoiceStreamState {
+    request_id: RequestId,
+    decoder: StreamText,
+    tool_text: String,
+    arguments: crate::tool_parser::ArgumentStream,
+    reasoning_state: Option<Box<dyn crate::reasoning::ReasoningStreamState>>,
+    reasoning_text_so_far: String,
+    finished: bool,
+    completion_tokens: u32,
+}
+
+struct TextChoiceStreamState {
+    request_id: RequestId,
+    decoder: StreamText,
+    finished: bool,
+    completion_tokens: u32,
+}
+
+fn extract_completion_prompts(prompt: &PromptInput) -> std::result::Result<Vec<String>, String> {
+    match prompt {
+        PromptInput::Single(text) => Ok(vec![text.clone()]),
+        PromptInput::Multiple(items) => {
+            if items.is_empty() {
+                Err("prompt array must not be empty".to_string())
+            } else {
+                Ok(items.clone())
+            }
+        }
+    }
+}
+
+fn total_completion_choices(prompt_count: usize, n: u32) -> std::result::Result<u32, String> {
+    let prompt_count = u32::try_from(prompt_count)
+        .map_err(|_| format!("total choices (prompts * n) must be <= {MAX_COMPLETION_CHOICES}"))?;
+    let total = prompt_count.checked_mul(n).ok_or_else(|| {
+        format!("total choices (prompts * n) must be <= {MAX_COMPLETION_CHOICES}")
+    })?;
+    if total > MAX_COMPLETION_CHOICES {
+        return Err(format!("total choices (prompts * n) must be <= {MAX_COMPLETION_CHOICES}"));
+    }
+    Ok(total)
+}
+
+async fn tokenize_completion_prompts(
+    runtime: &ModelRuntime,
+    prompts: Vec<String>,
+) -> Result<Vec<(String, Vec<u32>)>> {
+    let mut tokenized = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let token_ids = runtime
+            .tokenizer
+            .encode(prompt.clone(), true)
+            .await
+            .context("tokenizing completion prompt")?;
+        tokenized.push((prompt, token_ids));
+    }
+    Ok(tokenized)
+}
+
+fn choice_sampling_params(
+    base: &rllm_core::request::SamplingParams,
+    choice_index: u32,
+) -> rllm_core::request::SamplingParams {
+    let mut params = base.clone();
+    params.n = 1;
+    params.seed = base.seed.map(|seed| seed.wrapping_add(u64::from(choice_index)));
+    params
+}
+
 pub(crate) struct EngineCompletion {
     pub(crate) matched_stop: Option<String>,
     pub(crate) text: String,
@@ -1608,35 +3385,164 @@ pub(crate) struct EngineCompletion {
     pub(crate) generation_time: f64,
 }
 
+pub(crate) struct MultiEngineCompletion {
+    pub(crate) completions: Vec<EngineCompletion>,
+    pub(crate) usage: UsageInfo,
+    pub(crate) generation_time: f64,
+}
+
 pub(crate) async fn run_text_completion(
     runtime: ModelRuntime,
     req: CompletionRequest,
     timeout: Duration,
 ) -> Result<EngineCompletion> {
-    let prompt = match &req.prompt {
-        PromptInput::Single(text) => text.clone(),
-        PromptInput::Multiple(items) => items.join("\n"),
-    };
-    let token_ids = runtime
-        .tokenizer
-        .encode(prompt.clone(), true)
-        .await
-        .context("tokenizing completion prompt")?;
-    let sampling_params = completion_request_to_sampling_params(&req);
-    sampling_params.validate().context("invalid sampling params")?;
+    let n = req.n.unwrap_or(1);
+    anyhow::ensure!(n == 1, "run_text_completion only supports n = 1 (got {n})");
+    let mut multi = run_text_completion_n(runtime, req, timeout).await?;
+    anyhow::ensure!(
+        multi.completions.len() == 1,
+        "expected single completion, got {}",
+        multi.completions.len()
+    );
+    Ok(multi.completions.remove(0))
+}
 
-    submit_and_collect(runtime, Some(prompt), token_ids, sampling_params, timeout).await
+pub(crate) async fn run_text_completion_n(
+    runtime: ModelRuntime,
+    req: CompletionRequest,
+    timeout: Duration,
+) -> Result<MultiEngineCompletion> {
+    let prompts = extract_completion_prompts(&req.prompt).map_err(anyhow::Error::msg)?;
+    let sampling_params = completion_request_to_sampling_params(&req);
+    validate_request_sampling_params(&sampling_params).map_err(anyhow::Error::msg)?;
+    let _ =
+        total_completion_choices(prompts.len(), sampling_params.n).map_err(anyhow::Error::msg)?;
+
+    let tokenized = tokenize_completion_prompts(&runtime, prompts)
+        .await?
+        .into_iter()
+        .map(|(prompt, token_ids)| (Some(prompt), token_ids))
+        .collect();
+
+    submit_and_collect_prompts_n(runtime, tokenized, sampling_params, timeout).await
+}
+
+pub(crate) async fn submit_and_collect_n(
+    runtime: ModelRuntime,
+    prompt: Option<String>,
+    token_ids: Vec<u32>,
+    sampling_params: rllm_core::request::SamplingParams,
+    timeout: Duration,
+) -> Result<MultiEngineCompletion> {
+    submit_and_collect_prompts_n(runtime, vec![(prompt, token_ids)], sampling_params, timeout).await
+}
+
+pub(crate) async fn submit_and_collect_prompts_n(
+    runtime: ModelRuntime,
+    prompts: Vec<(Option<String>, Vec<u32>)>,
+    mut sampling_params: rllm_core::request::SamplingParams,
+    timeout: Duration,
+) -> Result<MultiEngineCompletion> {
+    let start_time = std::time::Instant::now();
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
+    let n = sampling_params.n;
+    let total_choices = prompts.len().checked_mul(n as usize).context("total choices overflow")?;
+    let prompt_tokens = prompts.iter().fold(0u32, |acc, (_, ids)| {
+        acc.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    });
+    let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), total_choices);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (prompt_index, (prompt, token_ids)) in prompts.into_iter().enumerate() {
+        let single_prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
+        for sample_index in 0..n {
+            let flat_index = prompt_index * (n as usize) + (sample_index as usize);
+            let request_id = RequestId::new();
+            let choice_params = choice_sampling_params(&sampling_params, flat_index as u32);
+            let stops = choice_params.stop.clone();
+            let max_tokens = choice_params.max_tokens.unwrap_or(16);
+            tracing::info!(
+                request_id = ?request_id,
+                choice_index = flat_index,
+                n,
+                prompt_tokens = token_ids.len(),
+                max_tokens,
+                "submitting request to inference engine"
+            );
+            let receiver = runtime.engine.add_request_stream(InferenceRequest {
+                request_id,
+                prompt: prompt.clone(),
+                token_ids: Some(token_ids.clone()),
+                messages: None,
+                sampling_params: choice_params,
+                arrival_time: std::time::Instant::now(),
+                priority: 0,
+                stream: false,
+                cache_salt: None,
+                lora_adapter_id: runtime.adapter.clone(),
+            })?;
+            abort_guard.push(request_id);
+
+            let rt = runtime.clone();
+            join_set.spawn(async move {
+                let completion = collect_single_request(
+                    rt,
+                    request_id,
+                    receiver,
+                    stops,
+                    single_prompt_tokens,
+                    start_time,
+                )
+                .await?;
+                Ok::<(usize, EngineCompletion), anyhow::Error>((flat_index, completion))
+            });
+        }
+    }
+
+    let mut ordered: Vec<Option<EngineCompletion>> = (0..total_choices).map(|_| None).collect();
+    let collect = async {
+        while let Some(joined) = join_set.join_next().await {
+            let (flat_index, completion) = joined.context("choice collection task failed")??;
+            abort_guard.mark_finished(flat_index);
+            ordered[flat_index] = Some(completion);
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(timeout, collect)
+        .await
+        .context("request timed out waiting for model output")??;
+
+    let completions: Vec<EngineCompletion> = ordered
+        .into_iter()
+        .map(|slot| slot.context("missing completion for choice"))
+        .collect::<Result<Vec<_>>>()?;
+
+    let completion_tokens =
+        completions.iter().fold(0u32, |acc, c| acc.saturating_add(c.usage.completion_tokens));
+    let usage = UsageInfo {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+    };
+
+    Ok(MultiEngineCompletion {
+        completions,
+        usage,
+        generation_time: start_time.elapsed().as_secs_f64(),
+    })
 }
 
 pub(crate) async fn submit_and_collect(
     runtime: ModelRuntime,
     prompt: Option<String>,
     token_ids: Vec<u32>,
-    sampling_params: rllm_core::request::SamplingParams,
+    mut sampling_params: rllm_core::request::SamplingParams,
     timeout: Duration,
 ) -> Result<EngineCompletion> {
     let start_time = std::time::Instant::now();
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
     let request_id = RequestId::new();
+    let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
     let max_tokens = sampling_params.max_tokens.unwrap_or(16);
     tracing::info!(
         request_id = ?request_id,
@@ -1646,11 +3552,11 @@ pub(crate) async fn submit_and_collect(
     );
 
     let stops = sampling_params.stop.clone();
-    let mut matched_stop = None;
-    let mut receiver = runtime.engine.add_request_stream(InferenceRequest {
+    let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), 1);
+    let receiver = runtime.engine.add_request_stream(InferenceRequest {
         request_id,
         prompt,
-        token_ids: Some(token_ids.clone()),
+        token_ids: Some(token_ids),
         messages: None,
         sampling_params,
         arrival_time: std::time::Instant::now(),
@@ -1659,41 +3565,61 @@ pub(crate) async fn submit_and_collect(
         cache_salt: None,
         lora_adapter_id: runtime.adapter.clone(),
     })?;
+    abort_guard.push(request_id);
 
+    let completion = tokio::time::timeout(
+        timeout,
+        collect_single_request(runtime, request_id, receiver, stops, prompt_tokens, start_time),
+    )
+    .await
+    .context("request timed out waiting for model output")??;
+    abort_guard.mark_finished(0);
+    Ok(completion)
+}
+
+async fn collect_single_request(
+    runtime: ModelRuntime,
+    request_id: RequestId,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<rllm_core::output::RequestOutput>,
+    stops: Vec<String>,
+    prompt_tokens: u32,
+    start_time: std::time::Instant,
+) -> Result<EngineCompletion> {
+    let mut matched_stop = None;
     let mut generated_ids = Vec::new();
     let mut finish_reason = "length".to_string();
+    let mut done = false;
 
-    let collect = async {
-        while let Some(output) = receiver.recv().await {
-            for completion in &output.outputs {
-                generated_ids.extend_from_slice(&completion.token_ids);
-                if let Some(reason) = completion.finish_reason {
-                    if reason == FinishReason::Error {
-                        anyhow::bail!("inference executor failed while generating the request");
-                    }
-                    finish_reason = finish_reason_to_openai(reason);
+    while let Some(output) = receiver.recv().await {
+        for completion in &output.outputs {
+            generated_ids.extend_from_slice(&completion.token_ids);
+            if let Some(reason) = completion.finish_reason {
+                if reason == FinishReason::Error {
+                    anyhow::bail!("inference executor failed while generating the request");
                 }
-            }
-            if !stops.is_empty() {
-                let decoded = runtime.tokenizer.decode(generated_ids.clone(), true).await?;
-                if let Some((_, stop)) = first_stop(&decoded, &stops) {
-                    matched_stop = Some(stop.to_owned());
-                    finish_reason = "stop".into();
-                    if !output.finished {
-                        let _ = runtime.engine.abort_request(request_id);
-                    }
-                    return Ok(());
-                }
-            }
-            if output.finished {
-                return Ok::<(), anyhow::Error>(());
+                finish_reason = finish_reason_to_openai(reason);
             }
         }
-        anyhow::bail!("Engine closed output stream before finishing request")
-    };
-    tokio::time::timeout(timeout, collect)
-        .await
-        .context("request timed out waiting for model output")??;
+        if !stops.is_empty() {
+            let decoded = runtime.tokenizer.decode(generated_ids.clone(), true).await?;
+            if let Some((_, stop)) = first_stop(&decoded, &stops) {
+                matched_stop = Some(stop.to_owned());
+                finish_reason = "stop".into();
+                if !output.finished {
+                    let _ = runtime.engine.abort_request(request_id);
+                }
+                done = true;
+                break;
+            }
+        }
+        if output.finished {
+            done = true;
+            break;
+        }
+    }
+    if !done {
+        anyhow::bail!("Engine closed output stream before finishing request");
+    }
 
     let mut text = runtime
         .tokenizer
@@ -1712,15 +3638,14 @@ pub(crate) async fn submit_and_collect(
     if let Some((pos, _)) = first_stop(&text, &stops) {
         text.truncate(pos);
     }
+    let completion_tokens = u32::try_from(generated_ids.len()).unwrap_or(u32::MAX);
     Ok(EngineCompletion {
         matched_stop,
         text,
         usage: UsageInfo {
-            prompt_tokens: u32::try_from(token_ids.len()).unwrap_or(u32::MAX),
-            completion_tokens: u32::try_from(generated_ids.len()).unwrap_or(u32::MAX),
-            total_tokens: u32::try_from(token_ids.len())
-                .unwrap_or(u32::MAX)
-                .saturating_add(u32::try_from(generated_ids.len()).unwrap_or(u32::MAX)),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
         },
         finish_reason,
         generation_time: duration.as_secs_f64(),
@@ -1775,30 +3700,48 @@ fn typed_error_response(
 
 fn placeholder_chat_stream_response(
     model: String,
+    n: u32,
+    include_usage: bool,
     started: std::time::Instant,
 ) -> axum::response::Response {
     let sse_stream = async_stream::stream! {
-        let done_chunk = ChatCompletionChunk {
-            id: generate_completion_id("chatcmpl"),
-            object: "chat.completion.chunk".to_string(),
-            created: now_timestamp(),
-            model,
-            choices: vec![ChunkChoice {
-                index: 0,
-                delta: ChunkDelta {
-                    role: Some("assistant".into()),
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: None,
-                },
-                finish_reason: Some("stop".into()),
-            }],
-            usage: None,
-            generation_time: Some(started.elapsed().as_secs_f64()),
-        };
-        yield Ok::<_, std::convert::Infallible>(
-            Event::default().data(serialize_sse(&done_chunk))
-        );
+        let id = generate_completion_id("chatcmpl");
+        let created = now_timestamp();
+        for index in 0..n {
+            let done_chunk = ChatCompletionChunk {
+                id: id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![ChunkChoice {
+                    index,
+                    delta: ChunkDelta {
+                        role: Some("assistant".into()),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".into()),
+                }],
+                usage: None,
+                generation_time: Some(started.elapsed().as_secs_f64()),
+            };
+            yield Ok::<_, std::convert::Infallible>(
+                Event::default().data(serialize_sse(&done_chunk))
+            );
+        }
+        if include_usage {
+            let usage_chunk = ChatCompletionChunk {
+                id,
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model,
+                choices: vec![],
+                usage: Some(UsageInfo { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }),
+                generation_time: Some(started.elapsed().as_secs_f64()),
+            };
+            yield Ok(Event::default().data(serialize_sse(&usage_chunk)));
+        }
         yield Ok(Event::default().data("[DONE]"));
     };
 
@@ -1809,22 +3752,28 @@ fn placeholder_chat_stream_response(
         .into_response()
 }
 
-fn placeholder_chat_response(model: &str, started: std::time::Instant) -> axum::response::Response {
+fn placeholder_chat_response(
+    model: &str,
+    n: u32,
+    started: std::time::Instant,
+) -> axum::response::Response {
     let response = ChatCompletionResponse {
         id: generate_completion_id("chatcmpl"),
         object: "chat.completion".to_string(),
         created: now_timestamp(),
         model: model.to_string(),
-        choices: vec![ChatChoice {
-            index: 0,
-            message: ChatResponseMessage {
-                role: "assistant".into(),
-                content: Some(String::new()),
-                reasoning_content: None,
-                tool_calls: None,
-            },
-            finish_reason: Some("stop".into()),
-        }],
+        choices: (0..n)
+            .map(|index| ChatChoice {
+                index,
+                message: ChatResponseMessage {
+                    role: "assistant".into(),
+                    content: Some(String::new()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".into()),
+            })
+            .collect(),
         usage: UsageInfo { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
         generation_time: Some(started.elapsed().as_secs_f64()),
     };
@@ -1833,8 +3782,58 @@ fn placeholder_chat_response(model: &str, started: std::time::Instant) -> axum::
     Json(response).into_response()
 }
 
+fn placeholder_completion_stream_response(
+    model: String,
+    n: u32,
+    include_usage: bool,
+    started: std::time::Instant,
+) -> axum::response::Response {
+    let sse_stream = async_stream::stream! {
+        let id = generate_completion_id("cmpl");
+        let created = now_timestamp();
+        for index in 0..n {
+            let done_chunk = CompletionChunk {
+                id: id.clone(),
+                object: "text_completion".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![CompletionChoice {
+                    index,
+                    text: String::new(),
+                    finish_reason: Some("stop".into()),
+                }],
+                usage: None,
+                generation_time: Some(started.elapsed().as_secs_f64()),
+            };
+            yield Ok::<_, std::convert::Infallible>(
+                Event::default().data(serialize_sse(&done_chunk))
+            );
+        }
+        if include_usage {
+            let usage_chunk = CompletionChunk {
+                id,
+                object: "text_completion".to_string(),
+                created,
+                model,
+                choices: vec![],
+                usage: Some(UsageInfo { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }),
+                generation_time: Some(started.elapsed().as_secs_f64()),
+            };
+            yield Ok(Event::default().data(serialize_sse(&usage_chunk)));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+
+    rllm_metrics::histogram!("rllm_http_request_duration_seconds")
+        .record(started.elapsed().as_secs_f64());
+    axum::response::Sse::new(sse_stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
 fn placeholder_completion_response(
     model: &str,
+    n: u32,
     started: std::time::Instant,
 ) -> axum::response::Response {
     let response = CompletionResponse {
@@ -1842,11 +3841,13 @@ fn placeholder_completion_response(
         object: "text_completion".to_string(),
         created: now_timestamp(),
         model: model.to_string(),
-        choices: vec![CompletionChoice {
-            index: 0,
-            text: String::new(),
-            finish_reason: Some("stop".into()),
-        }],
+        choices: (0..n)
+            .map(|index| CompletionChoice {
+                index,
+                text: String::new(),
+                finish_reason: Some("stop".into()),
+            })
+            .collect(),
         usage: UsageInfo { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
         generation_time: Some(started.elapsed().as_secs_f64()),
     };

@@ -30,6 +30,11 @@ pub struct ModelRunner {
 
 #[cfg(feature = "candle-backend")]
 impl ModelRunner {
+    /// Construct a `ModelRunner` around an existing `CausalLM` implementation.
+    pub fn from_model(model: Box<dyn CausalLM>, device: Device) -> Self {
+        Self { model, device }
+    }
+
     /// Load a model from a local directory or Hugging Face model ID.
     pub fn from_model_ref(model_ref: &str) -> Result<Self> {
         let model_dir = loader::resolve_model_dir(model_ref)

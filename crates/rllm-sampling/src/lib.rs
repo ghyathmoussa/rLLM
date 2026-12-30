@@ -13,7 +13,7 @@ pub use beam_search::{
 pub use sampler::{Sampler, SamplingInput, SamplingOutput};
 pub use speculative::{
     DraftModelProposer, DraftProposal, EagleProposer, NGramProposer, SpeculativeProposer,
-    SpeculativeState, accept_matching_prefix,
+    SpeculativeState, SpeculativeVerification, accept_matching_prefix, verify_speculative_drafts,
 };
 #[cfg(feature = "structured")]
 pub use structured::{

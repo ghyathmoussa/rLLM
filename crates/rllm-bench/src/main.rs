@@ -23,6 +23,10 @@ enum Commands {
     Offline(OfflineArgs),
     /// Serve benchmark: HTTP load generator against a running server.
     Serve(ServeArgs),
+    /// Compare ordinary decode against N-gram speculative decode on two already running rLLM servers.
+    ///
+    /// Note: requires two already running rLLM servers and cannot validate GPU performance in CI.
+    CompareDecode(CompareDecodeArgs),
     /// Run correctness tests.
     Correctness,
 }
@@ -105,6 +109,49 @@ struct ServeArgs {
     /// Optional ShareGPT-style JSON dataset for request prompts.
     #[arg(long)]
     sharegpt: Option<std::path::PathBuf>,
+    /// Output results as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Parser)]
+struct CompareDecodeArgs {
+    /// Base URL of the already running ordinary decode server.
+    #[arg(long)]
+    ordinary_url: String,
+    /// Base URL of the already running N-gram speculative decode server.
+    #[arg(long)]
+    speculative_url: String,
+    /// Model name sent identically to both servers.
+    #[arg(long, default_value = "test-model")]
+    model: String,
+    /// Endpoint kind: chat or completions.
+    #[arg(long, default_value = "chat")]
+    endpoint: String,
+    /// Number of measured paired requests per server.
+    #[arg(long, default_value_t = 32)]
+    num_requests: usize,
+    /// Number of unmeasured warmup requests per server before measurement.
+    #[arg(long, default_value_t = 2)]
+    warmup_requests: usize,
+    /// Maximum in-flight requests per server.
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    /// Synthetic input token count when --sharegpt is not supplied.
+    #[arg(long, default_value_t = 128)]
+    input_tokens: usize,
+    /// Max output tokens sent identically to both servers.
+    #[arg(long, default_value_t = 32)]
+    max_tokens: u32,
+    /// Per-request HTTP timeout in seconds.
+    #[arg(long, default_value_t = 60)]
+    timeout_secs: u64,
+    /// Optional ShareGPT-style JSON dataset for request prompts.
+    #[arg(long)]
+    sharegpt: Option<std::path::PathBuf>,
+    /// Maximum number of mismatch failure details printed in text output.
+    #[arg(long, default_value_t = 10)]
+    max_mismatch_details: usize,
     /// Output results as JSON.
     #[arg(long)]
     json: bool,
@@ -266,6 +313,80 @@ fn run_serve_benchmark(args: ServeArgs) -> Result<()> {
     })
 }
 
+fn parse_compare_endpoint(endpoint: &str) -> Result<rllm_bench::serve_client::ServeEndpoint> {
+    match endpoint {
+        "chat" | "chat_completions" | "chat-completions" => {
+            Ok(rllm_bench::serve_client::ServeEndpoint::ChatCompletions)
+        }
+        "completion" | "completions" => Ok(rllm_bench::serve_client::ServeEndpoint::Completions),
+        other => bail!("unsupported endpoint '{other}': expected 'chat' or 'completions'"),
+    }
+}
+
+fn run_compare_decode_benchmark(args: CompareDecodeArgs) -> Result<()> {
+    let endpoint = parse_compare_endpoint(&args.endpoint)?;
+    let prompts = match &args.sharegpt {
+        Some(path) => {
+            let prompts = sharegpt_prompts(path)?;
+            if prompts.is_empty() {
+                bail!("ShareGPT dataset did not contain any human/user prompts");
+            }
+            Some(prompts)
+        }
+        None => None,
+    };
+
+    let config = rllm_bench::compare_decode::CompareDecodeConfig {
+        ordinary_url: args.ordinary_url,
+        speculative_url: args.speculative_url,
+        model: args.model,
+        endpoint,
+        num_requests: args.num_requests,
+        warmup_requests: args.warmup_requests,
+        concurrency: args.concurrency,
+        input_tokens: args.input_tokens,
+        max_tokens: args.max_tokens,
+        timeout: std::time::Duration::from_secs(args.timeout_secs),
+        prompts,
+    };
+
+    if !args.json {
+        println!(
+            "Running compare-decode: ordinary={} vs speculative={}, measured_requests={}, warmup_requests={}, concurrency={}",
+            config.ordinary_url,
+            config.speculative_url,
+            config.num_requests,
+            config.warmup_requests,
+            config.concurrency
+        );
+        println!("Note: {}", rllm_bench::compare_decode::COMPARE_DECODE_NOTE);
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let report = rt.block_on(rllm_bench::compare_decode::run_compare_decode(config))?;
+
+    if args.json {
+        println!("{}", report.to_json());
+    } else {
+        report.print_summary(args.max_mismatch_details);
+    }
+
+    if !report.correctness.is_correct() {
+        bail!(
+            "compare-decode correctness failed: {}/{} paired prompts failed (ordinary_errors={}, speculative_errors={}, text_mismatches={}, finish_reason_mismatches={}, completion_tokens_mismatches={})",
+            report.correctness.failed_pairs,
+            report.correctness.total_pairs,
+            report.correctness.ordinary_error_count,
+            report.correctness.speculative_error_count,
+            report.correctness.text_mismatch_count,
+            report.correctness.finish_reason_mismatch_count,
+            report.correctness.completion_tokens_mismatch_count,
+        );
+    }
+
+    Ok(())
+}
+
 fn run_correctness() -> Result<()> {
     println!("Running correctness tests...");
 
@@ -387,6 +508,157 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Offline(args) => run_offline_benchmark(args),
         Commands::Serve(args) => run_serve_benchmark(args),
+        Commands::CompareDecode(args) => run_compare_decode_benchmark(args),
         Commands::Correctness => run_correctness(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_compare_decode_defaults() {
+        let cli = BenchCli::try_parse_from([
+            "rllm-bench",
+            "compare-decode",
+            "--ordinary-url",
+            "http://127.0.0.1:8000",
+            "--speculative-url",
+            "http://127.0.0.1:8001",
+        ])
+        .expect("compare-decode with required URLs should parse");
+
+        match cli.command {
+            Commands::CompareDecode(args) => {
+                assert_eq!(args.ordinary_url, "http://127.0.0.1:8000");
+                assert_eq!(args.speculative_url, "http://127.0.0.1:8001");
+                assert_eq!(args.model, "test-model");
+                assert_eq!(args.endpoint, "chat");
+                assert_eq!(args.num_requests, 32);
+                assert_eq!(args.warmup_requests, 2);
+                assert_eq!(args.concurrency, 4);
+                assert_eq!(args.input_tokens, 128);
+                assert_eq!(args.max_tokens, 32);
+                assert_eq!(args.timeout_secs, 60);
+                assert_eq!(args.max_mismatch_details, 10);
+                assert!(args.sharegpt.is_none());
+                assert!(!args.json);
+            }
+            _ => panic!("expected CompareDecode subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_compare_decode_custom_flags() {
+        let cli = BenchCli::try_parse_from([
+            "rllm-bench",
+            "compare-decode",
+            "--ordinary-url",
+            "http://127.0.0.1:8000",
+            "--speculative-url",
+            "http://127.0.0.1:8001",
+            "--model",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "--endpoint",
+            "completions",
+            "--num-requests",
+            "16",
+            "--warmup-requests",
+            "3",
+            "--concurrency",
+            "2",
+            "--input-tokens",
+            "256",
+            "--max-tokens",
+            "64",
+            "--timeout-secs",
+            "120",
+            "--sharegpt",
+            "/tmp/sharegpt.json",
+            "--max-mismatch-details",
+            "5",
+            "--json",
+        ])
+        .expect("compare-decode with custom flags should parse");
+
+        match cli.command {
+            Commands::CompareDecode(args) => {
+                assert_eq!(args.model, "Qwen/Qwen2.5-7B-Instruct");
+                assert_eq!(args.endpoint, "completions");
+                assert_eq!(args.num_requests, 16);
+                assert_eq!(args.warmup_requests, 3);
+                assert_eq!(args.concurrency, 2);
+                assert_eq!(args.input_tokens, 256);
+                assert_eq!(args.max_tokens, 64);
+                assert_eq!(args.timeout_secs, 120);
+                assert_eq!(
+                    args.sharegpt.as_deref(),
+                    Some(std::path::Path::new("/tmp/sharegpt.json"))
+                );
+                assert_eq!(args.max_mismatch_details, 5);
+                assert!(args.json);
+            }
+            _ => panic!("expected CompareDecode subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_compare_decode_requires_both_urls() {
+        let missing_spec = BenchCli::try_parse_from([
+            "rllm-bench",
+            "compare-decode",
+            "--ordinary-url",
+            "http://127.0.0.1:8000",
+        ]);
+        assert!(missing_spec.is_err());
+
+        let missing_ord = BenchCli::try_parse_from([
+            "rllm-bench",
+            "compare-decode",
+            "--speculative-url",
+            "http://127.0.0.1:8001",
+        ]);
+        assert!(missing_ord.is_err());
+    }
+
+    #[test]
+    fn test_cli_parse_serve_preserved() {
+        let cli = BenchCli::try_parse_from([
+            "rllm-bench",
+            "serve",
+            "--base-url",
+            "http://127.0.0.1:8000",
+            "--model",
+            "demo",
+            "--stream",
+        ])
+        .expect("existing serve subcommand should still parse");
+
+        match cli.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.base_url, "http://127.0.0.1:8000");
+                assert_eq!(args.model, "demo");
+                assert!(args.stream);
+            }
+            _ => panic!("expected Serve subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_parse_compare_endpoint() {
+        assert_eq!(
+            parse_compare_endpoint("chat").unwrap(),
+            rllm_bench::serve_client::ServeEndpoint::ChatCompletions
+        );
+        assert_eq!(
+            parse_compare_endpoint("completions").unwrap(),
+            rllm_bench::serve_client::ServeEndpoint::Completions
+        );
+        assert_eq!(
+            parse_compare_endpoint("completion").unwrap(),
+            rllm_bench::serve_client::ServeEndpoint::Completions
+        );
+        assert!(parse_compare_endpoint("invalid").is_err());
     }
 }

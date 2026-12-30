@@ -1,3 +1,4 @@
+pub mod compare_decode;
 pub mod helpers;
 pub mod metrics;
 pub mod mock_executor;
