@@ -192,6 +192,9 @@ impl Executor for MultiProcExecutor {
         // executor will need an equivalent of
         // `Worker::set_request_lora_adapter`, not a feature this type can
         // just ignore today.
+        if sampling_params.beam_search.is_some() {
+            anyhow::bail!("MultiProcExecutor does not support beam search yet");
+        }
         if let Some(adapter_id) = lora_adapter_id {
             anyhow::bail!(
                 "MultiProcExecutor does not support Multi-LoRA yet (requested adapter {adapter_id:?})"

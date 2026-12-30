@@ -268,6 +268,11 @@ impl Scheduler {
         !self.waiting.is_empty() || !self.running.is_empty()
     }
 
+    /// Maximum sequence length (prompt + generated tokens) supported by the model.
+    pub fn max_model_len(&self) -> usize {
+        self.max_model_len
+    }
+
     /// Reset the prefix cache. Fails if active requests exist.
     pub fn reset_prefix_cache(&mut self) -> Result<(), String> {
         self.kv_cache_manager.reset_prefix_cache()
@@ -368,28 +373,39 @@ impl Scheduler {
                 chunk
             } else {
                 // Determine how many tokens to schedule for this decode step.
-                // With speculative decoding, schedule 1 + num_speculative_tokens
-                // to process draft tokens in a single forward pass.
-                let spec_config = sched_req.request.sampling_params.speculative_decoding.as_ref();
-                let spec_enabled =
-                    spec_config.map(|c| c.enabled && c.num_speculative_tokens > 0).unwrap_or(false);
-                let spec_k =
-                    if spec_enabled { spec_config.unwrap().num_speculative_tokens } else { 0 };
-                1 + spec_k
+                // With supported greedy N-gram speculative decoding, schedule
+                // up to 1 + num_speculative_tokens (bounded by max_model_len
+                // and remaining step budget). Unsupported sampling modes fall
+                // back safely to standard 1-token decode.
+                let spec_k = sched_req
+                    .request
+                    .sampling_params
+                    .speculative_ngram_config()
+                    .map(|c| c.num_speculative_tokens)
+                    .unwrap_or(0);
+                let remaining_model_len = self.max_model_len.saturating_sub(current_len);
+                let remaining_budget = max_budget.saturating_sub(*budget_used);
+                let tokens = (1 + spec_k).min(remaining_model_len).min(remaining_budget);
+                if tokens == 0 {
+                    continue;
+                }
+                tokens
             };
 
-            // Check if we need new blocks (at block boundaries)
-            let current_blocks = sched_req.num_computed_tokens.div_ceil(self.block_size);
-            let needed_blocks =
-                (sched_req.num_computed_tokens + tokens_to_schedule).div_ceil(self.block_size);
+            // Check if we need new blocks beyond those already assigned to the
+            // request (a previous speculative rejection may have rolled back
+            // `num_computed_tokens` while leaving trailing blocks allocated).
+            let allocated_blocks =
+                self.kv_cache_manager.get_block_ids(*request_id).map(|b| b.len()).unwrap_or(0);
+            let total_tokens = sched_req.num_computed_tokens + tokens_to_schedule;
+            let needed_blocks = total_tokens.div_ceil(self.block_size);
 
-            if needed_blocks > current_blocks {
-                // Need to allocate new blocks
-                let total_tokens = sched_req.num_computed_tokens + tokens_to_schedule;
+            if needed_blocks > allocated_blocks {
+                let allocated_capacity = allocated_blocks * self.block_size;
                 match self.kv_cache_manager.allocate_slots(
                     *request_id,
                     total_tokens,
-                    sched_req.num_computed_tokens,
+                    allocated_capacity,
                 ) {
                     Some(_) => {}
                     None => {
@@ -438,6 +454,28 @@ impl Scheduler {
             request.cached_block_ids.clear();
             request.num_computed_tokens = 0;
         }
+    }
+
+    /// Reconcile a decode request's computed token count when speculative
+    /// verification accepted fewer tokens than were optimistically scheduled.
+    pub fn rollback_unaccepted_tokens(
+        &mut self,
+        request_id: RequestId,
+        scheduled_tokens: usize,
+        accepted_tokens: usize,
+    ) {
+        let unaccepted = scheduled_tokens.saturating_sub(accepted_tokens);
+        if unaccepted == 0 {
+            return;
+        }
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.num_computed_tokens = request.num_computed_tokens.saturating_sub(unaccepted);
+        }
+    }
+
+    /// Return the scheduler's current computed token count for a tracked request.
+    pub fn num_computed_tokens(&self, request_id: &RequestId) -> Option<usize> {
+        self.requests.get(request_id).map(|r| r.num_computed_tokens)
     }
     /// Schedule waiting requests (prefill phase).
     ///
@@ -494,7 +532,10 @@ impl Scheduler {
                 let skip_cache = self
                     .requests
                     .get(&request_id)
-                    .map(|r| r.request.sampling_params.skip_reading_prefix_cache)
+                    .map(|r| {
+                        r.request.sampling_params.skip_reading_prefix_cache
+                            || r.request.sampling_params.beam_search.is_some()
+                    })
                     .unwrap_or(false);
                 let result = self.kv_cache_manager.get_scoped_blocks(
                     request_id,
@@ -584,8 +625,14 @@ impl Scheduler {
                 output.block_tables.insert(request_id, blocks.to_vec());
             }
 
-            // Cache blocks for prefix reuse
-            if self.enable_prefix_caching {
+            // Cache blocks for prefix reuse (beam search runs independent
+            // full-context hypothesis passes and does not populate shared paged
+            // KV blocks, so never publish its blocks to the prefix cache).
+            let is_beam_search = self
+                .requests
+                .get(&request_id)
+                .is_some_and(|r| r.request.sampling_params.beam_search.is_some());
+            if self.enable_prefix_caching && !is_beam_search {
                 self.kv_cache_manager.cache_blocks(request_id, total_after);
             }
         }
@@ -631,7 +678,8 @@ impl Scheduler {
             let (prompt_tokens, skip_cache) = match self.requests.get(&request_id) {
                 Some(req) => (
                     req.prompt_token_ids.clone(),
-                    req.request.sampling_params.skip_reading_prefix_cache,
+                    req.request.sampling_params.skip_reading_prefix_cache
+                        || req.request.sampling_params.beam_search.is_some(),
                 ),
                 None => continue,
             };
@@ -957,5 +1005,86 @@ mod tests {
 
         sched.add_request(make_request(4, 0));
         assert!(sched.has_work());
+    }
+
+    #[test]
+    fn speculative_scheduling_only_activates_for_supported_greedy_ngram() {
+        use rllm_core::request::SpeculativeDecodingConfig;
+
+        let mut sched = make_scheduler(4, 100, 10);
+
+        let mut greedy_req = make_request(4, 0);
+        greedy_req.sampling_params.temperature = 0.0;
+        greedy_req.sampling_params.speculative_decoding = Some(SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: 3,
+            min_ngram: 2,
+            max_ngram: 4,
+        });
+        let greedy_id = greedy_req.request_id;
+
+        let mut stochastic_req = make_request(4, 0);
+        stochastic_req.sampling_params.temperature = 0.8;
+        stochastic_req.sampling_params.speculative_decoding = Some(SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: 3,
+            min_ngram: 2,
+            max_ngram: 4,
+        });
+        let stochastic_id = stochastic_req.request_id;
+
+        sched.add_request(greedy_req);
+        sched.add_request(stochastic_req);
+
+        // Step 1: prefill both prompts.
+        let out1 = sched.step();
+        assert_eq!(out1.num_scheduled_tokens.get(&greedy_id), Some(&4));
+        assert_eq!(out1.num_scheduled_tokens.get(&stochastic_id), Some(&4));
+
+        // Step 2: decode — greedy gets 1 + 3 = 4 tokens, stochastic falls back to 1.
+        let out2 = sched.step();
+        assert_eq!(out2.num_scheduled_tokens.get(&greedy_id), Some(&4));
+        assert_eq!(out2.num_scheduled_tokens.get(&stochastic_id), Some(&1));
+    }
+
+    #[test]
+    fn rollback_unaccepted_tokens_reconciles_position_and_reuses_allocated_blocks() {
+        use rllm_core::request::SpeculativeDecodingConfig;
+
+        let mut sched = make_scheduler(4, 100, 10);
+        let mut req = make_request(4, 0);
+        req.sampling_params.temperature = 0.0;
+        req.sampling_params.speculative_decoding = Some(SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: 5,
+            min_ngram: 2,
+            max_ngram: 4,
+        });
+        let rid = req.request_id;
+        sched.add_request(req);
+
+        // Step 1: prefill 4 tokens (1 block).
+        let out1 = sched.step();
+        assert_eq!(out1.block_tables[&rid].len(), 1);
+        assert_eq!(sched.num_computed_tokens(&rid), Some(4));
+
+        // Step 2: decode schedules 1 + 5 = 6 tokens -> total 10 -> 3 blocks allocated.
+        let out2 = sched.step();
+        assert_eq!(out2.num_scheduled_tokens.get(&rid), Some(&6));
+        assert_eq!(out2.block_tables[&rid].len(), 3);
+        assert_eq!(sched.num_computed_tokens(&rid), Some(10));
+
+        // First draft rejected: only 1 token valid -> roll back 5 unaccepted tokens to 5.
+        sched.rollback_unaccepted_tokens(rid, 6, 1);
+        assert_eq!(sched.num_computed_tokens(&rid), Some(5));
+
+        // Step 3: next decode schedules 6 tokens -> total 5 + 6 = 11 -> still fits in 3 blocks.
+        let out3 = sched.step();
+        assert_eq!(out3.num_scheduled_tokens.get(&rid), Some(&6));
+        assert_eq!(out3.block_tables[&rid].len(), 3);
+        assert_eq!(sched.num_computed_tokens(&rid), Some(11));
     }
 }

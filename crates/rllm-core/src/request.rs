@@ -13,6 +13,53 @@ pub enum OutputKind {
     TokenIds,
 }
 
+/// Minimum supported beam width for deterministic beam search.
+pub const MIN_BEAM_WIDTH: usize = 2;
+/// Maximum supported beam width for deterministic beam search.
+pub const MAX_BEAM_WIDTH: usize = 8;
+
+fn default_beam_length_penalty() -> f32 {
+    1.0
+}
+
+/// Configuration for deterministic beam search decoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeamSearchParams {
+    /// Number of active beams retained after each decoding step (`2..=8`).
+    pub beam_width: usize,
+    /// Exponent used to normalize final cumulative log probability.
+    #[serde(default = "default_beam_length_penalty")]
+    pub length_penalty: f32,
+    /// Stop as soon as `beam_width` completed hypotheses are available.
+    #[serde(default)]
+    pub early_stopping: bool,
+}
+
+impl Default for BeamSearchParams {
+    fn default() -> Self {
+        Self {
+            beam_width: MIN_BEAM_WIDTH,
+            length_penalty: default_beam_length_penalty(),
+            early_stopping: false,
+        }
+    }
+}
+
+impl BeamSearchParams {
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_BEAM_WIDTH..=MAX_BEAM_WIDTH).contains(&self.beam_width) {
+            return Err(CoreError::InvalidSamplingParams(format!(
+                "beam_width must be in {MIN_BEAM_WIDTH}..={MAX_BEAM_WIDTH} (got {})",
+                self.beam_width
+            )));
+        }
+        if !self.length_penalty.is_finite() {
+            return Err(CoreError::InvalidSamplingParams("length_penalty must be finite".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub n: u32,
@@ -47,6 +94,9 @@ pub struct SamplingParams {
     /// Set only by API adapters that can resolve the model's tag token IDs.
     #[serde(default)]
     pub reasoning_budget: Option<ReasoningBudget>,
+    /// Optional deterministic beam search configuration.
+    #[serde(default)]
+    pub beam_search: Option<BeamSearchParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,16 +106,57 @@ pub struct ReasoningBudget {
     pub max_tokens: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for speculative decoding.
+///
+/// Only the `"ngram"` proposer is currently supported (with greedy
+/// verification). `"draft_model"`, `"eagle"`, and `"dflash"` proposers are
+/// not supported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeculativeDecodingConfig {
     pub enabled: bool,
-    /// Proposer type: "ngram", "draft_model", "eagle"
+    /// Proposer type. Only `"ngram"` is currently supported; `"draft_model"`,
+    /// `"eagle"`, and `"dflash"` are unsupported and rejected when `enabled` is true.
     pub proposer: String,
-    /// Number of speculative tokens to propose per step
+    /// Number of speculative tokens to propose per step (must be >= 1 when enabled).
     pub num_speculative_tokens: usize,
-    /// N-gram range (used when proposer == "ngram")
+    /// Minimum n-gram length (must be >= 1 and <= `max_ngram` when enabled).
     pub min_ngram: usize,
+    /// Maximum n-gram length (must be >= `min_ngram` when enabled).
     pub max_ngram: usize,
+}
+
+impl SpeculativeDecodingConfig {
+    /// Validate an active speculative decoding configuration.
+    ///
+    /// Disabled configurations (`enabled == false`) are inert and always valid.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.proposer != "ngram" {
+            return Err(CoreError::InvalidSamplingParams(format!(
+                "unsupported speculative decoding proposer {:?}: only \"ngram\" is currently supported (\"draft_model\", \"eagle\", and \"dflash\" are unsupported)",
+                self.proposer
+            )));
+        }
+        if self.num_speculative_tokens == 0 {
+            return Err(CoreError::InvalidSamplingParams(
+                "num_speculative_tokens must be >= 1 when speculative decoding is enabled".into(),
+            ));
+        }
+        if self.min_ngram == 0 {
+            return Err(CoreError::InvalidSamplingParams(
+                "min_ngram must be >= 1 when speculative decoding is enabled".into(),
+            ));
+        }
+        if self.max_ngram < self.min_ngram {
+            return Err(CoreError::InvalidSamplingParams(format!(
+                "max_ngram ({}) must be >= min_ngram ({}) when speculative decoding is enabled",
+                self.max_ngram, self.min_ngram
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for SpeculativeDecodingConfig {
@@ -267,11 +358,48 @@ impl Default for SamplingParams {
             skip_reading_prefix_cache: false,
             speculative_decoding: None,
             reasoning_budget: None,
+            beam_search: None,
         }
     }
 }
 
 impl SamplingParams {
+    /// Whether this request's sampling configuration is supported by exact
+    /// greedy speculative verification.
+    ///
+    /// Current speculative verification checks each draft token against the
+    /// target model's greedy next-token choice. Stochastic sampling
+    /// (`temperature > 0.0 && top_k != 1`), multi-sequence sampling (`n > 1` or
+    /// `best_of > 1`), structured outputs, and bad-word filtering are not
+    /// preserved by greedy verification and must fall back to standard decode.
+    pub fn supports_greedy_speculative_verification(&self) -> bool {
+        let is_greedy = self.temperature <= 0.0 || self.top_k == 1;
+        is_greedy
+            && self.n == 1
+            && self.best_of.is_none_or(|b| b <= 1)
+            && self.structured_outputs.is_none()
+            && self.beam_search.is_none()
+            && self.bad_words.is_empty()
+    }
+
+    /// Return the active N-gram speculative config only when speculative decoding
+    /// is enabled, uses a valid `"ngram"` proposer configuration, and the
+    /// request's sampling mode is supported by greedy verification.
+    pub fn speculative_ngram_config(&self) -> Option<&SpeculativeDecodingConfig> {
+        let cfg = self.speculative_decoding.as_ref()?;
+        if cfg.enabled
+            && cfg.num_speculative_tokens > 0
+            && cfg.proposer == "ngram"
+            && cfg.min_ngram > 0
+            && cfg.max_ngram >= cfg.min_ngram
+            && self.supports_greedy_speculative_verification()
+        {
+            Some(cfg)
+        } else {
+            None
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.n == 0 {
             return Err(CoreError::InvalidSamplingParams("n must be >= 1".into()));
@@ -299,6 +427,56 @@ impl SamplingParams {
             return Err(CoreError::InvalidSamplingParams(
                 "n must be 1 when temperature is 0 (greedy)".into(),
             ));
+        }
+        if let Some(speculative) = &self.speculative_decoding {
+            speculative.validate()?;
+        }
+        if let Some(beam) = &self.beam_search {
+            beam.validate()?;
+            if self.n != 1 {
+                return Err(CoreError::InvalidSamplingParams("beam search requires n = 1".into()));
+            }
+            if self.best_of.is_some() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search cannot be combined with best_of".into(),
+                ));
+            }
+            if !self.stop.is_empty() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search does not support string stop sequences; use stop_token_ids instead"
+                        .into(),
+                ));
+            }
+            if self.structured_outputs.is_some() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search cannot be combined with structured outputs".into(),
+                ));
+            }
+            if self.speculative_decoding.as_ref().is_some_and(|config| config.enabled) {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search cannot be combined with speculative decoding".into(),
+                ));
+            }
+            if self.max_tokens == Some(0) {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search requires max_tokens >= 1".into(),
+                ));
+            }
+            if !self.bad_words.is_empty() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search does not support bad_words".into(),
+                ));
+            }
+            if self.logprobs.is_some() || self.prompt_logprobs.is_some() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search does not support logprobs or prompt_logprobs".into(),
+                ));
+            }
+            if self.reasoning_budget.is_some() {
+                return Err(CoreError::InvalidSamplingParams(
+                    "beam search cannot be combined with reasoning_budget".into(),
+                ));
+            }
         }
         if let Some(structured_outputs) = &self.structured_outputs {
             structured_outputs.validate()?;
@@ -506,6 +684,211 @@ mod tests {
         assert_eq!(back.n, 3);
         assert_eq!(back.stop.len(), 2);
         assert_eq!(back.seed, Some(42));
+    }
+
+    #[test]
+    fn speculative_ngram_config_requires_greedy_and_valid_ngram_bounds() {
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            speculative_decoding: Some(SpeculativeDecodingConfig::default()),
+            ..SamplingParams::default()
+        };
+        assert!(greedy.supports_greedy_speculative_verification());
+        assert!(greedy.speculative_ngram_config().is_some());
+
+        let top_k_1 = SamplingParams {
+            temperature: 0.8,
+            top_k: 1,
+            speculative_decoding: Some(SpeculativeDecodingConfig::default()),
+            ..SamplingParams::default()
+        };
+        assert!(top_k_1.supports_greedy_speculative_verification());
+        assert!(top_k_1.speculative_ngram_config().is_some());
+
+        // Stochastic sampling must fall back safely.
+        let stochastic = SamplingParams {
+            temperature: 0.7,
+            top_k: -1,
+            speculative_decoding: Some(SpeculativeDecodingConfig::default()),
+            ..SamplingParams::default()
+        };
+        assert!(!stochastic.supports_greedy_speculative_verification());
+        assert!(stochastic.speculative_ngram_config().is_none());
+
+        // Invalid n-gram bounds must not reach NGramProposer::new.
+        let bad_bounds = SamplingParams {
+            temperature: 0.0,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                min_ngram: 0,
+                max_ngram: 2,
+                ..SpeculativeDecodingConfig::default()
+            }),
+            ..SamplingParams::default()
+        };
+        assert!(bad_bounds.speculative_ngram_config().is_none());
+
+        let inverted_bounds = SamplingParams {
+            temperature: 0.0,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                min_ngram: 4,
+                max_ngram: 2,
+                ..SpeculativeDecodingConfig::default()
+            }),
+            ..SamplingParams::default()
+        };
+        assert!(inverted_bounds.speculative_ngram_config().is_none());
+
+        // Non-ngram proposer is not active on this path.
+        let draft_model = SamplingParams {
+            temperature: 0.0,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                proposer: "draft_model".to_string(),
+                ..SpeculativeDecodingConfig::default()
+            }),
+            ..SamplingParams::default()
+        };
+        assert!(draft_model.speculative_ngram_config().is_none());
+    }
+
+    #[test]
+    fn speculative_decoding_validation_rejects_enabled_unsupported_proposers_and_bad_bounds() {
+        let valid = SamplingParams {
+            temperature: 0.0,
+            speculative_decoding: Some(SpeculativeDecodingConfig::default()),
+            ..SamplingParams::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        for unsupported in ["draft_model", "eagle", "dflash", "unknown"] {
+            let enabled = SamplingParams {
+                temperature: 0.0,
+                speculative_decoding: Some(SpeculativeDecodingConfig {
+                    proposer: unsupported.to_string(),
+                    ..SpeculativeDecodingConfig::default()
+                }),
+                ..SamplingParams::default()
+            };
+            let err = enabled.validate().unwrap_err().to_string();
+            assert!(err.contains("unsupported speculative decoding proposer"), "{err}");
+
+            // Disabled configurations remain inert.
+            let disabled = SamplingParams {
+                temperature: 0.0,
+                speculative_decoding: Some(SpeculativeDecodingConfig {
+                    enabled: false,
+                    proposer: unsupported.to_string(),
+                    num_speculative_tokens: 0,
+                    min_ngram: 5,
+                    max_ngram: 1,
+                }),
+                ..SamplingParams::default()
+            };
+            assert!(disabled.validate().is_ok());
+        }
+
+        let zero_drafts = SpeculativeDecodingConfig {
+            num_speculative_tokens: 0,
+            ..SpeculativeDecodingConfig::default()
+        };
+        assert!(zero_drafts.validate().unwrap_err().to_string().contains("num_speculative_tokens"));
+
+        let zero_min =
+            SpeculativeDecodingConfig { min_ngram: 0, ..SpeculativeDecodingConfig::default() };
+        assert!(zero_min.validate().unwrap_err().to_string().contains("min_ngram"));
+
+        let inverted = SpeculativeDecodingConfig {
+            min_ngram: 4,
+            max_ngram: 2,
+            ..SpeculativeDecodingConfig::default()
+        };
+        assert!(inverted.validate().unwrap_err().to_string().contains("max_ngram"));
+    }
+
+    #[test]
+    fn beam_search_params_validation_and_serde_roundtrip() {
+        for width in [0, 1, MAX_BEAM_WIDTH + 1] {
+            let params = SamplingParams {
+                beam_search: Some(BeamSearchParams {
+                    beam_width: width,
+                    ..BeamSearchParams::default()
+                }),
+                ..SamplingParams::default()
+            };
+            assert!(params.validate().unwrap_err().to_string().contains("beam_width"));
+        }
+
+        for penalty in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let params = SamplingParams {
+                beam_search: Some(BeamSearchParams {
+                    beam_width: 2,
+                    length_penalty: penalty,
+                    early_stopping: false,
+                }),
+                ..SamplingParams::default()
+            };
+            assert!(params.validate().unwrap_err().to_string().contains("length_penalty"));
+        }
+
+        let valid = SamplingParams {
+            temperature: 0.0,
+            beam_search: Some(BeamSearchParams {
+                beam_width: 4,
+                length_penalty: 1.25,
+                early_stopping: true,
+            }),
+            ..SamplingParams::default()
+        };
+        assert!(valid.validate().is_ok());
+        assert!(!valid.supports_greedy_speculative_verification());
+        let json = serde_json::to_string(&valid).unwrap();
+        let back: SamplingParams = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.beam_search, valid.beam_search);
+    }
+
+    #[test]
+    fn beam_search_rejects_incompatible_sampling_modes() {
+        let beam = Some(BeamSearchParams::default());
+        let cases = [
+            SamplingParams { n: 2, beam_search: beam.clone(), ..Default::default() },
+            SamplingParams { best_of: Some(2), beam_search: beam.clone(), ..Default::default() },
+            SamplingParams {
+                stop: vec!["END".into()],
+                beam_search: beam.clone(),
+                ..Default::default()
+            },
+            SamplingParams {
+                structured_outputs: Some(StructuredOutputParams {
+                    json_object: Some(true),
+                    ..Default::default()
+                }),
+                beam_search: beam.clone(),
+                ..Default::default()
+            },
+            SamplingParams {
+                speculative_decoding: Some(SpeculativeDecodingConfig::default()),
+                beam_search: beam.clone(),
+                ..Default::default()
+            },
+            SamplingParams { max_tokens: Some(0), beam_search: beam.clone(), ..Default::default() },
+            SamplingParams {
+                bad_words: vec!["bad".into()],
+                beam_search: beam.clone(),
+                ..Default::default()
+            },
+            SamplingParams { logprobs: Some(1), beam_search: beam.clone(), ..Default::default() },
+            SamplingParams {
+                reasoning_budget: Some(ReasoningBudget {
+                    start_token_id: 1,
+                    end_token_id: 2,
+                    max_tokens: 4,
+                }),
+                beam_search: beam,
+                ..Default::default()
+            },
+        ];
+        for params in cases {
+            assert!(params.validate().is_err(), "expected validation failure for {params:?}");
+        }
     }
 
     // --- RequestStatus transitions ---

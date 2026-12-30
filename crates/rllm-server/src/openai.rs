@@ -1,6 +1,6 @@
 //! OpenAI-compatible protocol types and conversion functions.
 
-use rllm_core::request::StructuredOutputParams;
+use rllm_core::request::{BeamSearchParams, StructuredOutputParams};
 use serde::{Deserialize, Serialize};
 
 // ── Request types ──────────────────────────────────────────────────────────
@@ -177,6 +177,15 @@ pub struct ChatCompletionRequest {
     /// thinking toggle. Unrecognized keys are ignored by the template.
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Optional deterministic beam search width (`2..=8`).
+    #[serde(default)]
+    pub beam_width: Option<usize>,
+    /// Optional length penalty exponent for beam search (default `1.0`).
+    #[serde(default)]
+    pub length_penalty: Option<f32>,
+    /// Optional early stopping flag for beam search (default `false`).
+    #[serde(default)]
+    pub early_stopping: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +228,8 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub stop: Option<StopSequence>,
     #[serde(default)]
     pub n: Option<u32>,
@@ -234,6 +245,15 @@ pub struct CompletionRequest {
     pub structured_outputs: Option<StructuredOutputParams>,
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
+    /// Optional deterministic beam search width (`2..=8`).
+    #[serde(default)]
+    pub beam_width: Option<usize>,
+    /// Optional length penalty exponent for beam search (default `1.0`).
+    #[serde(default)]
+    pub length_penalty: Option<f32>,
+    /// Optional early stopping flag for beam search (default `false`).
+    #[serde(default)]
+    pub early_stopping: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +329,22 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChunkChoice>,
+    /// Present only on the final chunk, and only when the request set
+    /// `stream_options: {"include_usage": true}`, matching OpenAI's
+    /// streaming usage behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_time: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
     /// Present only on the final chunk, and only when the request set
     /// `stream_options: {"include_usage": true}`, matching OpenAI's
     /// streaming usage behavior.
@@ -470,6 +506,13 @@ pub fn chat_request_to_sampling_params(req: &ChatCompletionRequest) -> SamplingP
         .or_else(|| {
             request_structured_outputs(req.structured_outputs.clone(), req.response_format.as_ref())
         });
+    if let Some(beam_width) = req.beam_width {
+        params.beam_search = Some(BeamSearchParams {
+            beam_width,
+            length_penalty: req.length_penalty.unwrap_or(1.0),
+            early_stopping: req.early_stopping.unwrap_or(false),
+        });
+    }
     params
 }
 
@@ -602,7 +645,29 @@ pub fn completion_request_to_sampling_params(req: &CompletionRequest) -> Samplin
     params.stop = extract_stop_strings(&req.stop);
     params.structured_outputs =
         request_structured_outputs(req.structured_outputs.clone(), req.response_format.as_ref());
+    if let Some(beam_width) = req.beam_width {
+        params.beam_search = Some(BeamSearchParams {
+            beam_width,
+            length_penalty: req.length_penalty.unwrap_or(1.0),
+            early_stopping: req.early_stopping.unwrap_or(false),
+        });
+    }
     params
+}
+
+pub fn validate_beam_search_request(
+    beam_width: Option<usize>,
+    length_penalty: Option<f32>,
+    early_stopping: Option<bool>,
+    stream: Option<bool>,
+) -> Result<(), String> {
+    if beam_width.is_none() && (length_penalty.is_some() || early_stopping.is_some()) {
+        return Err("length_penalty and early_stopping require beam_width to be set".into());
+    }
+    if beam_width.is_some() && stream == Some(true) {
+        return Err("streaming is not supported with beam search".into());
+    }
+    Ok(())
 }
 
 pub fn validate_structured_output_request(
@@ -615,11 +680,17 @@ pub fn validate_structured_output_request(
     Ok(())
 }
 
+/// Upper bound on `n` (number of choices per request) accepted by the HTTP/gRPC API.
+pub const MAX_COMPLETION_CHOICES: u32 = 128;
+
 /// Validates the derived sampling params and, if present, compiles the
 /// structured-output constraint once so invalid grammars fail the request
 /// up front (HTTP 400 / gRPC INVALID_ARGUMENT) rather than inside the engine.
 pub fn validate_request_sampling_params(params: &SamplingParams) -> Result<(), String> {
     params.validate().map_err(|error| format!("invalid sampling params: {error}"))?;
+    if params.n > MAX_COMPLETION_CHOICES {
+        return Err(format!("invalid sampling params: n must be <= {MAX_COMPLETION_CHOICES}"));
+    }
     #[cfg(not(feature = "structured"))]
     if params.structured_outputs.is_some() {
         return Err("structured output support requires the structured-outputs or guidance \
@@ -1208,6 +1279,9 @@ mod tests {
             tool_choice: None,
             parallel_tool_calls: None,
             chat_template_kwargs: None,
+            beam_width: None,
+            length_penalty: None,
+            early_stopping: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: ChatCompletionRequest = serde_json::from_str(&json).unwrap();
@@ -1347,6 +1421,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stream: None,
+            stream_options: None,
             stop: None,
             n: None,
             logprobs: None,
@@ -1355,10 +1430,39 @@ mod tests {
             seed: None,
             structured_outputs: None,
             response_format: None,
+            beam_width: None,
+            length_penalty: None,
+            early_stopping: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: CompletionRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.model, "test-model");
+        assert!(back.stream_options.is_none());
+
+        let with_opts: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "prompt": ["a", "b"],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }))
+        .unwrap();
+        assert_eq!(with_opts.stream, Some(true));
+        assert!(with_opts.stream_options.unwrap().include_usage);
+
+        let chunk = CompletionChunk {
+            id: "cmpl-1".into(),
+            object: "text_completion".into(),
+            created: 123,
+            model: "test-model".into(),
+            choices: vec![CompletionChoice { index: 0, text: "hi".into(), finish_reason: None }],
+            usage: None,
+            generation_time: None,
+        };
+        let chunk_json = serde_json::to_string(&chunk).unwrap();
+        assert!(!chunk_json.contains("\"usage\""));
+        let chunk_back: CompletionChunk = serde_json::from_str(&chunk_json).unwrap();
+        assert_eq!(chunk_back.object, "text_completion");
+        assert_eq!(chunk_back.choices.len(), 1);
     }
 
     #[test]
@@ -1501,6 +1605,9 @@ mod tests {
             tool_choice: Some(ToolChoice::Mode(ToolChoiceMode::Required)),
             parallel_tool_calls: None,
             chat_template_kwargs: None,
+            beam_width: None,
+            length_penalty: None,
+            early_stopping: None,
         };
         let schema = tools_json_schema(req.tools.as_deref().unwrap(), None);
         let params = &schema["items"]["anyOf"][0]["properties"]["parameters"];

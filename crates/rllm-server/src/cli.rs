@@ -158,6 +158,62 @@ pub struct ServeArgs {
     /// following.
     #[arg(long, default_value_t = false)]
     pub enable_auto_tool_choice: bool,
+
+    /// Enable N-gram speculative decoding for eligible greedy requests.
+    /// Stochastic, multi-choice (`n > 1`), and structured-output requests
+    /// safely fall back to standard decoding.
+    #[arg(long, default_value_t = false)]
+    pub enable_speculative_ngram: bool,
+
+    /// Number of speculative draft tokens to propose per step when N-gram
+    /// speculative decoding is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub num_speculative_tokens: usize,
+
+    /// Minimum n-gram length for N-gram speculative decoding.
+    #[arg(long, default_value_t = 2)]
+    pub speculative_ngram_min: usize,
+
+    /// Maximum n-gram length for N-gram speculative decoding.
+    #[arg(long, default_value_t = 4)]
+    pub speculative_ngram_max: usize,
+}
+
+impl ServeArgs {
+    /// Validate N-gram speculative decoding CLI options and return the
+    /// server-wide default configuration when `--enable-speculative-ngram`
+    /// is enabled.
+    pub fn speculative_decoding_config(
+        &self,
+    ) -> Result<Option<rllm_core::request::SpeculativeDecodingConfig>, String> {
+        if self.num_speculative_tokens == 0 {
+            return Err("--num-speculative-tokens must be >= 1".to_string());
+        }
+        if self.speculative_ngram_min == 0 {
+            return Err("--speculative-ngram-min must be >= 1".to_string());
+        }
+        if self.speculative_ngram_max == 0 {
+            return Err("--speculative-ngram-max must be >= 1".to_string());
+        }
+        if self.speculative_ngram_max < self.speculative_ngram_min {
+            return Err(format!(
+                "--speculative-ngram-max ({}) must be >= --speculative-ngram-min ({})",
+                self.speculative_ngram_max, self.speculative_ngram_min
+            ));
+        }
+        if !self.enable_speculative_ngram {
+            return Ok(None);
+        }
+        let config = rllm_core::request::SpeculativeDecodingConfig {
+            enabled: true,
+            proposer: "ngram".to_string(),
+            num_speculative_tokens: self.num_speculative_tokens,
+            min_ngram: self.speculative_ngram_min,
+            max_ngram: self.speculative_ngram_max,
+        };
+        config.validate().map_err(|err| err.to_string())?;
+        Ok(Some(config))
+    }
 }
 
 fn parse_gpu_utilization(s: &str) -> Result<f32, String> {
@@ -166,4 +222,103 @@ fn parse_gpu_utilization(s: &str) -> Result<f32, String> {
         return Err(format!("gpu_memory_utilization must be in range 0.01..=1.0, got {val}"));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_serve(args: &[&str]) -> ServeArgs {
+        let Cli::Serve(serve) = Cli::try_parse_from(args).expect("CLI arguments should parse");
+        serve
+    }
+
+    #[test]
+    fn speculative_ngram_defaults_off_with_valid_bounds() {
+        let args = parse_serve(&["rllm", "serve", "test-model"]);
+        assert!(!args.enable_speculative_ngram);
+        assert_eq!(args.num_speculative_tokens, 3);
+        assert_eq!(args.speculative_ngram_min, 2);
+        assert_eq!(args.speculative_ngram_max, 4);
+        assert_eq!(args.speculative_decoding_config().unwrap(), None);
+    }
+
+    #[test]
+    fn speculative_ngram_flag_parses_custom_values() {
+        let args = parse_serve(&[
+            "rllm",
+            "serve",
+            "test-model",
+            "--enable-speculative-ngram",
+            "--num-speculative-tokens",
+            "5",
+            "--speculative-ngram-min",
+            "3",
+            "--speculative-ngram-max",
+            "6",
+        ]);
+        assert!(args.enable_speculative_ngram);
+        let cfg = args.speculative_decoding_config().unwrap().expect("expected config");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.proposer, "ngram");
+        assert_eq!(cfg.num_speculative_tokens, 5);
+        assert_eq!(cfg.min_ngram, 3);
+        assert_eq!(cfg.max_ngram, 6);
+    }
+
+    #[test]
+    fn speculative_ngram_rejects_zero_or_unordered_values() {
+        let zero_drafts = parse_serve(&[
+            "rllm",
+            "serve",
+            "test-model",
+            "--enable-speculative-ngram",
+            "--num-speculative-tokens",
+            "0",
+        ]);
+        assert!(
+            zero_drafts
+                .speculative_decoding_config()
+                .unwrap_err()
+                .contains("--num-speculative-tokens")
+        );
+
+        let zero_min = parse_serve(&[
+            "rllm",
+            "serve",
+            "test-model",
+            "--enable-speculative-ngram",
+            "--speculative-ngram-min",
+            "0",
+        ]);
+        assert!(
+            zero_min.speculative_decoding_config().unwrap_err().contains("--speculative-ngram-min")
+        );
+
+        let zero_max = parse_serve(&[
+            "rllm",
+            "serve",
+            "test-model",
+            "--enable-speculative-ngram",
+            "--speculative-ngram-max",
+            "0",
+        ]);
+        assert!(
+            zero_max.speculative_decoding_config().unwrap_err().contains("--speculative-ngram-max")
+        );
+
+        let inverted = parse_serve(&[
+            "rllm",
+            "serve",
+            "test-model",
+            "--enable-speculative-ngram",
+            "--speculative-ngram-min",
+            "5",
+            "--speculative-ngram-max",
+            "3",
+        ]);
+        let err = inverted.speculative_decoding_config().unwrap_err();
+        assert!(err.contains("--speculative-ngram-max"));
+        assert!(err.contains("--speculative-ngram-min"));
+    }
 }

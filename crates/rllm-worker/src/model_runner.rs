@@ -132,6 +132,53 @@ impl ModelRunner {
         self.request_states.get_mut(request_id).map(|s| &mut s.kv_cache)
     }
 
+    /// Truncate per-request eager Candle KV cache tensors back to `valid_len`
+    /// along the sequence dimension (dim 2) after speculative draft rejection
+    /// or a failed step.
+    #[cfg(feature = "candle-backend")]
+    pub fn truncate_kv_cache(&mut self, request_id: &RequestId, valid_len: usize) -> Result<()> {
+        let state = self
+            .request_states
+            .get_mut(request_id)
+            .ok_or_else(|| anyhow::anyhow!("request {:?} not found", request_id))?;
+
+        for (layer_idx, layer_kv) in state.kv_cache.iter_mut().enumerate() {
+            if valid_len == 0 {
+                *layer_kv = None;
+                continue;
+            }
+            if let Some((k, v)) = layer_kv.as_mut() {
+                let k_len = k.dim(2).with_context(|| {
+                    format!(
+                        "reading key cache seq dim for request {:?} layer {layer_idx}",
+                        request_id
+                    )
+                })?;
+                let v_len = v.dim(2).with_context(|| {
+                    format!(
+                        "reading value cache seq dim for request {:?} layer {layer_idx}",
+                        request_id
+                    )
+                })?;
+                anyhow::ensure!(
+                    k_len == v_len,
+                    "KV cache length mismatch for request {:?} layer {layer_idx}: k={k_len}, v={v_len}",
+                    request_id
+                );
+                anyhow::ensure!(
+                    valid_len <= k_len,
+                    "cannot truncate KV cache for request {:?} layer {layer_idx} to {valid_len}: current length is {k_len}",
+                    request_id
+                );
+                if k_len > valid_len {
+                    *k = k.narrow(2, 0, valid_len)?.contiguous()?;
+                    *v = v.narrow(2, 0, valid_len)?.contiguous()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Store a generated token for a running request.
     pub fn store_generated_token(&mut self, request_id: &RequestId, token_id: u32) -> Result<()> {
         let state = self
@@ -203,6 +250,7 @@ impl ModelRunner {
         }
         for rid in &scheduler_output.preempted {
             self.prefix_cached_transition_requests.remove(rid);
+            self.speculative_drafts.remove(rid);
             if let Some(state) = self.request_states.get_mut(rid) {
                 state.prompt_token_ids.append(&mut state.generated_token_ids);
                 state.num_computed_tokens = 0;
@@ -309,10 +357,13 @@ impl ModelRunner {
                     .unwrap_or_else(|| *state.prompt_token_ids.last().unwrap_or(&0));
                 req_tokens = vec![last_token];
 
-                // Check for speculative draft tokens to extend the decode input.
-                let draft_tokens = self.speculative_drafts.remove(rid);
-                if let Some(ref drafts) = draft_tokens {
-                    req_tokens.extend_from_slice(drafts);
+                // Consume speculative draft tokens for this step only (never
+                // leave stale drafts for subsequent steps) and cap to the
+                // scheduler's allocated token budget for this sequence.
+                let max_drafts = n_scheduled.saturating_sub(1);
+                if let Some(drafts) = self.speculative_drafts.remove(rid) {
+                    let take_len = drafts.len().min(max_drafts);
+                    req_tokens.extend_from_slice(&drafts[..take_len]);
                 }
 
                 let n_req = req_tokens.len();
@@ -320,14 +371,6 @@ impl ModelRunner {
                     .map(|j| u32::try_from(computed + j).context("position exceeds u32"))
                     .collect::<Result<Vec<_>>>()?;
                 num_decode_tokens += n_req;
-
-                // If we used drafts, re-insert any unused portion
-                // (the executor will handle verification and store accepted drafts).
-                if let Some(drafts) = draft_tokens {
-                    if !drafts.is_empty() {
-                        self.speculative_drafts.insert(*rid, drafts);
-                    }
-                }
             }
 
             let n_tokens = req_tokens.len();
@@ -2129,6 +2172,155 @@ mod tests {
 
         runner.remove_request(&rid);
         assert!(runner.get_kv_cache_mut(&rid).is_none());
+    }
+
+    #[test]
+    fn speculative_rejection_at_first_draft_advances_one_and_overwrites_rejected_slot() {
+        let mut runner = ModelRunner::new(test_model_config(), 4);
+        let rid = RequestId::new();
+        runner.add_request(rid, vec![10, 20, 30, 40]); // 4 prompt tokens
+        runner.advance_computed(&rid, 4).unwrap();
+        runner.store_generated_token(&rid, 50).unwrap(); // position 4 not yet computed
+
+        // Propose 3 drafts [60, 70, 80] for speculative step (4 scheduled tokens).
+        runner.set_speculative_drafts(rid, vec![60, 70, 80]);
+        let blocks = vec![BlockId(0), BlockId(1)];
+        let spec_out = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 4)]),
+            HashMap::from([(rid, blocks.clone())]),
+        );
+        let spec_batch = runner.build_tensors(&spec_out).unwrap();
+        assert_eq!(spec_batch.token_ids, vec![50, 60, 70, 80]);
+        assert_eq!(spec_batch.positions, vec![4, 5, 6, 7]);
+        assert_eq!(spec_batch.slot_mappings, vec![4, 5, 6, 7]);
+        // Drafts must be consumed so they never leak to the next step.
+        assert!(!runner.has_speculative_drafts(&rid));
+
+        // Rejection at first draft: replacement token 99 emitted, only position 4 is valid.
+        runner.store_generated_token(&rid, 99).unwrap();
+        runner.advance_computed(&rid, 1).unwrap();
+        assert_eq!(runner.num_computed(&rid), 5);
+
+        // Next batch must start at position 5, consume replacement token 99, and
+        // overwrite slot 5 (the first rejected draft's slot).
+        let next_out = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 1)]),
+            HashMap::from([(rid, blocks)]),
+        );
+        let next_batch = runner.build_tensors(&next_out).unwrap();
+        assert_eq!(next_batch.token_ids, vec![99]);
+        assert_eq!(next_batch.positions, vec![5]);
+        assert_eq!(next_batch.seq_lens, vec![6]);
+        assert_eq!(next_batch.slot_mappings, vec![5]);
+    }
+
+    #[test]
+    fn speculative_rejection_at_later_draft_and_full_acceptance_next_batch_positions() {
+        let mut runner = ModelRunner::new(test_model_config(), 4);
+        let rid = RequestId::new();
+        runner.add_request(rid, vec![1, 2, 3, 4]);
+        runner.advance_computed(&rid, 4).unwrap();
+        runner.store_generated_token(&rid, 5).unwrap();
+
+        // Step 1: drafts [6, 7, 8]; accept [6] and reject 7 with replacement 70 (valid_positions = 2).
+        runner.set_speculative_drafts(rid, vec![6, 7, 8]);
+        let blocks = vec![BlockId(0), BlockId(1), BlockId(2)];
+        let out1 = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 4)]),
+            HashMap::from([(rid, blocks.clone())]),
+        );
+        let batch1 = runner.build_tensors(&out1).unwrap();
+        assert_eq!(batch1.positions, vec![4, 5, 6, 7]);
+
+        runner.store_generated_token(&rid, 6).unwrap();
+        runner.store_generated_token(&rid, 70).unwrap();
+        runner.advance_computed(&rid, 2).unwrap();
+        assert_eq!(runner.num_computed(&rid), 6);
+
+        // Step 2: full acceptance of drafts [71, 72] plus bonus 73 (valid_positions = 3).
+        runner.set_speculative_drafts(rid, vec![71, 72]);
+        let out2 = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 3)]),
+            HashMap::from([(rid, blocks.clone())]),
+        );
+        let batch2 = runner.build_tensors(&out2).unwrap();
+        // Starts at position 6 with replacement token 70, overwriting rejected slot 6.
+        assert_eq!(batch2.token_ids, vec![70, 71, 72]);
+        assert_eq!(batch2.positions, vec![6, 7, 8]);
+        assert_eq!(batch2.slot_mappings, vec![6, 7, 8]);
+
+        runner.store_generated_token(&rid, 71).unwrap();
+        runner.store_generated_token(&rid, 72).unwrap();
+        runner.store_generated_token(&rid, 73).unwrap();
+        runner.advance_computed(&rid, 3).unwrap();
+        assert_eq!(runner.num_computed(&rid), 9);
+
+        // Step 3: normal decode starts at position 9 with bonus token 73.
+        let out3 = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 1)]),
+            HashMap::from([(rid, blocks)]),
+        );
+        let batch3 = runner.build_tensors(&out3).unwrap();
+        assert_eq!(batch3.token_ids, vec![73]);
+        assert_eq!(batch3.positions, vec![9]);
+        assert_eq!(batch3.seq_lens, vec![10]);
+        assert_eq!(batch3.slot_mappings, vec![9]);
+    }
+
+    #[test]
+    #[cfg(feature = "candle-backend")]
+    fn truncate_kv_cache_drops_rejected_draft_positions_and_preserves_prefix() {
+        let mut cfg = test_model_config();
+        cfg.num_layers = 2;
+        let mut runner = ModelRunner::new(cfg, 4);
+        let rid = RequestId::new();
+        runner.add_request(rid, vec![1, 2]);
+
+        let device = candle_core::Device::Cpu;
+        // Shape [batch=1, heads=1, seq_len=5, head_dim=2] representing 2 valid + 3 rejected slots.
+        let k = candle_core::Tensor::arange(0f32, 10f32, &device)
+            .unwrap()
+            .reshape((1, 1, 5, 2))
+            .unwrap();
+        let v = candle_core::Tensor::arange(100f32, 110f32, &device)
+            .unwrap()
+            .reshape((1, 1, 5, 2))
+            .unwrap();
+        {
+            let kv = runner.get_kv_cache_mut(&rid).unwrap();
+            kv[0] = Some((k.clone(), v.clone()));
+            kv[1] = Some((k, v));
+        }
+
+        runner.truncate_kv_cache(&rid, 2).unwrap();
+
+        let kv = runner.get_kv_cache_mut(&rid).unwrap();
+        for layer in kv.iter() {
+            let (tk, tv) = layer.as_ref().expect("truncated layer must remain present");
+            assert_eq!(tk.dims(), &[1, 1, 2, 2]);
+            assert_eq!(tv.dims(), &[1, 1, 2, 2]);
+            assert_eq!(
+                tk.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                vec![0.0, 1.0, 2.0, 3.0]
+            );
+            assert_eq!(
+                tv.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                vec![100.0, 101.0, 102.0, 103.0]
+            );
+        }
+
+        // Truncating beyond current length must fail explicitly.
+        assert!(runner.truncate_kv_cache(&rid, 4).is_err());
     }
 
     // ── CUDA graph state, eligibility, and exact-shape tests ──

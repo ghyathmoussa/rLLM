@@ -439,13 +439,16 @@ impl InferenceService for GrpcInferenceService {
             if let Some(runtime) = runtime {
                 let prompt = match &req.prompt {
                     PromptInput::Single(text) => text.clone(),
-                    PromptInput::Multiple(items) => items.join("\n"),
+                    PromptInput::Multiple(_) => Err(Status::invalid_argument(
+                        "gRPC currently only supports a single prompt",
+                    ))?,
                 };
                 let token_ids =
                     runtime.tokenizer.encode(prompt.clone(), true).await.map_err(|e| {
                         Status::internal(format!("failed to tokenize completion prompt: {e}"))
                     })?;
-                let sampling_params = completion_request_to_sampling_params(&req);
+                let mut sampling_params = completion_request_to_sampling_params(&req);
+                runtime.apply_default_speculative_decoding(&mut sampling_params);
                 sampling_params
                     .validate()
                     .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
@@ -548,7 +551,8 @@ async fn run_chat_completion(
         .encode(prompt.clone(), false)
         .await
         .map_err(|e| Status::internal(format!("failed to tokenize chat prompt: {e}")))?;
-    let sampling_params = chat_request_to_sampling_params(&req);
+    let mut sampling_params = chat_request_to_sampling_params(&req);
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
     sampling_params
         .validate()
         .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
@@ -583,7 +587,8 @@ async fn start_chat_stream(
         .encode(prompt.clone(), false)
         .await
         .map_err(|e| Status::internal(format!("failed to tokenize chat prompt: {e}")))?;
-    let sampling_params = chat_request_to_sampling_params(&req);
+    let mut sampling_params = chat_request_to_sampling_params(&req);
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
     sampling_params
         .validate()
         .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
@@ -711,6 +716,9 @@ fn proto_to_chat_request(
             req.chat_template_kwargs_json.as_deref(),
             "chat_template_kwargs_json",
         )?,
+        beam_width: None,
+        length_penalty: None,
+        early_stopping: None,
     })
 }
 
@@ -733,7 +741,11 @@ fn validate_structured(
 ) -> Result<(), Status> {
     openai::validate_structured_output_request(structured_outputs, response_format)
         .map_err(Status::invalid_argument)?;
-    openai::validate_request_sampling_params(sampling_params).map_err(Status::invalid_argument)
+    openai::validate_request_sampling_params(sampling_params).map_err(Status::invalid_argument)?;
+    if sampling_params.n != 1 {
+        return Err(Status::invalid_argument("gRPC currently only supports n = 1"));
+    }
+    Ok(())
 }
 
 fn proto_to_tool_call(call: pb::ToolCall) -> Result<openai::ToolCall, String> {
@@ -756,6 +768,7 @@ fn proto_to_completion_request(
         top_p: req.top_p,
         max_tokens: req.max_tokens,
         stream: Some(false),
+        stream_options: None,
         stop: stop_sequence(req.stop),
         n: req.n,
         logprobs: req.logprobs,
@@ -770,6 +783,9 @@ fn proto_to_completion_request(
             req.response_format_json.as_deref(),
             "response_format_json",
         )?,
+        beam_width: None,
+        length_penalty: None,
+        early_stopping: None,
     })
 }
 
@@ -1124,6 +1140,35 @@ mod tests {
         let mut req = chat_request("hello");
         req.structured_outputs_json = Some(r#"{"choice":["a"],"regex":"a"}"#.to_string());
         let err = service.chat_completion(Request::new(req)).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn grpc_rejects_multi_choice_requests() {
+        let service = GrpcInferenceService::new(test_state(None));
+
+        let mut chat_req = chat_request("hello");
+        chat_req.n = Some(2);
+        chat_req.temperature = Some(0.8);
+        let err = service.chat_completion(Request::new(chat_req)).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        let cmpl_req = pb::CompletionRequest {
+            model: "test-model".to_string(),
+            prompt: "hello".to_string(),
+            temperature: Some(0.8),
+            top_p: None,
+            max_tokens: Some(4),
+            stop: vec![],
+            n: Some(2),
+            logprobs: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            seed: None,
+            structured_outputs_json: None,
+            response_format_json: None,
+        };
+        let err = service.completion(Request::new(cmpl_req)).await.unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
     }
 

@@ -24,7 +24,6 @@ struct EngineRequest {
 }
 
 impl EngineRequest {
-    #[expect(dead_code)]
     fn num_tokens(&self) -> usize {
         self.prompt_token_ids.len() + self.generated_token_ids.len()
     }
@@ -214,10 +213,12 @@ impl EngineCore {
                 continue;
             }
             let mut finished = None;
+            let mut emitted_token_ids = Vec::with_capacity(per_req.token_ids.len());
 
             for &token_id in &per_req.token_ids {
                 if let Some(req) = self.requests.get_mut(&request_id) {
                     req.generated_token_ids.push(token_id);
+                    emitted_token_ids.push(token_id);
 
                     // TTFT: record time from arrival to first generated token.
                     if !req.first_token_generated {
@@ -229,7 +230,8 @@ impl EngineCore {
                     // Check stopping conditions.
                     let reached_eos =
                         self.stop_token_ids.contains(&token_id) && !req.sampling_params.ignore_eos;
-                    let reached_length = req.generated_token_ids.len() >= req.max_tokens as usize;
+                    let reached_length = req.generated_token_ids.len() >= req.max_tokens as usize
+                        || req.num_tokens() >= self.scheduler.max_model_len();
                     let hit_stop_token = req.sampling_params.stop_token_ids.contains(&token_id);
 
                     if reached_eos || hit_stop_token {
@@ -240,6 +242,21 @@ impl EngineCore {
                         break;
                     }
                 }
+            }
+
+            // Reconcile scheduler computed-token accounting when a speculative
+            // decode step accepted fewer tokens than were optimistically scheduled.
+            if finished.is_none()
+                && !scheduler_output.scheduled_new.contains(&request_id)
+                && !scheduler_output.continuing_prefill.contains(&request_id)
+                && let Some(&scheduled) = scheduler_output.num_scheduled_tokens.get(&request_id)
+                && per_req.token_ids.len() < scheduled
+            {
+                self.scheduler.rollback_unaccepted_tokens(
+                    request_id,
+                    scheduled,
+                    per_req.token_ids.len(),
+                );
             }
 
             // Build output for this request.
@@ -259,7 +276,7 @@ impl EngineCore {
                     outputs: vec![CompletionOutput {
                         index: 0,
                         text: String::new(),
-                        token_ids: per_req.token_ids.clone(),
+                        token_ids: emitted_token_ids,
                         finish_reason: finished,
                         logprobs: None,
                     }],
@@ -333,5 +350,146 @@ impl EngineCore {
     /// Ids of all currently loaded LoRA adapters.
     pub fn loaded_lora_adapter_ids(&self) -> Vec<String> {
         self.executor.loaded_lora_adapter_ids()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use rllm_core::{
+        config::{CacheConfig, PrefixHashAlgorithm, SchedulerConfig, SchedulingPolicy},
+        dtype::DType,
+        request::BeamSearchParams,
+    };
+    use rllm_executor::executor::{ExecutorOutput, PerRequestOutput};
+
+    use super::*;
+
+    struct MultiTokenStubExecutor {
+        responses: VecDeque<Vec<u32>>,
+    }
+
+    impl Executor for MultiTokenStubExecutor {
+        fn initialize(
+            &mut self,
+            _kv_cache_configs: &[rllm_cache::spec::KVCacheConfig],
+            _gpu_memory_utilization: f32,
+        ) -> Result<usize> {
+            Ok(16)
+        }
+
+        fn determine_available_memory(&self) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn execute_model(
+            &mut self,
+            scheduler_output: &rllm_scheduler::SchedulerOutput,
+        ) -> Result<ExecutorOutput> {
+            let mut per_request_outputs = Vec::new();
+            for &rid in &scheduler_output.scheduled_new {
+                let token_ids = self.responses.pop_front().unwrap_or_default();
+                let logprobs = vec![None; token_ids.len()];
+                per_request_outputs.push(PerRequestOutput { request_id: rid, token_ids, logprobs });
+            }
+            Ok(ExecutorOutput { per_request_outputs })
+        }
+
+        fn add_request(
+            &mut self,
+            _request_id: RequestId,
+            _prompt_token_ids: Vec<u32>,
+            _sampling_params: SamplingParams,
+            _lora_adapter_id: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn make_engine(max_model_len: usize, responses: Vec<Vec<u32>>) -> EngineCore {
+        let scheduler_config = SchedulerConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            max_num_scheduled_tokens: 64,
+            long_prefill_token_threshold: 64,
+            enable_chunked_prefill: true,
+            scheduling_policy: SchedulingPolicy::FCFS,
+            stream_interval: 1,
+            async_scheduling: false,
+        };
+        let cache_config = CacheConfig {
+            block_size: 4,
+            hash_block_size: 4,
+            gpu_memory_utilization: 0.9,
+            cpu_swap_bytes: 0,
+            cache_dtype: DType::F16,
+            num_gpu_blocks: 16,
+            enable_prefix_caching: true,
+            prefix_hash_algorithm: PrefixHashAlgorithm::Sha256Cbor,
+            sliding_window: None,
+        };
+        let scheduler = Scheduler::new(scheduler_config, &cache_config, 16, max_model_len);
+        let executor = Box::new(MultiTokenStubExecutor { responses: responses.into() });
+        EngineCore::new(executor, scheduler, 0).with_stop_token_ids(vec![0])
+    }
+
+    #[test]
+    fn engine_core_finishes_beam_outputs_on_eos_and_context_length() {
+        let mut engine = make_engine(5, vec![vec![3, 0], vec![12, 14]]);
+
+        // 1. Beam output ending on EOS -> FinishReason::Stop.
+        let eos_req = InferenceRequest {
+            request_id: RequestId::new(),
+            prompt: None,
+            token_ids: Some(vec![1, 2]),
+            messages: None,
+            sampling_params: SamplingParams {
+                temperature: 0.0,
+                max_tokens: Some(4),
+                beam_search: Some(BeamSearchParams::default()),
+                ..SamplingParams::default()
+            },
+            arrival_time: std::time::Instant::now(),
+            priority: 0,
+            stream: false,
+            cache_salt: None,
+            lora_adapter_id: None,
+        };
+        engine.add_request(eos_req).unwrap();
+        let out1 = engine.step();
+        assert_eq!(out1.len(), 1);
+        assert!(out1[0].finished);
+        assert_eq!(out1[0].outputs[0].token_ids, vec![3, 0]);
+        assert_eq!(out1[0].outputs[0].finish_reason, Some(FinishReason::Stop));
+        assert!(!engine.has_work());
+
+        // 2. Beam output capped by max_model_len=5 (prompt len=3, max_tokens=10 -> 2 tokens) -> FinishReason::Length.
+        let len_req = InferenceRequest {
+            request_id: RequestId::new(),
+            prompt: None,
+            token_ids: Some(vec![9, 10, 11]),
+            messages: None,
+            sampling_params: SamplingParams {
+                temperature: 0.0,
+                max_tokens: Some(10),
+                beam_search: Some(BeamSearchParams::default()),
+                ..SamplingParams::default()
+            },
+            arrival_time: std::time::Instant::now(),
+            priority: 0,
+            stream: false,
+            cache_salt: None,
+            lora_adapter_id: None,
+        };
+        engine.add_request(len_req).unwrap();
+        let out2 = engine.step();
+        assert_eq!(out2.len(), 1);
+        assert!(out2[0].finished);
+        assert_eq!(out2[0].outputs[0].token_ids, vec![12, 14]);
+        assert_eq!(out2[0].outputs[0].finish_reason, Some(FinishReason::Length));
+        assert!(!engine.has_work());
     }
 }

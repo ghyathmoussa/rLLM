@@ -358,6 +358,9 @@ fn to_openai_chat_request(
         tool_choice,
         parallel_tool_calls,
         chat_template_kwargs,
+        beam_width: None,
+        length_penalty: None,
+        early_stopping: None,
     })
 }
 
@@ -800,13 +803,14 @@ fn stream_messages_response(
     runtime: crate::server::ModelRuntime,
     prompt: String,
     token_ids: Vec<u32>,
-    sampling_params: rllm_core::request::SamplingParams,
+    mut sampling_params: rllm_core::request::SamplingParams,
     model: String,
     response_tools: Option<Vec<ChatCompletionTool>>,
     response_tool_choice: Option<ToolChoice>,
     reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
 ) -> axum::response::Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>
 {
+    runtime.apply_default_speculative_decoding(&mut sampling_params);
     let input_tokens = token_ids.len();
     let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
     let inference_req = rllm_core::request::InferenceRequest {

@@ -18,6 +18,10 @@ thiserror.workspace = true
 tracing.workspace = true
 candle-core = { workspace = true, optional = true }
 
+[dev-dependencies]
+rllm-tensor.workspace = true
+rllm-model = { path = "../rllm-model", version = "1.6.0", default-features = false }
+
 [features]
 default = []
 candle-backend = ["rllm-worker/candle-backend", "dep:candle-core"]

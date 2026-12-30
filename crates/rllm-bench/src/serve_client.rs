@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Which endpoint to benchmark.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeEndpoint {
     ChatCompletions,
     Completions,
@@ -81,7 +81,7 @@ pub async fn run_serve_benchmark(config: ServeBenchConfig) -> Result<BenchmarkMe
             let client = client.clone();
             let url = url.clone();
             let model = config.model.clone();
-            let endpoint = config.endpoint.clone();
+            let endpoint = config.endpoint;
             let max_tokens = config.max_tokens;
             let streaming = config.streaming;
             let input_tokens = config.input_tokens;
