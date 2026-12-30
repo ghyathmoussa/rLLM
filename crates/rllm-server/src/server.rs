@@ -1862,13 +1862,14 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
 
-        let guard = exec_state.lock().unwrap();
-        assert_eq!(guard.submissions.len(), 3);
-        assert_eq!(guard.submissions[0].sampling_params.speculative_decoding, Some(configured));
-        assert!(guard.submissions[0].sampling_params.speculative_ngram_config().is_none());
-        assert!(guard.submissions[1].sampling_params.speculative_ngram_config().is_none());
-        assert!(guard.submissions[2].sampling_params.speculative_ngram_config().is_none());
-        drop(guard);
+        {
+            let guard = exec_state.lock().unwrap();
+            assert_eq!(guard.submissions.len(), 3);
+            assert_eq!(guard.submissions[0].sampling_params.speculative_decoding, Some(configured));
+            assert!(guard.submissions[0].sampling_params.speculative_ngram_config().is_none());
+            assert!(guard.submissions[1].sampling_params.speculative_ngram_config().is_none());
+            assert!(guard.submissions[2].sampling_params.speculative_ngram_config().is_none());
+        }
 
         // When disabled on the runtime, greedy requests leave speculative_decoding as None.
         let (disabled_state, disabled_exec_state) =

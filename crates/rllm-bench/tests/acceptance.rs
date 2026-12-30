@@ -278,6 +278,9 @@ fn acceptance_openai_chat_completion() {
         tool_choice: None,
         parallel_tool_calls: None,
         chat_template_kwargs: None,
+        beam_width: None,
+        early_stopping: None,
+        length_penalty: None,
     };
 
     let params = rllm_server::openai::chat_request_to_sampling_params(&chat_req);
