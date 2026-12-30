@@ -194,3 +194,6 @@ rllm-engine = { path = "crates/rllm-engine", version = "1.6.0" }
 rllm-server = { path = "crates/rllm-server", version = "1.6.0" }
 rllm-bench = { path = "crates/rllm-bench", version = "1.6.0" }
 rllm-metrics = { path = "crates/rllm-metrics", version = "1.6.0" }
+
+[patch.crates-io]
+cudarc = { path = "vendor/cudarc" }

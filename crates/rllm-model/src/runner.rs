@@ -54,9 +54,30 @@ impl ModelRunner {
         model_dir: &std::path::Path,
         config: Option<ModelConfig>,
     ) -> Result<Self> {
-        let device =
-            Device::cuda_if_available(0).map_err(|e| anyhow::anyhow!("device init: {e}"))?;
+        let device = Self::select_default_device()?;
         Self::from_dir_path_with_device(model_dir, config, device)
+    }
+
+    /// Select the default execution device.
+    ///
+    /// On CUDA builds, prefer a non-default capture-capable CUDA stream
+    /// (`Device::new_cuda_with_stream(0)`) so CUDA graph capture is supported
+    /// without altering eager execution semantics; fall back to
+    /// `Device::cuda_if_available(0)` if CUDA is unavailable on the host.
+    fn select_default_device() -> Result<Device> {
+        #[cfg(feature = "cuda")]
+        {
+            match Device::new_cuda_with_stream(0) {
+                Ok(device) => return Ok(device),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "CUDA non-default stream unavailable; falling back to Device::cuda_if_available"
+                    );
+                }
+            }
+        }
+        Device::cuda_if_available(0).map_err(|e| anyhow::anyhow!("device init: {e}"))
     }
 
     fn from_dir_path_with_device(
@@ -195,6 +216,22 @@ impl ModelRunner {
         matches!(self.device, Device::Cuda(_))
     }
 
+    /// True when the model is loaded on a CUDA device backed by a non-default
+    /// (capture-capable) CUDA stream.
+    pub fn is_capture_capable_cuda_stream(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            match &self.device {
+                Device::Cuda(cuda_dev) => !cuda_dev.cuda_stream().cu_stream().is_null(),
+                _ => false,
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
     /// Run greedy generation on a tokenized prompt.
     pub fn generate(&self, prompt: &[u32], max_tokens: usize) -> Result<Vec<u32>> {
         self.model.generate(prompt, max_tokens)
@@ -224,6 +261,18 @@ impl ModelRunner {
         lora: Option<&crate::lora::LoraBatchMeta>,
     ) -> Result<candle_core::Tensor> {
         self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta, lora)
+    }
+
+    /// Decode-only paged forward pass using pre-allocated, address-stable
+    /// device buffers for `input_ids`, `positions`, and attention metadata.
+    pub fn forward_paged_graph_decode(
+        &self,
+        input_ids: &candle_core::Tensor,
+        positions_dev: &candle_core::Tensor,
+        gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<candle_core::Tensor> {
+        self.model.forward_paged_graph_decode(input_ids, positions_dev, gpu_kv_cache, device_meta)
     }
 }
 

@@ -60,6 +60,16 @@ pub struct ModelRunner {
     eos_token_id: u32,
     /// Speculative draft tokens per request, set by executor before building tensors.
     speculative_drafts: HashMap<RequestId, Vec<u32>>,
+    /// Whether the most recent `build_tensors` call saw any preempted requests.
+    last_step_had_preemption: bool,
+    /// Whether the most recent `build_tensors` call saw any finished requests.
+    last_step_had_finished: bool,
+    /// Requests whose prompt hit the prefix cache and have not yet completed
+    /// their first decode step after the prefix-cache transition.
+    prefix_cached_transition_requests: HashSet<RequestId>,
+    /// Whether the most recent `build_tensors` call included a decode sequence
+    /// transitioning from a prefix-cached prompt.
+    last_step_had_prefix_cache_transition: bool,
 }
 
 impl ModelRunner {
@@ -76,6 +86,10 @@ impl ModelRunner {
             request_sampling_params: HashMap::new(),
             eos_token_id: 0,
             speculative_drafts: HashMap::new(),
+            last_step_had_preemption: false,
+            last_step_had_finished: false,
+            prefix_cached_transition_requests: HashSet::new(),
+            last_step_had_prefix_cache_transition: false,
         }
     }
 
@@ -107,6 +121,7 @@ impl ModelRunner {
         self.cached_logits.remove(request_id);
         self.request_sampling_params.remove(request_id);
         self.speculative_drafts.remove(request_id);
+        self.prefix_cached_transition_requests.remove(request_id);
     }
 
     #[cfg(feature = "candle-backend")]
@@ -152,12 +167,34 @@ impl ModelRunner {
         self.request_states.contains_key(request_id)
     }
 
+    /// Whether the most recent [`Self::build_tensors`] call observed any
+    /// preempted requests in `SchedulerOutput::preempted`.
+    pub fn last_step_had_preemption(&self) -> bool {
+        self.last_step_had_preemption
+    }
+
+    /// Whether the most recent [`Self::build_tensors`] call observed any
+    /// finished requests in `SchedulerOutput::finished`.
+    pub fn last_step_had_finished(&self) -> bool {
+        self.last_step_had_finished
+    }
+
+    /// Whether the most recent [`Self::build_tensors`] call decoded a sequence
+    /// transitioning from a prefix-cached prompt.
+    pub fn last_step_had_prefix_cache_transition(&self) -> bool {
+        self.last_step_had_prefix_cache_transition
+    }
+
     /// Build flat input tensors from a `SchedulerOutput`.
     ///
     /// Processes requests in order: prefill (new + cached) then decode (running).
     /// For prefill requests, selects the prompt token slice starting at
     /// `num_computed_tokens`. For decode requests, uses the last generated token.
     pub fn build_tensors(&mut self, scheduler_output: &SchedulerOutput) -> Result<InputBatch> {
+        self.last_step_had_preemption = !scheduler_output.preempted.is_empty();
+        self.last_step_had_finished = !scheduler_output.finished.is_empty();
+        self.last_step_had_prefix_cache_transition = false;
+
         // Clean up finished requests. A preempted request stays registered but
         // its generated history is folded into the prompt and its KV state is
         // reset so the scheduler can safely prefill it again.
@@ -165,6 +202,7 @@ impl ModelRunner {
             self.remove_request(rid);
         }
         for rid in &scheduler_output.preempted {
+            self.prefix_cached_transition_requests.remove(rid);
             if let Some(state) = self.request_states.get_mut(rid) {
                 state.prompt_token_ids.append(&mut state.generated_token_ids);
                 state.num_computed_tokens = 0;
@@ -176,6 +214,9 @@ impl ModelRunner {
 
         // Prefill starts after the blocks supplied by the prefix cache.
         for (rid, &cached) in &scheduler_output.num_cached_tokens {
+            if cached > 0 {
+                self.prefix_cached_transition_requests.insert(*rid);
+            }
             if let Some(state) = self.request_states.get_mut(rid) {
                 state.num_computed_tokens = cached;
             }
@@ -184,6 +225,7 @@ impl ModelRunner {
         // A fully cached prompt has no token rows in this batch, but the next
         // decode position still starts after its cached prefix.
         for rid in &scheduler_output.scheduled_cached {
+            self.prefix_cached_transition_requests.insert(*rid);
             if let Some(state) = self.request_states.get_mut(rid) {
                 state.num_computed_tokens = state.prompt_token_ids.len();
             }
@@ -257,6 +299,9 @@ impl ModelRunner {
                 num_prefill_tokens += req_tokens.len();
             } else {
                 // Decode: last generated token, possibly extended with speculative drafts.
+                if self.prefix_cached_transition_requests.remove(rid) {
+                    self.last_step_had_prefix_cache_transition = true;
+                }
                 let last_token = state
                     .generated_token_ids
                     .last()
@@ -477,41 +522,525 @@ impl ModelRunner {
         Ok(result)
     }
 
-    /// CUDA graph capture for fixed decode batch sizes.
+    /// Model-runner hook for serving-level CUDA decode graph capture.
     ///
-    /// Phase 15 optimization: captures CUDA graphs for common decode batch
-    /// sizes to reduce kernel launch overhead.
-    ///
-    /// This implementation stores capture metadata for replay.
-    /// When CUDA graphs are available (via cudarc), the actual capture
-    /// will be performed per batch size.
+    /// An isolated `cudarc` RAII capture/replay primitive exists on
+    /// [`CudaGraphInstance`] / [`CudaGraphCapture`], and paged attention is
+    /// implemented for CUDA execution, but serving-level capture and replay
+    /// remain disabled until non-default stream initialization and
+    /// address-stable device buffers are wired (see `docs/plans/v1.7.0/PLAN.md`).
     pub fn capture_cuda_graph(&mut self) -> Result<()> {
-        tracing::debug!("CUDA graph capture not yet implemented (Phase 15)");
+        tracing::debug!(
+            "Serving-level CUDA graph capture is disabled; isolated primitive exists on CudaGraphInstance"
+        );
         Ok(())
     }
 }
 
 // ── CUDA Graph Capture Infrastructure ────────────────────────────────────
 
-/// Represents a captured CUDA graph instance for a specific decode batch size.
+/// Explicit reason why a decode step fell back to eager execution instead of
+/// replaying a captured CUDA graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CudaGraphFallbackReason {
+    #[error("CUDA graphs are disabled")]
+    Disabled,
+    #[error("batch is empty")]
+    EmptyBatch,
+    #[error("batch contains prefill tokens; only decode-only batches are eligible")]
+    ContainsPrefill,
+    #[error("batch contains multi-token decode sequences (speculative verification)")]
+    SpeculativeDecode,
+    #[error("batch has active LoRA adapters; CUDA graph LoRA routing is not wired")]
+    ActiveLora,
+    #[error("scheduler step included preemption; falling back to eager execution")]
+    PreemptionInStep,
+    #[error("decode batch includes a prefix-cache transition; falling back to eager execution")]
+    PrefixCacheTransition,
+    #[error(
+        "KV cache generation changed since graph capture (captured {captured_generation}, current {current_generation})"
+    )]
+    KvCacheGenerationChanged { captured_generation: u64, current_generation: u64 },
+    #[error("no CUDA graph configured for exact batch size {batch_size}")]
+    ShapeNotCaptured { batch_size: usize },
+    #[error("CUDA graph slot for batch size {batch_size} is not captured")]
+    GraphNotCaptured { batch_size: usize },
+    #[error("CUDA graph capture requires a non-default CUDA stream")]
+    UnsupportedStream,
+    #[error("CUDA graph decode is unsupported for this model architecture")]
+    UnsupportedArchitecture,
+    #[error("CUDA graph decode is unsupported for this model dtype")]
+    UnsupportedDtype,
+    #[error("CUDA graph decode is unsupported for quantized models")]
+    UnsupportedQuantization,
+    #[error("CUDA graph decode requires paged attention and an allocated GPU KV cache")]
+    PagedAttentionDisabled,
+    #[error("CUDA graph decode requires a loaded model")]
+    ModelNotLoaded,
+    #[error("batch block table width {required} exceeds captured graph capacity {capacity}")]
+    BlockTableCapacityExceeded { required: usize, capacity: usize },
+    #[error("CUDA feature is not enabled in this build")]
+    CudaFeatureDisabled,
+    #[error("executor replay is not wired for stable device input/metadata/KV buffers")]
+    ExecutorReplayNotWired,
+}
+
+/// Runtime context checked alongside [`InputBatch`] for conservative CUDA graph
+/// decode eligibility.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CudaGraphDecodeContext {
+    /// Whether any sequence in the batch has an active LoRA adapter.
+    pub has_active_lora: bool,
+    /// Whether the current scheduler step preempted any request.
+    pub has_preemption: bool,
+    /// Whether any decode sequence in this step transitioned from a prefix cache hit.
+    pub has_prefix_cache_transition: bool,
+    /// Current worker KV cache generation, if tracked by the caller.
+    pub kv_cache_generation: Option<u64>,
+}
+
+/// Pre-allocated, address-stable device buffers owned by a captured decode
+/// CUDA graph slot.
 ///
-/// NOTE: Real CUDA graph capture/replay is not yet implemented. The previous
-/// implementation referenced CUDA *runtime* graph symbols (`cudaGraph_t`,
-/// `cudaStreamBeginCapture`, ...) through `cudarc::driver::sys`, but cudarc only
-/// exposes those under its `runtime` module and with a different
-/// `cudaGraphInstantiate` signature, so it never compiled. Until graph capture is
-/// implemented and validated against the pinned cudarc, this is an inert
-/// placeholder: `capture` runs the closure eagerly and `replay` reports
-/// "not captured", so the decode path stays on the normal eager forward.
-/// See docs/cuda-paged-attention-todo.md.
+/// Allocated once on the model's non-default CUDA stream before capture and
+/// updated in place before each `cuGraphLaunch` so kernel nodes baked into the
+/// graph always read from and write to unchanging device addresses.
+#[cfg(all(has_cuda, feature = "candle-backend"))]
+pub struct CudaGraphDecodeBuffers {
+    pub batch_size: usize,
+    pub max_blocks_per_seq: usize,
+    pub vocab_size: usize,
+    stream: std::sync::Arc<cudarc::driver::CudaStream>,
+    pub input_ids: candle_core::Tensor,
+    pub positions: candle_core::Tensor,
+    pub logits: candle_core::Tensor,
+    slot_mapping: cudarc::driver::CudaSlice<i64>,
+    block_tables: cudarc::driver::CudaSlice<i32>,
+    seq_lens: cudarc::driver::CudaSlice<i32>,
+}
+
+#[cfg(all(has_cuda, feature = "candle-backend"))]
+impl std::fmt::Debug for CudaGraphDecodeBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaGraphDecodeBuffers")
+            .field("batch_size", &self.batch_size)
+            .field("max_blocks_per_seq", &self.max_blocks_per_seq)
+            .field("vocab_size", &self.vocab_size)
+            .field("logits_dtype", &self.logits.dtype())
+            .finish()
+    }
+}
+
+#[cfg(all(has_cuda, feature = "candle-backend"))]
+impl CudaGraphDecodeBuffers {
+    /// Allocate fixed-shape device buffers on a non-default Candle CUDA device.
+    ///
+    /// `slot_mapping` is initialized to `-1` (skip KV writes during warmup/capture),
+    /// `block_tables` to `0` in column 0 / `-1` elsewhere, and `seq_lens` to `1`.
+    pub fn new(
+        batch_size: usize,
+        max_blocks_per_seq: usize,
+        vocab_size: usize,
+        logits_dtype: candle_core::DType,
+        device: &candle_core::Device,
+    ) -> Result<Self> {
+        anyhow::ensure!(batch_size > 0, "CUDA graph decode batch_size must be positive");
+        anyhow::ensure!(max_blocks_per_seq > 0, "max_blocks_per_seq must be positive");
+        anyhow::ensure!(vocab_size > 0, "vocab_size must be positive");
+
+        let stream = match device {
+            candle_core::Device::Cuda(cuda_dev) => cuda_dev.cuda_stream(),
+            _ => anyhow::bail!("CudaGraphDecodeBuffers requires a Candle CUDA device"),
+        };
+        anyhow::ensure!(
+            !stream.cu_stream().is_null(),
+            "{}",
+            CudaGraphFallbackReason::UnsupportedStream
+        );
+
+        let input_ids =
+            candle_core::Tensor::zeros((1, batch_size), candle_core::DType::U32, device)?;
+        let positions = candle_core::Tensor::zeros((batch_size,), candle_core::DType::U32, device)?;
+        let logits = candle_core::Tensor::zeros((1, batch_size, vocab_size), logits_dtype, device)?;
+
+        let init_slots = vec![-1i64; batch_size];
+        let mut init_bt = vec![-1i32; batch_size * max_blocks_per_seq];
+        for seq in 0..batch_size {
+            init_bt[seq * max_blocks_per_seq] = 0;
+        }
+        let init_seq_lens = vec![1i32; batch_size];
+
+        let slot_mapping = stream
+            .clone_htod(&init_slots[..])
+            .map_err(|e| anyhow::anyhow!("alloc slot_mapping buffer: {e}"))?;
+        let block_tables = stream
+            .clone_htod(&init_bt[..])
+            .map_err(|e| anyhow::anyhow!("alloc block_tables buffer: {e}"))?;
+        let seq_lens = stream
+            .clone_htod(&init_seq_lens[..])
+            .map_err(|e| anyhow::anyhow!("alloc seq_lens buffer: {e}"))?;
+        stream.synchronize().map_err(|e| anyhow::anyhow!("sync after buffer allocation: {e}"))?;
+
+        Ok(Self {
+            batch_size,
+            max_blocks_per_seq,
+            vocab_size,
+            stream,
+            input_ids,
+            positions,
+            logits,
+            slot_mapping,
+            block_tables,
+            seq_lens,
+        })
+    }
+
+    /// Return the stable raw device pointers for `PagedAttentionOp`.
+    pub fn device_meta(&self) -> rllm_model::layers::PagedDecodeDeviceMeta {
+        use cudarc::driver::DevicePtr;
+        let (slot_mapping_ptr, _gs) = self.slot_mapping.device_ptr(&self.stream);
+        let (block_tables_ptr, _gb) = self.block_tables.device_ptr(&self.stream);
+        let (seq_lens_ptr, _gl) = self.seq_lens.device_ptr(&self.stream);
+        rllm_model::layers::PagedDecodeDeviceMeta {
+            slot_mapping_ptr,
+            block_tables_ptr,
+            seq_lens_ptr,
+            num_seqs: self.batch_size,
+            max_num_blocks_per_seq: self.max_blocks_per_seq,
+        }
+    }
+
+    /// Copy freshly produced model `logits` into the graph-owned stable
+    /// `self.logits` buffer on the capture stream (must be called inside
+    /// stream capture before `end_capture`).
+    pub fn copy_logits_from_on_stream(&self, src_logits: &candle_core::Tensor) -> Result<()> {
+        let src = src_logits.contiguous()?;
+        anyhow::ensure!(
+            src.dims() == self.logits.dims() && src.dtype() == self.logits.dtype(),
+            "captured logits shape/dtype {:?}/{:?} does not match stable buffer {:?}/{:?}",
+            src.dims(),
+            src.dtype(),
+            self.logits.dims(),
+            self.logits.dtype()
+        );
+        let (src_ptr, src_bytes) = tensor_cuda_ptr_and_bytes(&src, &self.stream)?;
+        let (dst_ptr, dst_bytes) = tensor_cuda_ptr_and_bytes(&self.logits, &self.stream)?;
+        anyhow::ensure!(src_bytes == dst_bytes, "logits byte size mismatch");
+        let cu = self.stream.cu_stream() as usize;
+        unsafe {
+            rllm_kernels::cuda::block_copy(
+                src_ptr as *const u8,
+                dst_ptr as *mut u8,
+                src_bytes as i64,
+                cu,
+            )
+            .map_err(|e| anyhow::anyhow!("graph logits copy failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Update all graph-owned device input and metadata buffers in place from
+    /// an exact-shape decode `InputBatch` before launching the captured graph.
+    ///
+    /// Synchronizes the stream before returning so host slice lifetimes never
+    /// outlive host-to-device copies.
+    pub fn update_from_batch(&mut self, batch: &InputBatch) -> Result<()> {
+        anyhow::ensure!(
+            batch.num_seqs == self.batch_size && batch.token_ids.len() == self.batch_size,
+            "decode batch size {} does not match buffer batch size {}",
+            batch.num_seqs,
+            self.batch_size
+        );
+        anyhow::ensure!(
+            batch.positions.len() == self.batch_size
+                && batch.slot_mappings.len() == self.batch_size
+                && batch.seq_lens.len() == self.batch_size
+                && batch.block_tables.len() == self.batch_size,
+            "decode batch metadata length mismatch for batch size {}",
+            self.batch_size
+        );
+        anyhow::ensure!(
+            batch.max_num_blocks_per_seq <= self.max_blocks_per_seq,
+            "{}",
+            CudaGraphFallbackReason::BlockTableCapacityExceeded {
+                required: batch.max_num_blocks_per_seq,
+                capacity: self.max_blocks_per_seq,
+            }
+        );
+
+        let mut flat_bt = vec![-1i32; self.batch_size * self.max_blocks_per_seq];
+        for (seq_idx, bt) in batch.block_tables.iter().enumerate() {
+            let start = seq_idx * self.max_blocks_per_seq;
+            for (col, &block_id) in bt.iter().enumerate() {
+                flat_bt[start + col] =
+                    i32::try_from(block_id).context("physical block id exceeds i32")?;
+            }
+        }
+        let seq_lens_i32: Vec<i32> = batch
+            .seq_lens
+            .iter()
+            .map(|&s| i32::try_from(s).context("seq_len exceeds i32"))
+            .collect::<Result<_>>()?;
+
+        // Ensure the capture stream is idle before synchronous H2D updates.
+        self.stream
+            .synchronize()
+            .map_err(|e| anyhow::anyhow!("sync before H2D input update: {e}"))?;
+
+        let (input_ptr, input_bytes) = tensor_cuda_ptr_and_bytes(&self.input_ids, &self.stream)?;
+        let (pos_ptr, pos_bytes) = tensor_cuda_ptr_and_bytes(&self.positions, &self.stream)?;
+        anyhow::ensure!(input_bytes == std::mem::size_of_val(batch.token_ids.as_slice()));
+        anyhow::ensure!(pos_bytes == std::mem::size_of_val(batch.positions.as_slice()));
+
+        unsafe {
+            rllm_kernels::cache_ops::gpu_memcpy_h2d(
+                input_ptr as *mut u8,
+                batch.token_ids.as_ptr() as *const u8,
+                input_bytes,
+            )
+            .map_err(|e| anyhow::anyhow!("H2D input_ids update failed: {e}"))?;
+            rllm_kernels::cache_ops::gpu_memcpy_h2d(
+                pos_ptr as *mut u8,
+                batch.positions.as_ptr() as *const u8,
+                pos_bytes,
+            )
+            .map_err(|e| anyhow::anyhow!("H2D positions update failed: {e}"))?;
+        }
+
+        self.stream
+            .memcpy_htod(batch.slot_mappings.as_slice(), &mut self.slot_mapping)
+            .map_err(|e| anyhow::anyhow!("H2D slot_mapping update failed: {e}"))?;
+        self.stream
+            .memcpy_htod(flat_bt.as_slice(), &mut self.block_tables)
+            .map_err(|e| anyhow::anyhow!("H2D block_tables update failed: {e}"))?;
+        self.stream
+            .memcpy_htod(seq_lens_i32.as_slice(), &mut self.seq_lens)
+            .map_err(|e| anyhow::anyhow!("H2D seq_lens update failed: {e}"))?;
+        self.stream
+            .synchronize()
+            .map_err(|e| anyhow::anyhow!("sync after H2D metadata update: {e}"))?;
+
+        Ok(())
+    }
+
+    /// Synchronize the owning CUDA stream after graph replay so `self.logits`
+    /// is safe to read.
+    pub fn synchronize(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|e| anyhow::anyhow!("CUDA stream synchronize failed: {e}"))
+    }
+}
+
+#[cfg(all(has_cuda, feature = "candle-backend"))]
+fn tensor_cuda_ptr_and_bytes(
+    tensor: &candle_core::Tensor,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+) -> Result<(u64, usize)> {
+    use cudarc::driver::DevicePtr;
+    let (storage, layout) = tensor.storage_and_layout();
+    anyhow::ensure!(layout.is_contiguous(), "CUDA graph buffer tensor must be contiguous");
+    let elems = layout.shape().elem_count();
+    let offset = layout.start_offset();
+    match &*storage {
+        candle_core::Storage::Cuda(cuda_storage) => match &cuda_storage.slice {
+            candle_core::cuda_backend::CudaStorageSlice::U32(s) => {
+                let (p, _g) = s.device_ptr(stream);
+                Ok((p + (offset * 4) as u64, elems * 4))
+            }
+            candle_core::cuda_backend::CudaStorageSlice::F16(s) => {
+                let (p, _g) = s.device_ptr(stream);
+                Ok((p + (offset * 2) as u64, elems * 2))
+            }
+            candle_core::cuda_backend::CudaStorageSlice::BF16(s) => {
+                let (p, _g) = s.device_ptr(stream);
+                Ok((p + (offset * 2) as u64, elems * 2))
+            }
+            candle_core::cuda_backend::CudaStorageSlice::F32(s) => {
+                let (p, _g) = s.device_ptr(stream);
+                Ok((p + (offset * 4) as u64, elems * 4))
+            }
+            _ => {
+                anyhow::bail!("unsupported tensor dtype {:?} for CUDA graph buffer", tensor.dtype())
+            }
+        },
+        _ => anyhow::bail!("CUDA graph buffer tensor must reside on CUDA"),
+    }
+}
+
+/// RAII guard that temporarily disables `cudarc`'s per-slice event tracking
+/// while a stream is in CUDA graph capture mode and restores the prior setting
+/// on exit.
+///
+/// In `cudarc` 0.19.7, creating any non-default stream enables
+/// `is_managing_stream_synchronization()`, causing `DevicePtr`/`DevicePtrMut`
+/// to call `cuStreamWaitEvent` on pre-capture `CudaEvent`s during capture. That
+/// violates CUDA stream capture isolation (`CUDA_ERROR_STREAM_CAPTURE_ISOLATION`,
+/// stored in `CudaContext::error_state`) and invalidates the capture before the
+/// captured kernel/memcpy runs.
+#[cfg(feature = "cuda")]
+struct CaptureEventTrackingGuard {
+    ctx: std::sync::Arc<cudarc::driver::CudaContext>,
+    restore_event_tracking: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl CaptureEventTrackingGuard {
+    fn enter(ctx: &std::sync::Arc<cudarc::driver::CudaContext>) -> Self {
+        let was_enabled = ctx.is_event_tracking();
+        if was_enabled {
+            // SAFETY: The caller synchronizes the capture stream before
+            // entering capture, and all captured operations execute
+            // sequentially on this single stream until `end_capture` finishes.
+            unsafe {
+                ctx.disable_event_tracking();
+            }
+        }
+        Self { ctx: std::sync::Arc::clone(ctx), restore_event_tracking: was_enabled }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CaptureEventTrackingGuard {
+    fn drop(&mut self) {
+        if self.restore_event_tracking {
+            // SAFETY: Restores the context's prior event-tracking setting after
+            // stream capture has ended.
+            unsafe {
+                self.ctx.enable_event_tracking();
+            }
+        }
+    }
+}
+
+/// Validate whether a captured CUDA graph with `host_memcpy_nodes`
+/// host-memory memcpy nodes and `owned_host_memcpys` graph-owned host source
+/// allocations is safe to upload and replay.
+///
+/// CUDA stream capture records raw `srcHost`/`dstHost` pointers into
+/// `CU_GRAPH_NODE_TYPE_MEMCPY` nodes without copying host bytes. Our vendored
+/// `cudarc` deep-copies `memcpy_htod` sources during stream capture into
+/// graph-owned, address-stable allocations; any remaining unowned host-memory
+/// memcpy node is rejected fail-closed before upload or replay.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn validate_captured_graph_host_memcpys(
+    host_memcpy_nodes: usize,
+    owned_host_memcpys: usize,
+    batch_size: usize,
+) -> Result<()> {
+    if host_memcpy_nodes > owned_host_memcpys {
+        let unowned = host_memcpy_nodes - owned_host_memcpys;
+        anyhow::bail!(
+            "captured CUDA graph contains {unowned} unowned host-memory memcpy node(s) \
+             (total={host_memcpy_nodes}, owned={owned_host_memcpys}, batch_size={batch_size}); \
+             refusing to replay graph with unowned host pointers"
+        );
+    }
+    Ok(())
+}
+
+/// Count captured graph nodes whose memcpy parameters read from host memory
+/// (`CU_MEMORYTYPE_HOST` source), and fail closed if any node writes to a host
+/// destination (`CU_MEMORYTYPE_HOST` destination).
+///
+/// # Safety
+/// `cu_graph` must be a valid, non-null `CUgraph` handle belonging to the
+/// currently bound CUDA context.
+#[cfg(feature = "cuda")]
+unsafe fn count_host_memcpy_nodes(cu_graph: cudarc::driver::sys::CUgraph) -> Result<usize> {
+    use cudarc::driver::sys;
+
+    let mut num_nodes: usize = 0;
+    // SAFETY: `cu_graph` is valid per caller contract; passing null queries node count.
+    unsafe { sys::cuGraphGetNodes(cu_graph, std::ptr::null_mut(), &mut num_nodes) }
+        .result()
+        .map_err(|e| anyhow::anyhow!("cuGraphGetNodes (count) failed: {e}"))?;
+    if num_nodes == 0 {
+        return Ok(0);
+    }
+
+    let mut nodes = vec![std::ptr::null_mut(); num_nodes];
+    // SAFETY: `nodes` is sized for `num_nodes` `CUgraphNode` entries.
+    unsafe { sys::cuGraphGetNodes(cu_graph, nodes.as_mut_ptr(), &mut num_nodes) }
+        .result()
+        .map_err(|e| anyhow::anyhow!("cuGraphGetNodes failed: {e}"))?;
+    nodes.truncate(num_nodes);
+
+    let mut host_memcpy_nodes = 0usize;
+    for node in nodes {
+        let mut node_type = std::mem::MaybeUninit::<sys::CUgraphNodeType>::uninit();
+        // SAFETY: `node` was returned by `cuGraphGetNodes` for `cu_graph`.
+        unsafe { sys::cuGraphNodeGetType(node, node_type.as_mut_ptr()) }
+            .result()
+            .map_err(|e| anyhow::anyhow!("cuGraphNodeGetType failed: {e}"))?;
+        // SAFETY: `cuGraphNodeGetType` succeeded and initialized `node_type`.
+        let node_type = unsafe { node_type.assume_init() };
+        if node_type == sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY {
+            let mut params = std::mem::MaybeUninit::<sys::CUDA_MEMCPY3D>::zeroed();
+            // SAFETY: `node` is a `CU_GRAPH_NODE_TYPE_MEMCPY` node.
+            unsafe { sys::cuGraphMemcpyNodeGetParams(node, params.as_mut_ptr()) }
+                .result()
+                .map_err(|e| anyhow::anyhow!("cuGraphMemcpyNodeGetParams failed: {e}"))?;
+            // SAFETY: `cuGraphMemcpyNodeGetParams` succeeded and initialized `params`.
+            let params = unsafe { params.assume_init() };
+            if params.dstMemoryType == sys::CUmemorytype::CU_MEMORYTYPE_HOST {
+                anyhow::bail!(
+                    "captured CUDA graph contains a host-destination memcpy node; \
+                     refusing to replay graph with unowned host destination pointer"
+                );
+            }
+            if params.srcMemoryType == sys::CUmemorytype::CU_MEMORYTYPE_HOST {
+                host_memcpy_nodes += 1;
+            }
+        }
+    }
+    Ok(host_memcpy_nodes)
+}
+
+/// RAII wrapper around `cudarc::driver::CudaGraph` serialized by a mutex.
+///
+/// `cudarc::driver::CudaGraph` destroys `CUgraphExec` and `CUgraph` on drop,
+/// and binds the owning CUDA context to the calling thread before launch.
+#[cfg(feature = "cuda")]
+struct CapturedCudaGraph {
+    graph: cudarc::driver::CudaGraph,
+}
+
+// SAFETY: CUDA graph objects (`CUgraph`, `CUgraphExec`) may be launched or
+// destroyed from any host thread when concurrent access to the same graph is
+// serialized externally. `CapturedCudaGraph` is only stored inside a
+// `parking_lot::Mutex` and `cudarc::driver::CudaGraph` binds its context to
+// the calling thread before driver calls.
+#[cfg(feature = "cuda")]
+unsafe impl Send for CapturedCudaGraph {}
+
+/// Represents a captured CUDA graph instance for an exact decode batch size.
+///
+/// With `--features cuda`, [`Self::capture_on_stream`] (and
+/// [`Self::capture_on_candle_device`]) captures work on a non-default
+/// `cudarc::driver::CudaStream` and manages the resulting `CUgraph` /
+/// `CUgraphExec` lifetime via RAII.
+///
+/// [`Self::capture`] runs a closure eagerly without stream capture and never
+/// marks `is_captured = true`. Executor-level decode replay remains disabled
+/// until stable input, metadata, LoRA routing, and KV-cache buffers are wired;
+/// see `docs/plans/v1.7.0/PLAN.md`.
 pub struct CudaGraphInstance {
     pub batch_size: usize,
     pub is_captured: bool,
     pub capture_duration_ns: u64,
+    /// Worker KV cache generation bound to this slot when captured, if any.
+    pub captured_kv_generation: Option<u64>,
+    /// Fixed block-table capacity (`max_blocks_per_seq`) bound to this slot when captured.
+    pub captured_max_blocks_per_seq: Option<usize>,
     #[cfg(feature = "candle-backend")]
     pub input_ids: Option<candle_core::Tensor>,
     #[cfg(feature = "candle-backend")]
     pub logits: Option<candle_core::Tensor>,
+    #[cfg(all(has_cuda, feature = "candle-backend"))]
+    pub decode_buffers: Option<CudaGraphDecodeBuffers>,
+    #[cfg(feature = "cuda")]
+    captured_graph: Option<parking_lot::Mutex<CapturedCudaGraph>>,
 }
 
 impl std::fmt::Debug for CudaGraphInstance {
@@ -519,74 +1048,313 @@ impl std::fmt::Debug for CudaGraphInstance {
         let mut d = f.debug_struct("CudaGraphInstance");
         d.field("batch_size", &self.batch_size)
             .field("is_captured", &self.is_captured)
-            .field("capture_duration_ns", &self.capture_duration_ns);
+            .field("capture_duration_ns", &self.capture_duration_ns)
+            .field("captured_kv_generation", &self.captured_kv_generation)
+            .field("captured_max_blocks_per_seq", &self.captured_max_blocks_per_seq);
         #[cfg(feature = "candle-backend")]
         {
             d.field("input_ids", &self.input_ids).field("logits", &self.logits);
+        }
+        #[cfg(all(has_cuda, feature = "candle-backend"))]
+        {
+            d.field("decode_buffers", &self.decode_buffers);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            d.field("has_graph_handle", &self.captured_graph.is_some());
         }
         d.finish()
     }
 }
 
 impl CudaGraphInstance {
-    /// Create a new empty graph instance.
+    /// Create a new empty graph instance for an exact batch size.
     pub fn new(batch_size: usize) -> Self {
         Self {
             batch_size,
             is_captured: false,
             capture_duration_ns: 0,
+            captured_kv_generation: None,
+            captured_max_blocks_per_seq: None,
             #[cfg(feature = "candle-backend")]
             input_ids: None,
             #[cfg(feature = "candle-backend")]
             logits: None,
+            #[cfg(all(has_cuda, feature = "candle-backend"))]
+            decode_buffers: None,
+            #[cfg(feature = "cuda")]
+            captured_graph: None,
         }
     }
 
-    /// Capture the current CUDA graph for this batch size.
+    /// Release any captured CUDA graph handle and reset capture state.
+    pub fn clear(&mut self) {
+        self.is_captured = false;
+        self.capture_duration_ns = 0;
+        self.captured_kv_generation = None;
+        self.captured_max_blocks_per_seq = None;
+        #[cfg(feature = "candle-backend")]
+        {
+            self.input_ids = None;
+            self.logits = None;
+        }
+        #[cfg(all(has_cuda, feature = "candle-backend"))]
+        {
+            self.decode_buffers = None;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            // Dropping `CapturedCudaGraph` invokes `cudarc::driver::CudaGraph::drop`,
+            // releasing `CUgraphExec` and `CUgraph`.
+            drop(self.captured_graph.take());
+        }
+    }
+
+    /// Capture GPU work launched on a non-default `CudaStream` into an
+    /// RAII-managed CUDA graph and upload it to the device.
     ///
-    /// Runs the provided closure to launch GPU kernels within the capture stream.
+    /// Rejects `batch_size == 0` and the legacy default/null stream (`0`).
+    /// Always ends stream capture even if `run_fn` fails, leaving `is_captured`
+    /// false on any error.
+    #[cfg(feature = "cuda")]
+    pub fn capture_on_stream<F>(
+        &mut self,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        run_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        anyhow::ensure!(self.batch_size > 0, "CUDA graph batch_size must be positive");
+        anyhow::ensure!(
+            !stream.cu_stream().is_null(),
+            "{}",
+            CudaGraphFallbackReason::UnsupportedStream
+        );
+
+        self.clear();
+        let start = std::time::Instant::now();
+        let ctx = stream.context();
+        let cu_stream = stream.cu_stream();
+        let event_tracking_before = ctx.is_event_tracking();
+        let managing_sync_before = ctx.is_managing_stream_synchronization();
+
+        ctx.check_err().map_err(|e| {
+            anyhow::anyhow!(
+                "deferred CUDA context error before capture \
+                 (batch_size={}, stream={cu_stream:p}): {e}",
+                self.batch_size
+            )
+        })?;
+
+        // Drain prior async work on this stream so pre-capture uploads and
+        // allocations complete before entering capture mode.
+        stream.synchronize().map_err(|e| {
+            anyhow::anyhow!(
+                "cuStreamSynchronize before capture failed \
+                 (batch_size={}, stream={cu_stream:p}): {e}",
+                self.batch_size
+            )
+        })?;
+
+        let _event_guard = CaptureEventTrackingGuard::enter(ctx);
+
+        stream
+            .begin_capture(
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cuStreamBeginCapture failed (batch_size={}, stream={cu_stream:p}, \
+                     event_tracking_before={event_tracking_before}, \
+                     managing_sync_before={managing_sync_before}): {e}",
+                    self.batch_size
+                )
+            })?;
+
+        let run_res = run_fn();
+        // Read deferred context errors before querying capture status, since
+        // `stream.capture_status()` calls `bind_to_thread()` -> `check_err()`.
+        let deferred_ctx_err = ctx.check_err();
+        let capture_status_before_end = stream.capture_status();
+        let end_res = stream.end_capture(
+            cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+
+        if let Err(err) = run_res {
+            let end_diag = match end_res {
+                Ok(Some(_)) => "Ok(Some(graph))".to_string(),
+                Ok(None) => "Ok(None)".to_string(),
+                Err(e) => format!("Err({e})"),
+            };
+            anyhow::bail!(
+                "CUDA graph capture closure failed (batch_size={}, stream={cu_stream:p}, \
+                 event_tracking_before={event_tracking_before}, \
+                 managing_sync_before={managing_sync_before}, \
+                 capture_status={capture_status_before_end:?}, \
+                 deferred_ctx_err={deferred_ctx_err:?}, \
+                 end_capture={end_diag}): {err}",
+                self.batch_size
+            );
+        }
+
+        if let Err(e) = deferred_ctx_err {
+            drop(end_res);
+            anyhow::bail!(
+                "deferred CUDA context error recorded during capture \
+                 (batch_size={}, stream={cu_stream:p}, \
+                 event_tracking_before={event_tracking_before}, \
+                 managing_sync_before={managing_sync_before}, \
+                 capture_status={capture_status_before_end:?}): {e}",
+                self.batch_size
+            );
+        }
+
+        let graph = end_res
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cuStreamEndCapture/cuGraphInstantiate failed \
+                     (batch_size={}, stream={cu_stream:p}, \
+                     event_tracking_before={event_tracking_before}, \
+                     managing_sync_before={managing_sync_before}, \
+                     capture_status={capture_status_before_end:?}): {e}",
+                    self.batch_size
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CUDA graph capture produced an empty graph \
+                     (batch_size={}, stream={cu_stream:p})",
+                    self.batch_size
+                )
+            })?;
+
+        // Reject graphs that captured any unowned host-memory memcpy nodes
+        // before uploading or exposing the executable handle. Owned H2D copies
+        // captured via `cudarc::driver::CudaStream::memcpy_htod` are backed by
+        // address-stable allocations inside `graph`.
+        // SAFETY: `graph.cu_graph()` is a valid captured `CUgraph` owned by `graph`
+        // on the bound context.
+        let host_memcpy_nodes = unsafe { count_host_memcpy_nodes(graph.cu_graph()) }?;
+        let owned_host_memcpys = graph.owned_host_memcpy_count();
+        validate_captured_graph_host_memcpys(
+            host_memcpy_nodes,
+            owned_host_memcpys,
+            self.batch_size,
+        )?;
+
+        graph.upload().map_err(|e| {
+            anyhow::anyhow!(
+                "cuGraphUpload failed (batch_size={}, stream={cu_stream:p}): {e}",
+                self.batch_size
+            )
+        })?;
+
+        self.captured_graph = Some(parking_lot::Mutex::new(CapturedCudaGraph { graph }));
+        self.is_captured = true;
+        self.capture_duration_ns = start.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+
+    /// Capture GPU work on a Candle CUDA device's stream.
+    ///
+    /// Note: Candle's default `Device::cuda_if_available(0)` uses the legacy
+    /// default stream (`0`), which CUDA rejects for stream capture; callers
+    /// must construct the Candle device with a non-default stream
+    /// (`CudaDevice::new_with_stream`).
+    #[cfg(all(feature = "cuda", feature = "candle-backend"))]
+    pub fn capture_on_candle_device<F>(
+        &mut self,
+        device: &candle_core::Device,
+        run_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        match device {
+            candle_core::Device::Cuda(cuda_dev) => {
+                let stream = cuda_dev.cuda_stream();
+                self.capture_on_stream(&stream, run_fn)
+            }
+            _ => anyhow::bail!("CUDA graph capture requires a Candle CUDA device"),
+        }
+    }
+
+    /// Run a warmup closure eagerly without CUDA stream capture.
+    ///
+    /// This method never sets `is_captured = true` and clears any previously
+    /// captured graph so callers never mistake eager warmup for a replayable
+    /// CUDA graph.
     pub fn capture<F>(&mut self, run_fn: F) -> Result<()>
     where
         F: FnOnce() -> Result<()>,
     {
+        self.clear();
         let start = std::time::Instant::now();
-        // Real CUDA graph capture is not yet implemented (see the note on
-        // CudaGraphInstance). Run the closure eagerly so any warmup work still
-        // happens, but leave `is_captured` false so `replay` is never used and the
-        // decode path stays on the eager forward.
         run_fn()?;
         self.capture_duration_ns = start.elapsed().as_nanos() as u64;
         tracing::debug!(
             batch_size = self.batch_size,
-            "CUDA graph capture disabled; ran closure eagerly"
+            "CUDA graph stream capture not invoked; ran closure eagerly"
         );
         Ok(())
     }
 
-    /// Replay the captured graph.
-    ///
-    /// CUDA graph replay is disabled until capture is implemented; `is_captured`
-    /// is always false, so callers fall back to the eager forward path.
+    /// Replay the captured CUDA graph on its capture stream.
     pub fn replay(&self) -> Result<()> {
-        anyhow::bail!("CUDA graph replay is not implemented for batch size {}", self.batch_size)
+        #[cfg(feature = "cuda")]
+        {
+            if !self.is_captured {
+                anyhow::bail!("CUDA graph is not captured for batch size {}", self.batch_size);
+            }
+            let guard = self
+                .captured_graph
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("CUDA graph handle missing for batch size {}", self.batch_size)
+                })?
+                .lock();
+            guard.graph.launch().map_err(|e| {
+                anyhow::anyhow!("cuGraphLaunch failed for batch size {}: {e}", self.batch_size)
+            })?;
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            anyhow::bail!(
+                "CUDA graph replay is unavailable for batch size {}: {}",
+                self.batch_size,
+                CudaGraphFallbackReason::CudaFeatureDisabled
+            )
+        }
     }
 
-    /// Check if this graph is ready for replay.
+    /// Check if this graph holds a captured executable handle ready for replay.
     pub fn is_ready(&self) -> bool {
-        self.is_captured
+        #[cfg(feature = "cuda")]
+        {
+            self.is_captured && self.captured_graph.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
     }
 }
 
-/// Manages a set of CUDA graphs for common decode batch sizes.
+/// Manages a set of CUDA graphs for exact decode batch sizes.
 ///
-/// Captures graphs for fixed batch sizes (e.g., 1, 2, 4, 8, 16, 32, 64)
-/// and provides replay for matching batch configurations.
+/// Configured batch sizes (e.g., 1, 2, 4, 8, 16, 32, 64) are matched strictly
+/// by exact batch size; mismatched shapes fall back to eager execution.
 #[derive(Debug)]
 pub struct CudaGraphCapture {
-    /// Captured graphs indexed by batch size.
+    /// Captured graphs indexed by exact batch size.
     graphs: Vec<CudaGraphInstance>,
-    /// Whether CUDA graph capture is enabled.
+    /// Whether CUDA graph capture/replay is enabled.
     enabled: bool,
+    /// Monotonic counter incremented each time [`Self::clear_all`] invalidates
+    /// captured graph state.
+    invalidation_count: u64,
 }
 
 impl CudaGraphCapture {
@@ -596,21 +1364,48 @@ impl CudaGraphCapture {
         Self::with_batch_sizes(batch_sizes)
     }
 
-    /// Create with custom batch sizes to capture.
+    /// Create with custom positive batch sizes to manage (zero and duplicate
+    /// sizes are ignored while preserving order).
     pub fn with_batch_sizes(batch_sizes: Vec<usize>) -> Self {
-        let graphs: Vec<CudaGraphInstance> =
-            batch_sizes.into_iter().map(CudaGraphInstance::new).collect();
-        Self { graphs, enabled: true }
+        let mut seen = HashSet::new();
+        let graphs: Vec<CudaGraphInstance> = batch_sizes
+            .into_iter()
+            .filter(|&bs| bs > 0 && seen.insert(bs))
+            .map(CudaGraphInstance::new)
+            .collect();
+        Self { graphs, enabled: true, invalidation_count: 0 }
     }
 
-    /// Enable or disable CUDA graph capture.
+    /// Enable or disable CUDA graph capture and replay.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    /// Capture graphs for all configured batch sizes.
+    /// Whether CUDA graph capture and replay is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Number of times [`Self::clear_all`] has invalidated graph state.
+    pub fn invalidation_count(&self) -> u64 {
+        self.invalidation_count
+    }
+
+    /// Clear and release all captured CUDA graph handles and reset captured
+    /// state (e.g., on KV cache initialization/reallocation, worker sleep/wake,
+    /// model reload, or LoRA adapter/slot changes).
+    pub fn clear_all(&mut self) {
+        for graph in &mut self.graphs {
+            graph.clear();
+        }
+        self.invalidation_count = self.invalidation_count.saturating_add(1);
+    }
+
+    /// Run warmup closures eagerly for all configured batch sizes.
     ///
-    /// Should be called during warmup with representative inputs.
+    /// Does not perform CUDA stream capture and does not mark graphs ready;
+    /// use [`CudaGraphInstance::capture_on_stream`] on a non-default stream
+    /// when stable device buffers are in place.
     #[cfg(feature = "candle-backend")]
     pub fn capture_all<F>(&mut self, mut run_fn: F) -> Result<()>
     where
@@ -632,13 +1427,17 @@ impl CudaGraphCapture {
             graph.input_ids = input_ids;
             graph.logits = logits;
         }
-        tracing::info!(num_graphs = self.graphs.len(), "CUDA graphs captured for all batch sizes");
+        tracing::debug!(
+            configured = self.graphs.len(),
+            captured = self.num_captured(),
+            "CUDA graph eager warmup finished; no CUDA graphs captured"
+        );
         Ok(())
     }
 
-    /// Capture graphs for all configured batch sizes.
+    /// Run warmup closures eagerly for all configured batch sizes.
     ///
-    /// Should be called during warmup with representative inputs.
+    /// Does not perform CUDA stream capture and does not mark graphs ready.
     #[cfg(not(feature = "candle-backend"))]
     pub fn capture_all<F>(&mut self, mut run_fn: F) -> Result<()>
     where
@@ -651,30 +1450,115 @@ impl CudaGraphCapture {
             let bs = graph.batch_size;
             graph.capture(|| run_fn(bs))?;
         }
-        tracing::info!(num_graphs = self.graphs.len(), "CUDA graphs captured for all batch sizes");
+        tracing::debug!(
+            configured = self.graphs.len(),
+            captured = self.num_captured(),
+            "CUDA graph eager warmup finished; no CUDA graphs captured"
+        );
         Ok(())
     }
 
-    /// Find and replay the best-fit graph for a given batch size.
-    ///
-    /// Returns `true` if a graph was replayed, `false` if no suitable graph
-    /// exists (caller should fall back to eager execution).
-    pub fn replay_for_batch(&self, batch_size: usize) -> Result<bool> {
+    /// Check whether an `InputBatch` is eligible for exact-shape CUDA graph
+    /// replay, returning an explicit fallback reason if not.
+    pub fn check_decode_batch_eligibility(
+        &self,
+        batch: &InputBatch,
+    ) -> std::result::Result<(), CudaGraphFallbackReason> {
+        self.check_decode_batch_eligibility_with_context(batch, CudaGraphDecodeContext::default())
+    }
+
+    /// Check whether an `InputBatch` and its runtime context are eligible for
+    /// exact-shape CUDA graph replay, returning an explicit fallback reason if
+    /// not.
+    pub fn check_decode_batch_eligibility_with_context(
+        &self,
+        batch: &InputBatch,
+        ctx: CudaGraphDecodeContext,
+    ) -> std::result::Result<(), CudaGraphFallbackReason> {
         if !self.enabled {
-            return Ok(false);
+            return Err(CudaGraphFallbackReason::Disabled);
         }
-        // Find the largest graph that fits this batch (or exact match).
-        if let Some(graph) = self
-            .graphs
-            .iter()
-            .filter(|g| g.is_ready() && g.batch_size <= batch_size)
-            .max_by_key(|g| g.batch_size)
+        if batch.num_seqs == 0 {
+            return Err(CudaGraphFallbackReason::EmptyBatch);
+        }
+        if batch.num_prefill_tokens > 0 || batch.is_prefill.iter().any(|&p| p) {
+            return Err(CudaGraphFallbackReason::ContainsPrefill);
+        }
+        if batch.tokens_per_seq.len() != batch.num_seqs
+            || batch.tokens_per_seq.iter().any(|&tokens| tokens != 1)
         {
-            graph.replay()?;
-            Ok(true)
-        } else {
-            Ok(false)
+            return Err(CudaGraphFallbackReason::SpeculativeDecode);
         }
+        if ctx.has_active_lora {
+            return Err(CudaGraphFallbackReason::ActiveLora);
+        }
+        if ctx.has_preemption {
+            return Err(CudaGraphFallbackReason::PreemptionInStep);
+        }
+        if ctx.has_prefix_cache_transition {
+            return Err(CudaGraphFallbackReason::PrefixCacheTransition);
+        }
+        match self.graphs.iter().find(|g| g.batch_size == batch.num_seqs) {
+            None => Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: batch.num_seqs }),
+            Some(graph) => match (graph.captured_kv_generation, ctx.kv_cache_generation) {
+                (Some(captured_generation), Some(current_generation))
+                    if captured_generation != current_generation =>
+                {
+                    Err(CudaGraphFallbackReason::KvCacheGenerationChanged {
+                        captured_generation,
+                        current_generation,
+                    })
+                }
+                _ if graph
+                    .captured_max_blocks_per_seq
+                    .is_some_and(|cap| batch.max_num_blocks_per_seq > cap) =>
+                {
+                    Err(CudaGraphFallbackReason::BlockTableCapacityExceeded {
+                        required: batch.max_num_blocks_per_seq,
+                        capacity: graph.captured_max_blocks_per_seq.unwrap_or(0),
+                    })
+                }
+                _ if !graph.is_ready() => {
+                    Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: batch.num_seqs })
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Replay the graph matching `batch_size` exactly, returning `Ok(Ok(()))`
+    /// if replayed, `Ok(Err(reason))` if the caller should fall back to eager
+    /// execution, or `Err(...)` if the CUDA driver launch itself failed.
+    pub fn replay_exact(
+        &self,
+        batch_size: usize,
+    ) -> Result<std::result::Result<(), CudaGraphFallbackReason>> {
+        if !self.enabled {
+            return Ok(Err(CudaGraphFallbackReason::Disabled));
+        }
+        if batch_size == 0 {
+            return Ok(Err(CudaGraphFallbackReason::EmptyBatch));
+        }
+        match self.graphs.iter().find(|g| g.batch_size == batch_size) {
+            None => Ok(Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size })),
+            Some(graph) if !graph.is_ready() => {
+                Ok(Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size }))
+            }
+            Some(graph) => {
+                graph.replay()?;
+                Ok(Ok(()))
+            }
+        }
+    }
+
+    /// Replay the exact-match graph for `batch_size`.
+    ///
+    /// Returns `Ok(true)` if an exact-shape captured graph was replayed, or
+    /// `Ok(false)` if no exact captured graph is ready (caller should fall back
+    /// to eager execution). Never replays a graph captured for a different
+    /// batch size.
+    pub fn replay_for_batch(&self, batch_size: usize) -> Result<bool> {
+        Ok(self.replay_exact(batch_size)?.is_ok())
     }
 
     /// Get the exact captured graph for a given batch size.
@@ -685,17 +1569,23 @@ impl CudaGraphCapture {
         self.graphs.iter().find(|g| g.is_ready() && g.batch_size == batch_size)
     }
 
-    /// Check if a graph exists for the given batch size.
-    pub fn has_graph_for(&self, batch_size: usize) -> bool {
-        self.graphs.iter().any(|g| g.batch_size == batch_size && g.is_ready())
+    /// Get mutable access to the configured slot for an exact batch size
+    /// (whether or not it has been captured yet).
+    pub fn get_slot_mut(&mut self, batch_size: usize) -> Option<&mut CudaGraphInstance> {
+        self.graphs.iter_mut().find(|g| g.batch_size == batch_size)
     }
 
-    /// Get all captured graphs.
+    /// Check if a ready captured graph exists for the exact batch size.
+    pub fn has_graph_for(&self, batch_size: usize) -> bool {
+        self.enabled && self.graphs.iter().any(|g| g.batch_size == batch_size && g.is_ready())
+    }
+
+    /// Get all configured graph slots.
     pub fn graphs(&self) -> &[CudaGraphInstance] {
         &self.graphs
     }
 
-    /// Number of captured graphs.
+    /// Number of ready captured graphs.
     pub fn num_captured(&self) -> usize {
         self.graphs.iter().filter(|g| g.is_ready()).count()
     }
@@ -1239,5 +2129,482 @@ mod tests {
 
         runner.remove_request(&rid);
         assert!(runner.get_kv_cache_mut(&rid).is_none());
+    }
+
+    // ── CUDA graph state, eligibility, and exact-shape tests ──
+
+    fn decode_batch(num_seqs: usize, tokens_per_seq: Vec<usize>) -> InputBatch {
+        let total_tokens: usize = tokens_per_seq.iter().sum();
+        InputBatch {
+            request_ids: (0..num_seqs).map(|_| RequestId::new()).collect(),
+            token_ids: vec![1; total_tokens],
+            positions: vec![0; total_tokens],
+            seq_lens: vec![1; num_seqs],
+            block_tables: vec![vec![0]; num_seqs],
+            slot_mappings: vec![0; total_tokens],
+            num_prefill_tokens: 0,
+            num_decode_tokens: total_tokens,
+            num_seqs,
+            max_num_blocks_per_seq: 1,
+            tokens_per_seq,
+            is_prefill: vec![false; num_seqs],
+        }
+    }
+
+    #[test]
+    fn cuda_graph_eager_capture_never_marks_ready_and_replay_fails() {
+        let mut instance = CudaGraphInstance::new(4);
+        assert!(!instance.is_captured);
+        assert!(!instance.is_ready());
+
+        let mut ran = false;
+        instance
+            .capture(|| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(ran);
+        assert!(!instance.is_captured, "eager closure must never set is_captured");
+        assert!(!instance.is_ready());
+        assert!(instance.replay().is_err());
+
+        // Propagate closure errors without marking captured.
+        let err = instance.capture(|| anyhow::bail!("boom")).unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert!(!instance.is_captured);
+        assert!(!instance.is_ready());
+    }
+
+    #[test]
+    fn cuda_graph_with_batch_sizes_skips_zero_and_deduplicates() {
+        let capture = CudaGraphCapture::with_batch_sizes(vec![0, 1, 2, 2, 4, 0, 1]);
+        let sizes: Vec<usize> = capture.graphs().iter().map(|g| g.batch_size).collect();
+        assert_eq!(sizes, vec![1, 2, 4]);
+        assert_eq!(capture.num_captured(), 0);
+        assert!(capture.is_enabled());
+    }
+
+    #[test]
+    fn cuda_graph_capture_all_leaves_zero_captured_and_rejects_replay() {
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1, 2, 4]);
+        let mut seen = Vec::new();
+        #[cfg(feature = "candle-backend")]
+        capture
+            .capture_all(|bs| {
+                seen.push(bs);
+                let inp = candle_core::Tensor::zeros(
+                    (1, bs),
+                    candle_core::DType::U32,
+                    &candle_core::Device::Cpu,
+                )?;
+                let logi = candle_core::Tensor::zeros(
+                    (1, bs, 4),
+                    candle_core::DType::F32,
+                    &candle_core::Device::Cpu,
+                )?;
+                Ok((inp, logi))
+            })
+            .unwrap();
+        #[cfg(not(feature = "candle-backend"))]
+        capture
+            .capture_all(|bs| {
+                seen.push(bs);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(seen, vec![1, 2, 4]);
+        assert_eq!(capture.num_captured(), 0);
+        assert!(!capture.has_graph_for(1));
+        assert!(capture.get_graph_for_batch(1).is_none());
+        assert!(!capture.replay_for_batch(1).unwrap());
+        assert_eq!(
+            capture.replay_exact(2).unwrap(),
+            Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: 2 })
+        );
+        assert_eq!(
+            capture.replay_exact(3).unwrap(),
+            Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: 3 })
+        );
+    }
+
+    #[test]
+    fn cuda_graph_eligibility_and_exact_shape_fallback_reasons() {
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1, 2, 4]);
+
+        // Empty batch.
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&InputBatch::empty()),
+            Err(CudaGraphFallbackReason::EmptyBatch)
+        );
+        assert_eq!(capture.replay_exact(0).unwrap(), Err(CudaGraphFallbackReason::EmptyBatch));
+
+        // Prefill / mixed batch.
+        let mut mixed = decode_batch(2, vec![1, 1]);
+        mixed.is_prefill[0] = true;
+        mixed.num_prefill_tokens = 1;
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&mixed),
+            Err(CudaGraphFallbackReason::ContainsPrefill)
+        );
+
+        // Speculative multi-token decode batch.
+        let spec = decode_batch(2, vec![1, 3]);
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&spec),
+            Err(CudaGraphFallbackReason::SpeculativeDecode)
+        );
+
+        // Exact-shape mismatch: 3 is not in [1, 2, 4], must NOT match 2.
+        let shape_mismatch = decode_batch(3, vec![1, 1, 1]);
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&shape_mismatch),
+            Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: 3 })
+        );
+        assert_eq!(
+            capture.replay_exact(3).unwrap(),
+            Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: 3 })
+        );
+
+        // Exact shape configured but not captured.
+        let uncaptured = decode_batch(2, vec![1, 1]);
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&uncaptured),
+            Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: 2 })
+        );
+
+        // Disabled overrides everything.
+        capture.set_enabled(false);
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&uncaptured),
+            Err(CudaGraphFallbackReason::Disabled)
+        );
+        assert_eq!(capture.replay_exact(2).unwrap(), Err(CudaGraphFallbackReason::Disabled));
+    }
+
+    #[test]
+    fn cuda_graph_clear_all_resets_state_and_tracks_invalidation() {
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1, 2]);
+        assert_eq!(capture.invalidation_count(), 0);
+
+        {
+            let slot = capture.get_slot_mut(2).unwrap();
+            slot.is_captured = true;
+            slot.capture_duration_ns = 1234;
+            slot.captured_kv_generation = Some(7);
+            #[cfg(feature = "candle-backend")]
+            {
+                slot.input_ids = Some(
+                    candle_core::Tensor::zeros(
+                        (1, 2),
+                        candle_core::DType::U32,
+                        &candle_core::Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+                slot.logits = Some(
+                    candle_core::Tensor::zeros(
+                        (1, 2, 4),
+                        candle_core::DType::F32,
+                        &candle_core::Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+
+        capture.clear_all();
+        assert_eq!(capture.invalidation_count(), 1);
+        for slot in capture.graphs() {
+            assert!(!slot.is_captured);
+            assert!(!slot.is_ready());
+            assert_eq!(slot.capture_duration_ns, 0);
+            assert_eq!(slot.captured_kv_generation, None);
+            #[cfg(feature = "candle-backend")]
+            {
+                assert!(slot.input_ids.is_none());
+                assert!(slot.logits.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_graph_context_eligibility_rejects_lora_preemption_and_kv_generation_change() {
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1, 2]);
+        let batch = decode_batch(2, vec![1, 1]);
+
+        assert_eq!(
+            capture.check_decode_batch_eligibility_with_context(
+                &batch,
+                CudaGraphDecodeContext {
+                    has_active_lora: true,
+                    has_preemption: false,
+                    has_prefix_cache_transition: false,
+                    kv_cache_generation: Some(1),
+                },
+            ),
+            Err(CudaGraphFallbackReason::ActiveLora)
+        );
+
+        assert_eq!(
+            capture.check_decode_batch_eligibility_with_context(
+                &batch,
+                CudaGraphDecodeContext {
+                    has_active_lora: false,
+                    has_preemption: true,
+                    has_prefix_cache_transition: false,
+                    kv_cache_generation: Some(1),
+                },
+            ),
+            Err(CudaGraphFallbackReason::PreemptionInStep)
+        );
+
+        assert_eq!(
+            capture.check_decode_batch_eligibility_with_context(
+                &batch,
+                CudaGraphDecodeContext {
+                    has_active_lora: false,
+                    has_preemption: false,
+                    has_prefix_cache_transition: true,
+                    kv_cache_generation: Some(1),
+                },
+            ),
+            Err(CudaGraphFallbackReason::PrefixCacheTransition)
+        );
+
+        capture.get_slot_mut(2).unwrap().captured_kv_generation = Some(1);
+        assert_eq!(
+            capture.check_decode_batch_eligibility_with_context(
+                &batch,
+                CudaGraphDecodeContext {
+                    has_active_lora: false,
+                    has_preemption: false,
+                    has_prefix_cache_transition: false,
+                    kv_cache_generation: Some(2),
+                },
+            ),
+            Err(CudaGraphFallbackReason::KvCacheGenerationChanged {
+                captured_generation: 1,
+                current_generation: 2,
+            })
+        );
+
+        // Matching KV generation still falls back to GraphNotCaptured on CPU.
+        assert_eq!(
+            capture.check_decode_batch_eligibility_with_context(
+                &batch,
+                CudaGraphDecodeContext {
+                    has_active_lora: false,
+                    has_preemption: false,
+                    has_prefix_cache_transition: false,
+                    kv_cache_generation: Some(1),
+                },
+            ),
+            Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: 2 })
+        );
+    }
+
+    #[test]
+    fn cuda_graph_model_runner_tracks_last_step_preemption() {
+        let mut runner = ModelRunner::new(test_model_config(), 16);
+        assert!(!runner.last_step_had_preemption());
+
+        let rid = RequestId::new();
+        runner.add_request(rid, vec![1, 2]);
+
+        let mut preempt_output = SchedulerOutput::empty();
+        preempt_output.preempted.push(rid);
+        runner.build_tensors(&preempt_output).unwrap();
+        assert!(runner.last_step_had_preemption());
+
+        // Subsequent step without preemption resets the flag.
+        let normal_output = SchedulerOutput::empty();
+        runner.build_tensors(&normal_output).unwrap();
+        assert!(!runner.last_step_had_preemption());
+    }
+
+    #[test]
+    fn cuda_graph_prefix_cache_transition_and_completion_tracking() {
+        let mut runner = ModelRunner::new(test_model_config(), 16);
+        let rid = RequestId::new();
+        runner.add_request(rid, vec![10, 20, 30]);
+
+        // Prompt satisfied via prefix cache marks the request for transition.
+        let mut cached_out = SchedulerOutput::empty();
+        cached_out.scheduled_cached.push(rid);
+        runner.build_tensors(&cached_out).unwrap();
+        assert!(!runner.last_step_had_prefix_cache_transition());
+
+        // First decode step after prefix-cache hit triggers one-shot transition flag.
+        let decode_out = make_scheduler_output(
+            vec![],
+            vec![rid],
+            HashMap::from([(rid, 1)]),
+            HashMap::from([(rid, vec![BlockId(0)])]),
+        );
+        let batch = runner.build_tensors(&decode_out).unwrap();
+        assert_eq!(batch.num_seqs, 1);
+        assert!(runner.last_step_had_prefix_cache_transition());
+        assert!(!runner.last_step_had_finished());
+
+        // Next steady-state decode step clears the transition flag.
+        let _ = runner.build_tensors(&decode_out).unwrap();
+        assert!(!runner.last_step_had_prefix_cache_transition());
+
+        // Request completion sets last_step_had_finished and cleans up state.
+        let mut finished_out = SchedulerOutput::empty();
+        finished_out.finished.push(rid);
+        runner.build_tensors(&finished_out).unwrap();
+        assert!(runner.last_step_had_finished());
+        assert!(!runner.has_request(&rid));
+    }
+
+    #[test]
+    fn cuda_graph_block_table_capacity_exceeded_fallback() {
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1, 2]);
+        capture.get_slot_mut(2).unwrap().captured_max_blocks_per_seq = Some(4);
+
+        let mut batch = decode_batch(2, vec![1, 1]);
+        batch.max_num_blocks_per_seq = 5;
+        assert_eq!(
+            capture.check_decode_batch_eligibility(&batch),
+            Err(CudaGraphFallbackReason::BlockTableCapacityExceeded { required: 5, capacity: 4 })
+        );
+
+        capture.clear_all();
+        assert_eq!(capture.get_slot_mut(2).unwrap().captured_max_blocks_per_seq, None);
+    }
+
+    #[test]
+    fn cuda_graph_rejects_unowned_captured_host_memcpy_nodes() {
+        assert!(validate_captured_graph_host_memcpys(0, 0, 2).is_ok());
+        assert!(validate_captured_graph_host_memcpys(3, 3, 2).is_ok());
+
+        let err = validate_captured_graph_host_memcpys(3, 0, 2).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("3 unowned host-memory memcpy node(s)"), "unexpected error: {msg}");
+        assert!(msg.contains("batch_size=2"), "unexpected error: {msg}");
+
+        let err = validate_captured_graph_host_memcpys(4, 2, 2).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("2 unowned host-memory memcpy node(s)"), "unexpected error: {msg}");
+        assert!(msg.contains("total=4, owned=2"), "unexpected error: {msg}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn cuda_graph_capture_replays_transient_host_memcpy_on_non_default_stream() {
+        let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device 0 required");
+        // SAFETY: Single non-default stream with explicit synchronization.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+
+        let stream = ctx.new_stream().expect("create non-default CUDA stream");
+        let mut dst = stream.alloc_zeros::<u32>(4).expect("alloc dst");
+        stream.synchronize().expect("sync pre-capture allocation");
+
+        let mut slot = CudaGraphInstance::new(2);
+        slot.capture_on_stream(&stream, || {
+            let transient = vec![11u32, 22, 33, 44];
+            stream
+                .memcpy_htod(transient.as_slice(), &mut dst)
+                .map_err(|e| anyhow::anyhow!("memcpy_htod during capture failed: {e}"))?;
+            drop(transient);
+            Ok(())
+        })
+        .expect("capture with owned transient host memcpy should succeed");
+        assert!(slot.is_captured);
+        assert!(slot.is_ready());
+
+        // Churn host heap allocations and clobber device destination between
+        // repeated replays to verify the graph reads its own stable host copy.
+        for round in 0..3u32 {
+            let _churn: Vec<Vec<u32>> = (0..64).map(|i| vec![round + i; 16]).collect();
+            stream.memcpy_htod(&[0u32; 4][..], &mut dst).expect("zero dst before replay");
+            stream.synchronize().expect("sync zero before replay");
+
+            slot.replay().expect("replay captured transient host memcpy");
+            stream.synchronize().expect("sync after replay");
+            let out = stream.clone_dtoh(&dst).expect("read dst after replay");
+            assert_eq!(out, vec![11, 22, 33, 44], "mismatch on replay round {round}");
+        }
+
+        slot.clear();
+        assert!(!slot.is_captured);
+        assert!(!slot.is_ready());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn cuda_graph_capture_and_replay_on_non_default_stream() {
+        let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device 0 required");
+
+        // Legacy default stream (0) must be rejected before capture.
+        let default_stream = ctx.default_stream();
+        let mut rejected = CudaGraphInstance::new(2);
+        let err = rejected.capture_on_stream(&default_stream, || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("non-default"));
+        assert!(!rejected.is_captured);
+        assert!(!rejected.is_ready());
+
+        // Disable cudarc per-slice event tracking before allocating `src` and
+        // `dst` on this single-stream context so `CudaSlice` does not attach
+        // `CudaEvent`s that record on `SyncOnDrop` during capture or wait on
+        // pre-capture events in `memcpy_dtod`.
+        // SAFETY: All operations in this test run sequentially on one
+        // non-default stream with explicit synchronization.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+
+        // Non-default stream supports real capture and replay.
+        let stream = ctx.new_stream().expect("create non-default CUDA stream");
+        let mut src = stream.clone_htod(&[1u32, 2, 3, 4][..]).expect("upload src");
+        let mut dst = stream.alloc_zeros::<u32>(4).expect("alloc dst");
+        stream.synchronize().expect("sync pre-capture allocations");
+
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![2, 4]);
+        {
+            let slot = capture.get_slot_mut(2).expect("slot for batch size 2");
+            slot.capture_on_stream(&stream, || {
+                stream
+                    .memcpy_dtod(&src, &mut dst)
+                    .map_err(|e| anyhow::anyhow!("memcpy_dtod during capture failed: {e}"))?;
+                Ok(())
+            })
+            .expect("capture on non-default stream");
+            assert!(slot.is_captured);
+            assert!(slot.is_ready());
+        }
+
+        assert_eq!(capture.num_captured(), 1);
+        assert!(capture.has_graph_for(2));
+        assert!(!capture.has_graph_for(3));
+        assert!(!capture.has_graph_for(4));
+
+        // Exact-shape rejection: batch size 3 must not replay batch size 2.
+        assert_eq!(
+            capture.replay_exact(3).unwrap(),
+            Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: 3 })
+        );
+        assert!(!capture.replay_for_batch(3).unwrap());
+
+        // Update stable input buffer in place, replay exact shape, verify output.
+        stream.memcpy_htod(&[10u32, 20, 30, 40][..], &mut src).expect("update src in place");
+        assert!(capture.replay_for_batch(2).expect("replay batch size 2"));
+        stream.synchronize().expect("sync after replay");
+        let out = stream.clone_dtoh(&dst).expect("read dst");
+        assert_eq!(out, vec![10, 20, 30, 40]);
+
+        // Clearing drops the RAII graph handle and marks the slot uncaptured.
+        capture.clear_all();
+        assert_eq!(capture.num_captured(), 0);
+        assert_eq!(capture.invalidation_count(), 1);
+        assert!(!capture.has_graph_for(2));
+        assert!(capture.graphs().iter().all(|g| g.captured_kv_generation.is_none()));
     }
 }

@@ -661,6 +661,13 @@ pub unsafe fn paged_attention_decode_f16(
 }
 
 /// Synchronous decode PagedAttention for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers with correct sizes.
+/// - `query` and `output` must have `num_seqs * num_q_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must contain all blocks referenced by `block_tables`.
+/// - `block_tables` must have `num_seqs * max_num_blocks_per_seq` elements.
+/// - `seq_lens` must have `num_seqs` elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paged_attention_decode_f16_sync(
@@ -746,6 +753,13 @@ pub unsafe fn paged_attention_decode_fp8(
 }
 
 /// Synchronous decode PagedAttention for testing (FP8).
+///
+/// # Safety
+/// - All pointers must be valid device pointers with correct sizes.
+/// - `query` and `output` must have `num_seqs * num_q_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must contain all blocks referenced by `block_tables`.
+/// - `block_tables` must have `num_seqs * max_num_blocks_per_seq` elements.
+/// - `seq_lens` must have `num_seqs` elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paged_attention_decode_fp8_sync(
@@ -836,6 +850,14 @@ pub unsafe fn paged_attention_prefill_f16(
 }
 
 /// Synchronous prefill PagedAttention for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers with correct sizes.
+/// - `query` and `output` must have `num_tokens * num_q_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must contain all blocks referenced by `block_tables`.
+/// - `block_tables` must have `num_seqs * max_num_blocks_per_seq` elements.
+/// - `seq_lens` must have `num_seqs` elements.
+/// - `query_start_loc` must have `num_seqs + 1` elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paged_attention_prefill_f16_sync(
@@ -928,6 +950,14 @@ pub unsafe fn paged_attention_prefill_fp8(
 }
 
 /// Synchronous prefill PagedAttention for testing (FP8).
+///
+/// # Safety
+/// - All pointers must be valid device pointers with correct sizes.
+/// - `query` and `output` must have `num_tokens * num_q_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must contain all blocks referenced by `block_tables`.
+/// - `block_tables` must have `num_seqs * max_num_blocks_per_seq` elements.
+/// - `seq_lens` must have `num_seqs` elements.
+/// - `query_start_loc` must have `num_seqs + 1` elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paged_attention_prefill_fp8_sync(

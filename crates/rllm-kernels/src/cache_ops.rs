@@ -129,7 +129,9 @@ mod ffi {
         // GPU memory management
         pub fn rllm_gpu_alloc(ptr: *mut *mut std::ffi::c_void, nbytes: i64) -> c_int;
         pub fn rllm_gpu_free(ptr: *mut std::ffi::c_void) -> c_int;
+        #[allow(dead_code)]
         pub fn rllm_gpu_alloc_host(ptr: *mut *mut std::ffi::c_void, nbytes: i64) -> c_int;
+        #[allow(dead_code)]
         pub fn rllm_gpu_free_host(ptr: *mut std::ffi::c_void) -> c_int;
 
         // Host <-> device memory copies (host memcpy cannot touch device memory).
@@ -171,13 +173,6 @@ pub fn quantize_kv_i8_reference(val: f32, scale: f32) -> i8 {
 /// - `slot_mapping` must have `num_tokens` entries.
 /// - `new_key` and `new_value` must have `num_tokens * num_kv_heads * head_dim` elements.
 /// - `key_cache` and `value_cache` must be large enough for the layout.
-/// Launch async cache write (FP16): writes new K/V into physical cache.
-///
-/// # Safety
-/// - All pointers must be valid device pointers.
-/// - `slot_mapping` must have `num_tokens` entries.
-/// - `new_key` and `new_value` must have `num_tokens * num_kv_heads * head_dim` elements.
-/// - `key_cache` and `value_cache` must be large enough for the layout.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn cache_write_f16(
@@ -212,6 +207,12 @@ pub unsafe fn cache_write_f16(
 }
 
 /// Synchronous cache write for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers.
+/// - `slot_mapping` must have `num_tokens` entries.
+/// - `new_key` and `new_value` must have `num_tokens * num_kv_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must be large enough for the layout (`num_blocks * num_kv_heads * head_dim * block_size` elements).
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn cache_write_f16_sync(
@@ -286,6 +287,12 @@ pub unsafe fn cache_write_fp8(
 }
 
 /// Synchronous cache write for testing (FP8).
+///
+/// # Safety
+/// - All pointers must be valid device pointers.
+/// - `slot_mapping` must have `num_tokens` entries.
+/// - `new_key` and `new_value` must have `num_tokens * num_kv_heads * head_dim` elements.
+/// - `key_cache` and `value_cache` must be large enough for the layout (`num_blocks * num_kv_heads * head_dim * block_size` elements).
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn cache_write_fp8_sync(
@@ -429,6 +436,9 @@ pub unsafe fn cache_block_copy(
 }
 
 /// Synchronous cache block copy for testing.
+///
+/// # Safety
+/// - `src` and `dst` must be valid device pointers with at least `block_nbytes * num_blocks` bytes.
 #[cfg(has_cuda)]
 pub unsafe fn cache_block_copy_sync(
     src: *const u8,
@@ -453,6 +463,9 @@ pub unsafe fn cache_zero(ptr: *mut u8, nbytes: i64, stream: usize) -> Result<(),
 }
 
 /// Synchronous cache zero for testing.
+///
+/// # Safety
+/// - `ptr` must be a valid device pointer with at least `nbytes` bytes.
 #[cfg(has_cuda)]
 pub unsafe fn cache_zero_sync(ptr: *mut u8, nbytes: i64) -> Result<(), CudaKernelError> {
     let rc = unsafe { ffi::rllm_cache_zero_sync(ptr, nbytes) };

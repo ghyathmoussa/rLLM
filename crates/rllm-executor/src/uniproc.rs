@@ -112,6 +112,11 @@ impl Executor for UniProcExecutor {
             // representative tokens.  No-op when the cache dtype is not INT8.
             self.worker.calibrate_kv_cache()?;
 
+            // Opt-in CUDA decode graph warmup/capture (no-op unless
+            // `cuda_graph_replay_enabled` is set via `RLLM_CUDA_GRAPHS=1`
+            // or `Worker::set_cuda_graph_replay_enabled(true)`).
+            self.worker.warm_up()?;
+
             fitted
         } else {
             0
@@ -176,16 +181,35 @@ impl Executor for UniProcExecutor {
         // 3. Model forward pass.
         let vocab_size = self.worker.model_runner().vocab_size();
 
-        // Try CUDA Graph replay first (Phase 2 optimization) for decode-only iterations.
+        // Opt-in CUDA decode graph replay: only attempted when explicitly
+        // enabled on the worker (`RLLM_CUDA_GRAPHS=1` or
+        // `Worker::set_cuda_graph_replay_enabled(true)`). Any ineligible batch
+        // (prefill, speculative, LoRA, preemption, prefix-cache transition,
+        // unsupported model/dtype/quantization, uncaptured shape) or launch
+        // failure logs the exact reason and falls back cleanly to eager paged
+        // forward below.
         #[cfg(feature = "candle-backend")]
         let mut batched_logits = None;
 
-        // CUDA graph replay path is disabled: graph capture is not yet implemented
-        // (see CudaGraphInstance in rllm-worker), so `replay()` always reports
-        // "not captured" and `input_ids`/`logits` are never populated. Decode goes
-        // straight to the eager forward below. The previous implementation here
-        // also depended on a raw device pointer from a candle tensor and the CUDA
-        // runtime `cudaMemcpy`, neither of which is available in this crate.
+        #[cfg(feature = "candle-backend")]
+        if self.worker.cuda_graph_replay_enabled() {
+            match self.worker.try_replay_cuda_graph_decode(&batch) {
+                Ok(logits) => {
+                    tracing::trace!(
+                        batch_size = batch.num_seqs,
+                        "replayed captured CUDA decode graph"
+                    );
+                    batched_logits = Some(logits);
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        batch_size = batch.num_seqs,
+                        reason = %reason,
+                        "CUDA decode graph ineligible; falling back to eager paged forward"
+                    );
+                }
+            }
+        }
 
         // Batched paged forward. Errors must propagate: the per-request forward
         // cannot take over because its KV tensors are empty in paged mode.
@@ -215,9 +239,10 @@ impl Executor for UniProcExecutor {
         }
 
         #[cfg(not(feature = "candle-backend"))]
-        let batched_logits: Option<()> = None;
+        let _ = &attn_meta;
 
         // 4. For each request, extract logits and sample/verify.
+        #[cfg(feature = "candle-backend")]
         let mut token_offset = 0usize;
         let mut per_request_outputs = Vec::with_capacity(batch.num_seqs);
 
@@ -407,7 +432,10 @@ impl Executor for UniProcExecutor {
                     && self.worker.model_runner().num_computed(&request_id) + n_tokens
                         < self.worker.model_runner().prompt_len(&request_id);
                 let sampled = {
+                    #[cfg(feature = "candle-backend")]
                     let mut logits_vec = None;
+                    #[cfg(not(feature = "candle-backend"))]
+                    let logits_vec = None;
 
                     #[cfg(feature = "candle-backend")]
                     {
@@ -532,7 +560,10 @@ impl Executor for UniProcExecutor {
                 }
             }
 
-            token_offset += n_tokens;
+            #[cfg(feature = "candle-backend")]
+            {
+                token_offset += n_tokens;
+            }
         }
 
         // 5. Async output copy.
