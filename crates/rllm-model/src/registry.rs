@@ -46,6 +46,24 @@ pub trait Model: Send + Sync {
         let mut kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; self.config().num_layers];
         self.forward(input_ids, positions, &mut kv_cache, lora)
     }
+
+    /// Decode-only paged forward pass using pre-allocated, address-stable
+    /// device buffers for `input_ids`, `positions`, and attention metadata.
+    ///
+    /// Models that support capture-safe decode override this method;
+    /// unsupported architectures fail closed with an error.
+    fn forward_paged_graph_decode(
+        &self,
+        _input_ids: &Tensor,
+        _positions_dev: &Tensor,
+        _gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        _device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<Tensor> {
+        anyhow::bail!(
+            "CUDA graph decode is unsupported for architecture {}",
+            self.config().architecture
+        )
+    }
 }
 
 #[cfg(not(feature = "candle-backend"))]

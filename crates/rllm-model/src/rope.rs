@@ -41,6 +41,24 @@ impl RotaryEmbedding {
         Ok((q_rot, k_rot))
     }
 
+    /// Apply rotary embeddings using a pre-allocated 1D `U32` device tensor
+    /// of token positions, avoiding per-layer host-to-device uploads during
+    /// CUDA graph capture.
+    pub fn apply_with_positions_tensor(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        positions_dev: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let cos = self.cos_cache.index_select(positions_dev, 0)?;
+        let sin = self.sin_cache.index_select(positions_dev, 0)?;
+
+        let q_rot = apply_rotary_emb(q, &cos, &sin)?;
+        let k_rot = apply_rotary_emb(k, &cos, &sin)?;
+
+        Ok((q_rot, k_rot))
+    }
+
     fn gather_cache(&self, cache: &Tensor, positions: &[usize]) -> Result<Tensor> {
         if positions.is_empty() {
             return cache.narrow(0, 0, 0);
@@ -134,6 +152,26 @@ mod tests {
         let v1 = q_pos1.flatten_all()?.to_vec1::<f32>()?;
 
         assert_ne!(v0, v1, "different positions should produce different embeddings");
+        Ok(())
+    }
+
+    #[test]
+    fn rope_apply_with_positions_tensor_matches_slice() -> Result<()> {
+        let device = Device::Cpu;
+        let rope = RotaryEmbedding::new(16, 128, 10000.0, &device)?;
+
+        let q = Tensor::randn(0.0f32, 1.0f32, (1, 2, 4, 16), &device)?;
+        let k = Tensor::randn(0.0f32, 1.0f32, (1, 2, 4, 16), &device)?;
+        let positions = [0usize, 5, 17, 42];
+        let pos_dev = Tensor::from_slice(&[0u32, 5, 17, 42], (4,), &device)?;
+
+        let (q_ref, k_ref) = rope.apply(&q, &k, &positions)?;
+        let (q_dev, k_dev) = rope.apply_with_positions_tensor(&q, &k, &pos_dev)?;
+
+        let q_diff = (q_ref - q_dev)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let k_diff = (k_ref - k_dev)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(q_diff < 1e-6, "q mismatch: {q_diff}");
+        assert!(k_diff < 1e-6, "k mismatch: {k_diff}");
         Ok(())
     }
 }

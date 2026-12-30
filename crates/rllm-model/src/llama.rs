@@ -108,6 +108,23 @@ impl Model for LlamaForCausalLM {
         let logits = self.model.lm_head.forward(&hidden).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(logits)
     }
+
+    fn forward_paged_graph_decode(
+        &self,
+        input_ids: &Tensor,
+        positions_dev: &Tensor,
+        gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<Tensor> {
+        let hidden = self.model.forward_paged_graph_decode(
+            input_ids,
+            positions_dev,
+            gpu_kv_cache,
+            device_meta,
+        )?;
+        let logits = self.model.lm_head.forward(&hidden).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(logits)
+    }
 }
 
 #[cfg(feature = "candle-backend")]
@@ -546,6 +563,32 @@ impl LlamaModel {
         self.norm.forward(&hidden_states).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// Decode-only paged forward pass using pre-allocated device inputs and
+    /// attention metadata (no host-device sync or per-layer H2D uploads).
+    pub fn forward_paged_graph_decode(
+        &self,
+        input_ids: &Tensor,
+        positions_dev: &Tensor,
+        gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<Tensor> {
+        let mut hidden_states = embedding_lookup(self.embed_tokens.weight()?, input_ids)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            hidden_states = layer
+                .forward_paged_graph_decode(
+                    &hidden_states,
+                    positions_dev,
+                    gpu_kv_cache,
+                    device_meta,
+                    i,
+                    &self.rope,
+                )
+                .map_err(|e| anyhow::anyhow!("layer {i}: {e}"))?;
+        }
+        self.norm.forward(&hidden_states).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -583,11 +626,11 @@ impl LlamaModel {
 
 #[cfg(feature = "candle-backend")]
 fn embedding_lookup(weight: &Tensor, ids: &Tensor) -> candle_core::Result<Tensor> {
-    let id_vec = ids.flatten_all()?.to_vec1::<u32>()?;
-    let bsz = ids.dim(0)?;
-    let seq = ids.dim(1)?;
+    let (bsz, seq) = ids.dims2()?;
     let hidden = weight.dim(D::Minus1)?;
-    let indices = Tensor::from_vec(id_vec, (bsz * seq,), ids.device())?;
+    let indices = ids.reshape((bsz * seq,))?;
+    let indices =
+        if indices.dtype() == DType::U32 { indices } else { indices.to_dtype(DType::U32)? };
     let embedded = weight.index_select(&indices, 0)?;
     embedded.reshape((bsz, seq, hidden))
 }

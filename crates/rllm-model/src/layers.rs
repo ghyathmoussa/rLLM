@@ -485,10 +485,14 @@ impl Linear {
         let p_gidx = get_cuda_ptr::<u32>(&g_idx_contig)?;
         let p_out = get_cuda_ptr::<half::f16>(&out)?;
 
+        let stream = match x.device() {
+            Device::Cuda(cuda_dev) => cuda_dev.cuda_stream().cu_stream() as usize,
+            _ => return Ok(None),
+        };
         let num_groups = (in_features / group_size) as i64;
 
         unsafe {
-            rllm_kernels::cuda::gptq_gemm_f16_sync(
+            rllm_kernels::cuda::gptq_gemm_f16(
                 p_x as *const u16,
                 p_qweight,
                 p_qzeros,
@@ -500,6 +504,7 @@ impl Linear {
                 out_features as i64,
                 num_groups,
                 group_size as i64,
+                stream,
             )
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
         }
@@ -559,10 +564,14 @@ impl Linear {
         let p_scales = get_cuda_ptr::<half::f16>(&scales_contig)?;
         let p_out = get_cuda_ptr::<half::f16>(&out)?;
 
+        let stream = match x.device() {
+            Device::Cuda(cuda_dev) => cuda_dev.cuda_stream().cu_stream() as usize,
+            _ => return Ok(None),
+        };
         let num_groups = (in_features / group_size) as i64;
 
         unsafe {
-            rllm_kernels::cuda::awq_gemm_f16_sync(
+            rllm_kernels::cuda::awq_gemm_f16(
                 p_x as *const u16,
                 p_qweight,
                 p_qzeros,
@@ -573,6 +582,7 @@ impl Linear {
                 out_features as i64,
                 num_groups,
                 group_size as i64,
+                stream,
             )
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
         }
@@ -854,6 +864,7 @@ impl LlamaAttention {
                 block_tables_flat: attn_meta.flatten_block_tables(),
                 seq_lens: attn_meta.seq_lens.iter().map(|&s| s as i32).collect(),
                 query_start_loc: attn_meta.query_start_loc.iter().map(|&s| s as i32).collect(),
+                preallocated_meta: None,
             };
 
             // Custom op writes K/V into the paged cache then runs PagedAttention,
@@ -902,6 +913,89 @@ impl LlamaAttention {
             ))?;
 
             self.o_proj.forward_lora_batch(&attn_output, lora, layer_idx, "o_proj")
+        }
+    }
+
+    /// Decode-only paged attention using pre-allocated, address-stable device
+    /// buffers for positions and attention metadata (no per-layer H2D copies,
+    /// no LoRA). Intended for CUDA graph capture/replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_paged_graph_decode(
+        &self,
+        hidden_states: &Tensor,
+        positions_dev: &Tensor,
+        gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: PagedDecodeDeviceMeta,
+        layer_idx: usize,
+        rope: &RotaryEmbedding,
+    ) -> Result<Tensor> {
+        #[cfg(has_cuda)]
+        {
+            let (bsz, seq_len, _) = hidden_states.dims3()?;
+            let num_tokens = bsz * seq_len;
+            if num_tokens != device_meta.num_seqs {
+                return Err(candle_core::Error::Msg(format!(
+                    "graph decode token count {num_tokens} does not match fixed batch size {}",
+                    device_meta.num_seqs
+                )));
+            }
+
+            let (q, k, v) = self.project_qkv(hidden_states, layer_idx, None)?;
+            let (q, k) = rope.apply_with_positions_tensor(&q, &k, positions_dev)?;
+
+            let q_tok = q
+                .transpose(1, 2)?
+                .reshape((num_tokens, self.num_heads, self.head_dim))?
+                .contiguous()?
+                .to_dtype(DType::F16)?;
+            let k_tok = k
+                .transpose(1, 2)?
+                .reshape((num_tokens, self.num_kv_heads, self.head_dim))?
+                .contiguous()?
+                .to_dtype(DType::F16)?;
+            let v_tok = v
+                .transpose(1, 2)?
+                .reshape((num_tokens, self.num_kv_heads, self.head_dim))?
+                .contiguous()?
+                .to_dtype(DType::F16)?;
+
+            let op = PagedAttentionOp {
+                key_cache: gpu_kv_cache.key_ptr(layer_idx) as usize,
+                value_cache: gpu_kv_cache.value_ptr(layer_idx) as usize,
+                cache_dtype: gpu_kv_cache.dtype(),
+                k_scale: gpu_kv_cache.k_scale(layer_idx),
+                v_scale: gpu_kv_cache.v_scale(layer_idx),
+                num_blocks: gpu_kv_cache.num_blocks() as i64,
+                block_size: gpu_kv_cache.block_size() as i64,
+                num_q_heads: self.num_heads as i64,
+                num_kv_heads: self.num_kv_heads as i64,
+                head_dim: self.head_dim as i64,
+                num_tokens: num_tokens as i64,
+                num_seqs: device_meta.num_seqs as i64,
+                max_num_blocks_per_seq: device_meta.max_num_blocks_per_seq as i64,
+                scale: 1.0f32 / (self.head_dim as f32).sqrt(),
+                is_prefill: false,
+                slot_mapping: Vec::new(),
+                block_tables_flat: Vec::new(),
+                seq_lens: Vec::new(),
+                query_start_loc: Vec::new(),
+                preallocated_meta: Some(device_meta),
+            };
+
+            let attn_output = q_tok.apply_op3_no_bwd(&k_tok, &v_tok, &op)?;
+            let attn_output = attn_output.to_dtype(hidden_states.dtype())?.reshape((
+                bsz,
+                seq_len,
+                self.num_heads * self.head_dim,
+            ))?;
+            self.o_proj.forward(&attn_output)
+        }
+        #[cfg(not(has_cuda))]
+        {
+            let _ = (hidden_states, positions_dev, gpu_kv_cache, device_meta, layer_idx, rope);
+            Err(candle_core::Error::Msg(
+                "CUDA graph paged decode requires CUDA support".to_string(),
+            ))
         }
     }
 
@@ -1006,6 +1100,27 @@ mod paged_flag_tests {
     }
 }
 
+/// Pre-allocated, address-stable device metadata pointers for CUDA-graph
+/// decode capture and replay.
+///
+/// All pointers must remain valid and address-stable for the lifetime of any
+/// captured CUDA graph referencing them, and must belong to the same CUDA
+/// device/stream as the model.
+#[derive(Debug, Clone, Copy)]
+pub struct PagedDecodeDeviceMeta {
+    /// Device pointer to `i64` slot mappings (`[num_seqs]`).
+    pub slot_mapping_ptr: u64,
+    /// Device pointer to `i32` flattened block tables
+    /// (`[num_seqs * max_num_blocks_per_seq]`, `-1` padded).
+    pub block_tables_ptr: u64,
+    /// Device pointer to `i32` sequence lengths (`[num_seqs]`).
+    pub seq_lens_ptr: u64,
+    /// Exact number of decode sequences in the captured batch.
+    pub num_seqs: usize,
+    /// Fixed block-table stride (columns per sequence).
+    pub max_num_blocks_per_seq: usize,
+}
+
 /// Inputs: q `[num_tokens, num_q_heads, head_dim]`, k/v `[num_tokens, num_kv_heads, head_dim]`
 /// (token-major, contiguous, f16). Output: `[num_tokens, num_q_heads, head_dim]`.
 /// The write+read kernels are selected at runtime by `cache_dtype`.
@@ -1033,6 +1148,8 @@ pub(crate) struct PagedAttentionOp {
     pub(crate) block_tables_flat: Vec<i32>,
     pub(crate) seq_lens: Vec<i32>,
     pub(crate) query_start_loc: Vec<i32>,
+    /// Optional pre-allocated device metadata pointers for capture-safe decode.
+    pub(crate) preallocated_meta: Option<PagedDecodeDeviceMeta>,
 }
 
 #[cfg(has_cuda)]
@@ -1080,11 +1197,19 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
         let v_slice = v.as_cuda_slice::<half::f16>()?;
         let v_slice = v_slice.slice(vl.start_offset()..vl.start_offset() + vl.shape().elem_count());
 
-        // Per-step metadata uploads (these change every step, unlike weights).
-        let slot_dev = device.clone_htod(self.slot_mapping.as_slice())?;
-        let bt_dev = device.clone_htod(self.block_tables_flat.as_slice())?;
-        let seq_dev = device.clone_htod(self.seq_lens.as_slice())?;
-        let qsl_dev = device.clone_htod(self.query_start_loc.as_slice())?;
+        // Use pre-allocated address-stable device metadata when capturing/replaying
+        // a decode graph; otherwise upload per-step metadata on the eager path.
+        let (slot_dev, bt_dev, seq_dev, qsl_dev) =
+            if self.preallocated_meta.is_some() && !self.is_prefill {
+                (None, None, None, None)
+            } else {
+                (
+                    Some(device.clone_htod(self.slot_mapping.as_slice())?),
+                    Some(device.clone_htod(self.block_tables_flat.as_slice())?),
+                    Some(device.clone_htod(self.seq_lens.as_slice())?),
+                    Some(device.clone_htod(self.query_start_loc.as_slice())?),
+                )
+            };
 
         let out_len = (self.num_tokens * self.num_q_heads * self.head_dim) as usize;
         let mut output = unsafe { device.alloc::<half::f16>(out_len)? };
@@ -1093,10 +1218,37 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
             let (q_ptr, _gq) = q_slice.device_ptr(&stream);
             let (k_ptr, _gk) = k_slice.device_ptr(&stream);
             let (v_ptr, _gv) = v_slice.device_ptr(&stream);
-            let (slot_ptr, _gs) = slot_dev.device_ptr(&stream);
-            let (bt_ptr, _gb) = bt_dev.device_ptr(&stream);
-            let (seq_ptr, _gl) = seq_dev.device_ptr(&stream);
-            let (qsl_ptr, _gqsl) = qsl_dev.device_ptr(&stream);
+            let (slot_ptr, _gs) = match (&self.preallocated_meta, &slot_dev) {
+                (Some(meta), None) => (meta.slot_mapping_ptr, None),
+                (_, Some(buf)) => {
+                    let (p, g) = buf.device_ptr(&stream);
+                    (p, Some(g))
+                }
+                _ => unreachable!("slot_dev is always populated when preallocated_meta is None"),
+            };
+            let (bt_ptr, _gb) = match (&self.preallocated_meta, &bt_dev) {
+                (Some(meta), None) => (meta.block_tables_ptr, None),
+                (_, Some(buf)) => {
+                    let (p, g) = buf.device_ptr(&stream);
+                    (p, Some(g))
+                }
+                _ => unreachable!("bt_dev is always populated when preallocated_meta is None"),
+            };
+            let (seq_ptr, _gl) = match (&self.preallocated_meta, &seq_dev) {
+                (Some(meta), None) => (meta.seq_lens_ptr, None),
+                (_, Some(buf)) => {
+                    let (p, g) = buf.device_ptr(&stream);
+                    (p, Some(g))
+                }
+                _ => unreachable!("seq_dev is always populated when preallocated_meta is None"),
+            };
+            let (qsl_ptr, _gqsl) = match &qsl_dev {
+                Some(buf) => {
+                    let (p, g) = buf.device_ptr(&stream);
+                    (p, Some(g))
+                }
+                None => (0u64, None),
+            };
             let (out_ptr, _go) = output.device_ptr_mut(&stream);
             let cu = stream.cu_stream() as usize;
 
@@ -1377,6 +1529,36 @@ impl LlamaDecoderLayer {
         let residual = hidden_states.clone();
         let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
         let hidden_states = self.mlp.forward_lora(&hidden_states, layer_idx, lora)?;
+        residual + hidden_states
+    }
+
+    /// Decode-only paged layer forward using pre-allocated device positions
+    /// and attention metadata (no LoRA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_paged_graph_decode(
+        &self,
+        hidden_states: &Tensor,
+        positions_dev: &Tensor,
+        gpu_kv_cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: PagedDecodeDeviceMeta,
+        layer_idx: usize,
+        rope: &RotaryEmbedding,
+    ) -> Result<Tensor> {
+        let residual = hidden_states.clone();
+        let hidden_states = self.input_layernorm.forward(hidden_states)?;
+        let hidden_states = self.self_attn.forward_paged_graph_decode(
+            &hidden_states,
+            positions_dev,
+            gpu_kv_cache,
+            device_meta,
+            layer_idx,
+            rope,
+        )?;
+        let hidden_states = (residual + hidden_states)?;
+
+        let residual = hidden_states.clone();
+        let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
+        let hidden_states = self.mlp.forward(&hidden_states)?;
         residual + hidden_states
     }
 

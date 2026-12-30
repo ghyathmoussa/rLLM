@@ -119,7 +119,17 @@ mod ffi {
 ///
 /// `a` is `[slots, rank, in_features]`, `x` is `[m, in_features]`, and
 /// `z` is `[m, rank]`. A token slot of `u32::MAX` writes a zero row.
+///
+/// # Safety
+/// - All pointers must be valid CUDA device pointers.
+/// - `x` must contain `m * in_features` FP16 elements.
+/// - `z` must contain `m * rank` FP16 elements.
+/// - `slots` must contain `m` entries, each either `u32::MAX` or a valid slot index into `a`.
+/// - `a` must contain at least `(max_slot + 1) * rank * in_features` FP16 elements for every
+///   active slot referenced by `slots`.
+/// - `stream` must be a valid CUDA stream (0 for default).
 #[cfg(has_cuda)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn lora_shrink_f16(
     x: *const u16,
     a: *const u16,
@@ -138,7 +148,17 @@ pub unsafe fn lora_shrink_f16(
 ///
 /// `b` is `[slots, out_features, rank]`, `z` is `[m, rank]`, and the output
 /// is `[m, out_features]` containing only the additive LoRA update.
+///
+/// # Safety
+/// - All pointers must be valid CUDA device pointers.
+/// - `z` must contain `m * rank` FP16 elements.
+/// - `out` must contain `m * out_features` FP16 elements.
+/// - `slots` must contain `m` entries, each either `u32::MAX` or a valid slot index into `b`.
+/// - `b` must contain at least `(max_slot + 1) * out_features * rank` FP16 elements for every
+///   active slot referenced by `slots`.
+/// - `stream` must be a valid CUDA stream (0 for default).
 #[cfg(has_cuda)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn lora_expand_f16(
     z: *const u16,
     b: *const u16,
@@ -282,6 +302,15 @@ pub unsafe fn gptq_gemm_f16(
 }
 
 /// Synchronous GPTQ GEMM for testing/debugging.
+///
+/// # Safety
+/// - All pointers must be valid CUDA device pointers.
+/// - `x` must contain `m * in_features` FP16 elements.
+/// - `qweight` must contain `(in_features / 8) * out_features` packed i32 words.
+/// - `qzeros` must contain `num_groups * (out_features / 8)` packed i32 words.
+/// - `scales` must contain `num_groups * out_features` FP16 elements.
+/// - `g_idx` must contain `in_features` entries.
+/// - `out` must contain `m * out_features` FP16 elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn gptq_gemm_f16_sync(
@@ -360,6 +389,14 @@ pub unsafe fn awq_gemm_f16(
 }
 
 /// Synchronous AWQ GEMM for testing/debugging.
+///
+/// # Safety
+/// - All pointers must be valid CUDA device pointers.
+/// - `x` must contain `m * in_features` FP16 elements.
+/// - `qweight` must contain `in_features * (out_features / 8)` packed i32 words.
+/// - `qzeros` must contain `num_groups * (out_features / 8)` packed i32 words.
+/// - `scales` must contain `num_groups * out_features` FP16 elements.
+/// - `out` must contain `m * out_features` FP16 elements.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn awq_gemm_f16_sync(

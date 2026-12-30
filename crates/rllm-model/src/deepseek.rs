@@ -418,13 +418,14 @@ impl MlaAttention {
                 block_tables_flat: metadata.flatten_block_tables(),
                 seq_lens: metadata.seq_lens.iter().map(|&v| v as i32).collect(),
                 query_start_loc: metadata.query_start_loc.iter().map(|&v| v as i32).collect(),
+                preallocated_meta: None,
             };
             let output = query.apply_op3_no_bwd(&key, &value, &op)?;
             let output = output
                 .narrow(D::Minus1, 0, self.value_dim)?
                 .reshape((1, tokens, self.num_heads * self.value_dim))?
                 .to_dtype(hidden.dtype())?;
-            return self.output.forward(&output);
+            self.output.forward(&output)
         }
         #[cfg(not(has_cuda))]
         {

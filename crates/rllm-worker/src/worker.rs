@@ -39,6 +39,10 @@ pub struct Worker {
     kv_cache_generation: u64,
     /// CUDA graph replay/capture manager.
     pub cuda_graphs: crate::model_runner::CudaGraphCapture,
+    /// Conservative opt-in gate for serving-level CUDA decode graph capture
+    /// and replay (disabled by default; enable via `RLLM_CUDA_GRAPHS=1` or
+    /// [`Self::set_cuda_graph_replay_enabled`]).
+    cuda_graph_replay_enabled: bool,
     /// Loaded LoRA adapters, by adapter id. CPU-held; see
     /// `load_lora_adapter`/`unload_lora_adapter`.
     #[cfg(feature = "candle-backend")]
@@ -82,6 +86,7 @@ impl Worker {
             gpu_kv_cache: None,
             kv_cache_generation: 0,
             cuda_graphs: crate::model_runner::CudaGraphCapture::new(),
+            cuda_graph_replay_enabled: cuda_graphs_env_enabled(),
             #[cfg(feature = "candle-backend")]
             lora_adapters: HashMap::new(),
             #[cfg(feature = "candle-backend")]
@@ -310,16 +315,55 @@ impl Worker {
         self.kv_cache_generation
     }
 
+    /// Whether opt-in serving-level CUDA decode graph capture/replay is enabled.
+    pub fn cuda_graph_replay_enabled(&self) -> bool {
+        self.cuda_graph_replay_enabled
+    }
+
+    /// Enable or disable opt-in serving-level CUDA decode graph capture/replay.
+    /// Disabling invalidates any captured graphs so stale handles are released.
+    pub fn set_cuda_graph_replay_enabled(&mut self, enabled: bool) {
+        if self.cuda_graph_replay_enabled && !enabled {
+            self.invalidate_cuda_graphs("cuda_graph_replay_disabled");
+        }
+        self.cuda_graph_replay_enabled = enabled;
+    }
+
+    /// Check whether the worker's model architecture, quantization, and dtype
+    /// are supported for capture-safe CUDA decode graphs.
+    pub fn check_cuda_graph_model_support(
+        &self,
+    ) -> std::result::Result<(), crate::model_runner::CudaGraphFallbackReason> {
+        use crate::model_runner::CudaGraphFallbackReason;
+        let arch_supported = matches!(
+            self.model_config.architecture.as_str(),
+            "LlamaForCausalLM"
+                | "MistralForCausalLM"
+                | "DeepseekForCausalLM"
+                | "Qwen2ForCausalLM"
+                | "Qwen3ForCausalLM"
+        );
+        if !arch_supported {
+            return Err(CudaGraphFallbackReason::UnsupportedArchitecture);
+        }
+        if self.model_config.quantization.is_some() || self.quantized_layer_count() > 0 {
+            return Err(CudaGraphFallbackReason::UnsupportedQuantization);
+        }
+        let dtype_supported = matches!(
+            self.model_config.dtype,
+            rllm_core::dtype::DType::F16
+                | rllm_core::dtype::DType::BF16
+                | rllm_core::dtype::DType::F32
+        );
+        if !dtype_supported {
+            return Err(CudaGraphFallbackReason::UnsupportedDtype);
+        }
+        Ok(())
+    }
+
     /// Conservatively check whether `batch` could be eligible for CUDA decode
-    /// graph replay given current worker state (active LoRA assignments,
-    /// preemption in the last `build_tensors` step, and KV cache generation).
-    ///
-    /// Serving-level CUDA graph replay is not wired yet, so this method never
-    /// returns `Ok(())`: if all pre-checks pass, it returns
-    /// [`crate::model_runner::CudaGraphFallbackReason::ExecutorReplayNotWired`].
-    ///
-    /// Deferred boundary: prefix-cached decode transitions and stream/buffer
-    /// stability checks are not derived here and remain deferred to Slice 2/3.
+    /// graph replay given current worker batch/lifecycle state (active LoRA,
+    /// preemption, prefix-cache transitions, and KV cache generation).
     pub fn check_cuda_graph_decode_eligibility(
         &self,
         batch: &crate::batch::InputBatch,
@@ -327,10 +371,47 @@ impl Worker {
         let ctx = crate::model_runner::CudaGraphDecodeContext {
             has_active_lora: self.batch_has_active_lora(batch),
             has_preemption: self.model_runner.last_step_had_preemption(),
+            has_prefix_cache_transition: self.model_runner.last_step_had_prefix_cache_transition(),
             kv_cache_generation: Some(self.kv_cache_generation),
         };
         self.cuda_graphs.check_decode_batch_eligibility_with_context(batch, ctx)?;
-        Err(crate::model_runner::CudaGraphFallbackReason::ExecutorReplayNotWired)
+        if !self.cuda_graph_replay_enabled {
+            return Err(crate::model_runner::CudaGraphFallbackReason::Disabled);
+        }
+        Ok(())
+    }
+
+    /// Full serving eligibility check for opt-in CUDA decode graph replay:
+    /// requires explicit opt-in, CUDA build, loaded model, paged attention
+    /// with allocated GPU KV cache, supported architecture/dtype/unquantized
+    /// weights, non-default capture-capable CUDA stream, and eligible batch.
+    pub fn check_cuda_graph_serving_eligibility(
+        &self,
+        batch: &crate::batch::InputBatch,
+    ) -> std::result::Result<(), crate::model_runner::CudaGraphFallbackReason> {
+        use crate::model_runner::CudaGraphFallbackReason;
+        if !self.cuda_graph_replay_enabled {
+            return Err(CudaGraphFallbackReason::Disabled);
+        }
+        if !cfg!(all(has_cuda, feature = "candle-backend")) {
+            return Err(CudaGraphFallbackReason::CudaFeatureDisabled);
+        }
+        if !self.has_loaded_model() {
+            return Err(CudaGraphFallbackReason::ModelNotLoaded);
+        }
+        if !self.uses_paged_attention() || self.gpu_kv_cache.is_none() {
+            return Err(CudaGraphFallbackReason::PagedAttentionDisabled);
+        }
+        self.check_cuda_graph_model_support()?;
+        #[cfg(feature = "candle-backend")]
+        if !self
+            .candle_model
+            .as_ref()
+            .is_some_and(CandleModelRunner::is_capture_capable_cuda_stream)
+        {
+            return Err(CudaGraphFallbackReason::UnsupportedStream);
+        }
+        self.check_cuda_graph_decode_eligibility(batch)
     }
 
     fn invalidate_cuda_graphs(&mut self, reason: &'static str) {
@@ -846,21 +927,248 @@ impl Worker {
         crate::calibration::calibrate_kv_cache(self)
     }
 
-    /// Warm up worker kernels.
+    /// Warm up worker kernels and, when explicitly opted in via
+    /// `cuda_graph_replay_enabled` (`RLLM_CUDA_GRAPHS=1`), capture fixed-shape
+    /// CUDA decode graphs on the model's non-default CUDA stream using
+    /// pre-allocated, address-stable device buffers.
     ///
-    /// Paged attention (`forward_paged_batch` / `PagedAttentionOp`) and the
-    /// isolated `cudarc` capture/replay primitive (`CudaGraphInstance`) exist,
-    /// but serving-level CUDA graph warmup capture and replay remain disabled
-    /// until non-default stream initialization and address-stable device
-    /// buffers are wired (see `docs/plans/v1.7.0/PLAN.md`).
+    /// Any ineligible configuration or capture error fails closed cleanly,
+    /// leaving the affected graph slot uncaptured so execution uses eager
+    /// paged forward.
     pub fn warm_up(&mut self) -> Result<()> {
-        // Serving-level CUDA graph capture/replay is disabled; decode runs on
-        // the eager paged forward path.
-        tracing::info!(
-            worker_id = self.id,
-            "Warmup completed (serving CUDA graph capture disabled)"
-        );
-        Ok(())
+        if !self.cuda_graph_replay_enabled || !self.cuda_graphs.is_enabled() {
+            tracing::info!(
+                worker_id = self.id,
+                "Warmup completed (serving CUDA graph capture disabled)"
+            );
+            return Ok(());
+        }
+
+        if let Err(reason) = self.check_cuda_graph_model_support() {
+            tracing::info!(
+                worker_id = self.id,
+                reason = %reason,
+                "Skipping CUDA decode graph capture; using eager paged decode"
+            );
+            return Ok(());
+        }
+
+        #[cfg(all(has_cuda, feature = "candle-backend"))]
+        {
+            if !self.uses_paged_attention() || self.gpu_kv_cache.is_none() {
+                tracing::info!(
+                    worker_id = self.id,
+                    reason = %crate::model_runner::CudaGraphFallbackReason::PagedAttentionDisabled,
+                    "Skipping CUDA decode graph capture"
+                );
+                return Ok(());
+            }
+            let Some(model) = self.candle_model.as_ref() else {
+                tracing::info!(
+                    worker_id = self.id,
+                    reason = %crate::model_runner::CudaGraphFallbackReason::ModelNotLoaded,
+                    "Skipping CUDA decode graph capture"
+                );
+                return Ok(());
+            };
+            if !model.is_capture_capable_cuda_stream() {
+                tracing::warn!(
+                    worker_id = self.id,
+                    reason = %crate::model_runner::CudaGraphFallbackReason::UnsupportedStream,
+                    "Skipping CUDA decode graph capture on legacy default stream"
+                );
+                return Ok(());
+            }
+
+            let Some(gpu_cache) = self.gpu_kv_cache.as_ref() else {
+                return Ok(());
+            };
+            let device = model.device().clone();
+            let vocab_size = self.model_config.vocab_size;
+            let max_blocks_per_seq =
+                self.model_config.max_model_len.div_ceil(self.block_size.max(1)).max(1);
+            let logits_dtype = match self.model_config.dtype {
+                rllm_core::dtype::DType::F16 => candle_core::DType::F16,
+                rllm_core::dtype::DType::BF16 => candle_core::DType::BF16,
+                rllm_core::dtype::DType::F32 => candle_core::DType::F32,
+                _ => {
+                    tracing::info!(
+                        worker_id = self.id,
+                        reason = %crate::model_runner::CudaGraphFallbackReason::UnsupportedDtype,
+                        "Skipping CUDA decode graph capture"
+                    );
+                    return Ok(());
+                }
+            };
+            let kv_gen = self.kv_cache_generation;
+            let batch_sizes: Vec<usize> =
+                self.cuda_graphs.graphs().iter().map(|g| g.batch_size).collect();
+
+            for bs in batch_sizes {
+                let bufs = match crate::model_runner::CudaGraphDecodeBuffers::new(
+                    bs,
+                    max_blocks_per_seq,
+                    vocab_size,
+                    logits_dtype,
+                    &device,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        tracing::warn!(
+                            worker_id = self.id,
+                            batch_size = bs,
+                            error = %err,
+                            "Failed to allocate stable CUDA graph buffers; shape will fall back to eager"
+                        );
+                        continue;
+                    }
+                };
+
+                // Eager warmup pass on the same non-default stream before
+                // capture so cuBLAS workspace and PTX modules are initialized
+                // outside `cuStreamBeginCapture`.
+                let device_meta = bufs.device_meta();
+                let warmup_res = model
+                    .forward_paged_graph_decode(
+                        &bufs.input_ids,
+                        &bufs.positions,
+                        gpu_cache,
+                        device_meta,
+                    )
+                    .and_then(|logits| bufs.copy_logits_from_on_stream(&logits))
+                    .and_then(|()| bufs.synchronize());
+                if let Err(err) = warmup_res {
+                    tracing::warn!(
+                        worker_id = self.id,
+                        batch_size = bs,
+                        error = %err,
+                        "CUDA graph pre-capture warmup failed; shape will fall back to eager"
+                    );
+                    continue;
+                }
+
+                let Some(slot) = self.cuda_graphs.get_slot_mut(bs) else {
+                    continue;
+                };
+                let capture_res = slot.capture_on_candle_device(&device, || {
+                    let logits = model.forward_paged_graph_decode(
+                        &bufs.input_ids,
+                        &bufs.positions,
+                        gpu_cache,
+                        device_meta,
+                    )?;
+                    bufs.copy_logits_from_on_stream(&logits)?;
+                    // Drop intermediate logits tensor before `end_capture` so
+                    // stream-ordered allocations pair cleanly inside the graph.
+                    drop(logits);
+                    Ok(())
+                });
+                match capture_res {
+                    Ok(()) => {
+                        slot.captured_kv_generation = Some(kv_gen);
+                        slot.captured_max_blocks_per_seq = Some(max_blocks_per_seq);
+                        slot.decode_buffers = Some(bufs);
+                    }
+                    Err(err) => {
+                        slot.clear();
+                        tracing::warn!(
+                            worker_id = self.id,
+                            batch_size = bs,
+                            error = %err,
+                            "CUDA decode graph capture failed; shape will fall back to eager"
+                        );
+                    }
+                }
+            }
+
+            tracing::info!(
+                worker_id = self.id,
+                captured = self.cuda_graphs.num_captured(),
+                configured = self.cuda_graphs.graphs().len(),
+                kv_cache_generation = kv_gen,
+                "CUDA decode graph warmup finished"
+            );
+            Ok(())
+        }
+        #[cfg(not(all(has_cuda, feature = "candle-backend")))]
+        {
+            tracing::info!(
+                worker_id = self.id,
+                reason = %crate::model_runner::CudaGraphFallbackReason::CudaFeatureDisabled,
+                "Warmup completed without CUDA graph capture"
+            );
+            Ok(())
+        }
+    }
+
+    /// Attempt exact-shape CUDA decode graph replay for `batch`.
+    ///
+    /// Returns `Ok(logits)` on a verified replay, or `Err(reason)` when the
+    /// caller must fall back to eager paged forward. Any buffer update or
+    /// `cuGraphLaunch` failure invalidates the slot and fails closed to eager
+    /// so no stale logits are ever returned.
+    #[cfg(feature = "candle-backend")]
+    pub fn try_replay_cuda_graph_decode(
+        &mut self,
+        batch: &crate::batch::InputBatch,
+    ) -> std::result::Result<candle_core::Tensor, crate::model_runner::CudaGraphFallbackReason>
+    {
+        self.check_cuda_graph_serving_eligibility(batch)?;
+
+        #[cfg(has_cuda)]
+        {
+            use crate::model_runner::CudaGraphFallbackReason;
+            let bs = batch.num_seqs;
+            let Some(slot) = self.cuda_graphs.get_slot_mut(bs) else {
+                return Err(CudaGraphFallbackReason::ShapeNotCaptured { batch_size: bs });
+            };
+            if !slot.is_ready() {
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            }
+            let Some(buffers) = slot.decode_buffers.as_mut() else {
+                slot.clear();
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            };
+            if let Err(err) = buffers.update_from_batch(batch) {
+                tracing::warn!(
+                    worker_id = self.id,
+                    batch_size = bs,
+                    error = %err,
+                    "CUDA graph input buffer update failed; invalidating slot and falling back to eager"
+                );
+                slot.clear();
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            }
+            if let Err(err) = slot.replay() {
+                tracing::warn!(
+                    worker_id = self.id,
+                    batch_size = bs,
+                    error = %err,
+                    "CUDA graph replay failed; invalidating slot and falling back to eager"
+                );
+                slot.clear();
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            }
+            let Some(buffers) = slot.decode_buffers.as_ref() else {
+                slot.clear();
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            };
+            if let Err(err) = buffers.synchronize() {
+                tracing::warn!(
+                    worker_id = self.id,
+                    batch_size = bs,
+                    error = %err,
+                    "CUDA graph stream sync failed; invalidating slot and falling back to eager"
+                );
+                slot.clear();
+                return Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: bs });
+            }
+            Ok(buffers.logits.clone())
+        }
+        #[cfg(not(has_cuda))]
+        {
+            Err(crate::model_runner::CudaGraphFallbackReason::CudaFeatureDisabled)
+        }
     }
 
     /// Execute a dummy decode step for CUDA graph capture.
@@ -1053,6 +1361,14 @@ impl Worker {
         let logits = model.forward_paged(input_ids, positions, gpu_cache, attn_meta, lora)?;
         Ok(logits)
     }
+}
+
+/// Opt-in environment gate for serving-level CUDA decode graphs.
+/// Disabled by default; enabled only when `RLLM_CUDA_GRAPHS` is `1`, `true`, or `on`.
+pub fn cuda_graphs_env_enabled() -> bool {
+    std::env::var("RLLM_CUDA_GRAPHS").is_ok_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+    })
 }
 
 #[cfg(all(test, feature = "candle-backend"))]
@@ -1432,5 +1748,308 @@ mod cuda_graph_lifecycle_tests {
             worker.check_cuda_graph_decode_eligibility(&batch),
             Err(crate::model_runner::CudaGraphFallbackReason::PreemptionInStep)
         );
+    }
+
+    #[test]
+    fn worker_serving_eligibility_opt_in_arch_quant_and_dtype_gates() {
+        use crate::model_runner::CudaGraphFallbackReason;
+
+        let mut worker = Worker::new(0, test_config(), Device::cpu(), 16);
+        let batch = decode_batch_for(vec![RequestId::new()]);
+
+        // Serving replay is opt-in (disabled by default unless env var is set).
+        worker.set_cuda_graph_replay_enabled(false);
+        assert!(!worker.cuda_graph_replay_enabled());
+        assert_eq!(
+            worker.check_cuda_graph_serving_eligibility(&batch),
+            Err(CudaGraphFallbackReason::Disabled)
+        );
+
+        // Supported dense architectures + F16/BF16/F32 pass model support check.
+        for arch in [
+            "LlamaForCausalLM",
+            "MistralForCausalLM",
+            "DeepseekForCausalLM",
+            "Qwen2ForCausalLM",
+            "Qwen3ForCausalLM",
+        ] {
+            let mut cfg = test_config();
+            cfg.architecture = arch.into();
+            cfg.dtype = rllm_core::dtype::DType::F16;
+            let w = Worker::new(0, cfg, Device::cpu(), 16);
+            assert!(w.check_cuda_graph_model_support().is_ok(), "{arch} should be supported");
+        }
+
+        // Unsupported architectures (DeepSeek MLA, Qwen MoE) fail closed.
+        for arch in ["DeepseekV3ForCausalLM", "Qwen2MoeForCausalLM", "Qwen3MoeForCausalLM"] {
+            let mut cfg = test_config();
+            cfg.architecture = arch.into();
+            let w = Worker::new(0, cfg, Device::cpu(), 16);
+            assert_eq!(
+                w.check_cuda_graph_model_support(),
+                Err(CudaGraphFallbackReason::UnsupportedArchitecture)
+            );
+        }
+
+        // Quantized models fail closed.
+        let mut qcfg = test_config();
+        qcfg.quantization = Some(rllm_core::config::QuantizationConfig {
+            kind: rllm_core::config::QuantizationKind::AWQ,
+            bits: Some(4),
+            group_size: Some(128),
+        });
+        let qw = Worker::new(0, qcfg, Device::cpu(), 16);
+        assert_eq!(
+            qw.check_cuda_graph_model_support(),
+            Err(CudaGraphFallbackReason::UnsupportedQuantization)
+        );
+
+        // Unsupported model dtype fails closed.
+        let mut dcfg = test_config();
+        dcfg.dtype = rllm_core::dtype::DType::INT8;
+        let dw = Worker::new(0, dcfg, Device::cpu(), 16);
+        assert_eq!(
+            dw.check_cuda_graph_model_support(),
+            Err(CudaGraphFallbackReason::UnsupportedDtype)
+        );
+
+        // Disabling replay after enabling invalidates any captured graphs.
+        worker.set_cuda_graph_replay_enabled(true);
+        assert!(worker.cuda_graph_replay_enabled());
+        #[cfg(not(all(has_cuda, feature = "candle-backend")))]
+        assert_eq!(
+            worker.check_cuda_graph_serving_eligibility(&batch),
+            Err(CudaGraphFallbackReason::CudaFeatureDisabled)
+        );
+        let before = worker.cuda_graphs.invalidation_count();
+        worker.set_cuda_graph_replay_enabled(false);
+        assert_eq!(worker.cuda_graphs.invalidation_count(), before + 1);
+    }
+
+    #[test]
+    fn worker_prefix_cache_transition_triggers_conservative_fallback() {
+        use crate::model_runner::CudaGraphFallbackReason;
+
+        let mut worker = Worker::new(0, test_config(), Device::cpu(), 16);
+        worker.initialize_kv_cache(&test_kv_config(8)).unwrap();
+        let rid = RequestId::new();
+        worker.model_runner_mut().add_request(rid, vec![1, 2, 3]);
+
+        // Mark request as prefix-cache hit.
+        let mut cached_out = rllm_scheduler::SchedulerOutput::empty();
+        cached_out.scheduled_cached.push(rid);
+        worker.model_runner_mut().build_tensors(&cached_out).unwrap();
+
+        // First decode step after prefix-cache hit falls back with PrefixCacheTransition.
+        let decode_out = rllm_scheduler::SchedulerOutput {
+            scheduled_new: vec![],
+            scheduled_cached: vec![],
+            num_cached_tokens: HashMap::new(),
+            scheduled_running: vec![rid],
+            continuing_prefill: vec![],
+            num_scheduled_tokens: HashMap::from([(rid, 1)]),
+            block_tables: HashMap::from([(rid, vec![rllm_core::ids::BlockId(0)])]),
+            token_budget_used: 1,
+            preempted: vec![],
+            finished: vec![],
+            stats: rllm_scheduler::SchedulerStats::default(),
+        };
+        let batch = worker.model_runner_mut().build_tensors(&decode_out).unwrap();
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch),
+            Err(CudaGraphFallbackReason::PrefixCacheTransition)
+        );
+
+        // Next steady-state decode step clears the transition flag.
+        let batch2 = worker.model_runner_mut().build_tensors(&decode_out).unwrap();
+        assert_eq!(
+            worker.check_cuda_graph_decode_eligibility(&batch2),
+            Err(CudaGraphFallbackReason::GraphNotCaptured { batch_size: 1 })
+        );
+    }
+
+    #[cfg(all(has_cuda, feature = "candle-backend"))]
+    #[test]
+    #[ignore = "requires NVIDIA GPU and local dense Llama/Qwen checkpoint in RLLM17_MODEL_DIR"]
+    fn cuda_graph_decode_matches_eager_paged_logits_and_lifecycle() -> anyhow::Result<()> {
+        let model_dir = std::env::var("RLLM17_MODEL_DIR")
+            .expect("set RLLM17_MODEL_DIR to a local dense Llama/Qwen checkpoint directory");
+        let config_path = std::path::Path::new(&model_dir).join("config.json");
+        let mut cfg = rllm_model::hf_config::parse_hf_config(&config_path)?;
+        cfg.model_id = model_dir;
+
+        let mut eager_worker = Worker::new(0, cfg.clone(), Device::cuda(0), 16);
+        eager_worker.set_cuda_graph_replay_enabled(false);
+        eager_worker.load_model_weights()?;
+
+        let mut graph_worker = Worker::new(1, cfg, Device::cuda(0), 16);
+        graph_worker.cuda_graphs =
+            crate::model_runner::CudaGraphCapture::with_batch_sizes(vec![1, 2]);
+        graph_worker.set_cuda_graph_replay_enabled(true);
+        graph_worker.load_model_weights()?;
+        assert!(
+            graph_worker
+                .candle_model()
+                .is_some_and(CandleModelRunner::is_capture_capable_cuda_stream),
+            "CUDA model must initialize on a non-default capture-capable stream"
+        );
+
+        let model_cfg = graph_worker.model_config().clone();
+        let kv_cfg = KVCacheConfig {
+            num_blocks: 64,
+            spec: KVCacheSpec {
+                block_size: 16,
+                num_layers: model_cfg.num_layers,
+                num_kv_heads: model_cfg.num_kv_heads,
+                head_dim: model_cfg.head_dim,
+                dtype: rllm_core::dtype::DType::F16,
+                sliding_window: None,
+            },
+        };
+        eager_worker.initialize_kv_cache(&kv_cfg)?;
+        graph_worker.initialize_kv_cache(&kv_cfg)?;
+        graph_worker.warm_up()?;
+        assert_eq!(graph_worker.cuda_graphs.num_captured(), 2);
+
+        // Prefill two sequences eagerly on both workers so KV state matches.
+        let r1 = RequestId::new();
+        let r2 = RequestId::new();
+        for w in [&mut eager_worker, &mut graph_worker] {
+            w.model_runner_mut().add_request(r1, vec![1, 2, 3, 4]);
+            w.model_runner_mut().add_request(r2, vec![5, 6, 7]);
+        }
+        let prefill_out = rllm_scheduler::SchedulerOutput {
+            scheduled_new: vec![r1, r2],
+            scheduled_cached: vec![],
+            num_cached_tokens: HashMap::new(),
+            scheduled_running: vec![],
+            continuing_prefill: vec![],
+            num_scheduled_tokens: HashMap::from([(r1, 4), (r2, 3)]),
+            block_tables: HashMap::from([
+                (r1, vec![rllm_core::ids::BlockId(0)]),
+                (r2, vec![rllm_core::ids::BlockId(1)]),
+            ]),
+            token_budget_used: 7,
+            preempted: vec![],
+            finished: vec![],
+            stats: rllm_scheduler::SchedulerStats::default(),
+        };
+        for w in [&mut eager_worker, &mut graph_worker] {
+            let b = w.model_runner_mut().build_tensors(&prefill_out)?;
+            let meta = w.model_runner().build_attention_metadata(&b);
+            let dev = w.worker_model_device().unwrap().clone();
+            let ids = candle_core::Tensor::new(&b.token_ids[..], &dev)?
+                .to_dtype(candle_core::DType::U32)?
+                .reshape((1, b.token_ids.len()))?;
+            let pos: Vec<usize> = b.positions.iter().map(|&p| p as usize).collect();
+            let _ = w.forward_paged_batch(&ids, &pos, &meta, None)?;
+            w.model_runner_mut().advance_computed(&r1, 4)?;
+            w.model_runner_mut().advance_computed(&r2, 3)?;
+            w.model_runner_mut().store_generated_token(&r1, 8)?;
+            w.model_runner_mut().store_generated_token(&r2, 9)?;
+        }
+
+        // Fixed-shape decode (batch size 2), then completion shrinking to batch size 1.
+        let steps = [(vec![r1, r2], vec![]), (vec![r1], vec![r2])];
+        let tol = if model_cfg.dtype == rllm_core::dtype::DType::F32 { 1e-4 } else { 2e-2 };
+        for (running, finished) in steps {
+            let mut num_sched = HashMap::new();
+            let mut bts = HashMap::new();
+            for (idx, &rid) in running.iter().enumerate() {
+                num_sched.insert(rid, 1);
+                bts.insert(rid, vec![rllm_core::ids::BlockId(idx as u32)]);
+            }
+            let out = rllm_scheduler::SchedulerOutput {
+                scheduled_new: vec![],
+                scheduled_cached: vec![],
+                num_cached_tokens: HashMap::new(),
+                scheduled_running: running.clone(),
+                continuing_prefill: vec![],
+                num_scheduled_tokens: num_sched,
+                block_tables: bts,
+                token_budget_used: running.len(),
+                preempted: vec![],
+                finished,
+                stats: rllm_scheduler::SchedulerStats::default(),
+            };
+
+            let eb = eager_worker.model_runner_mut().build_tensors(&out)?;
+            let emeta = eager_worker.model_runner().build_attention_metadata(&eb);
+            let edev = eager_worker.worker_model_device().unwrap().clone();
+            let eids = candle_core::Tensor::new(&eb.token_ids[..], &edev)?
+                .to_dtype(candle_core::DType::U32)?
+                .reshape((1, eb.token_ids.len()))?;
+            let epos: Vec<usize> = eb.positions.iter().map(|&p| p as usize).collect();
+            let eager_logits = eager_worker
+                .forward_paged_batch(&eids, &epos, &emeta, None)?
+                .to_device(&candle_core::Device::Cpu)?
+                .to_dtype(candle_core::DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let gb = graph_worker.model_runner_mut().build_tensors(&out)?;
+            let graph_logits = graph_worker
+                .try_replay_cuda_graph_decode(&gb)
+                .map_err(|r| anyhow::anyhow!("expected graph replay, got fallback: {r}"))?
+                .to_device(&candle_core::Device::Cpu)?
+                .to_dtype(candle_core::DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            assert_eq!(eager_logits.len(), graph_logits.len());
+            let vocab = model_cfg.vocab_size;
+            for (seq, (erow, grow)) in
+                eager_logits.chunks(vocab).zip(graph_logits.chunks(vocab)).enumerate()
+            {
+                let max_err =
+                    erow.iter().zip(grow).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_err < tol, "seq {seq} max logit error {max_err} >= {tol}");
+                let e_tok = erow
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                let g_tok = grow
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                assert_eq!(e_tok, g_tok, "seq {seq} argmax token mismatch");
+                eager_worker.model_runner_mut().store_generated_token(&running[seq], e_tok)?;
+                eager_worker.model_runner_mut().advance_computed(&running[seq], 1)?;
+                graph_worker.model_runner_mut().store_generated_token(&running[seq], g_tok)?;
+                graph_worker.model_runner_mut().advance_computed(&running[seq], 1)?;
+            }
+        }
+
+        // Preemption in a decode step must fall back to eager instead of replaying a graph.
+        let r3 = RequestId::new();
+        graph_worker.model_runner_mut().add_request(r3, vec![1, 2]);
+        let preempt_out = rllm_scheduler::SchedulerOutput {
+            scheduled_new: vec![],
+            scheduled_cached: vec![],
+            num_cached_tokens: HashMap::new(),
+            scheduled_running: vec![r1],
+            continuing_prefill: vec![],
+            num_scheduled_tokens: HashMap::from([(r1, 1)]),
+            block_tables: HashMap::from([(r1, vec![rllm_core::ids::BlockId(0)])]),
+            token_budget_used: 1,
+            preempted: vec![r3],
+            finished: vec![],
+            stats: rllm_scheduler::SchedulerStats::default(),
+        };
+        let preempt_batch = graph_worker.model_runner_mut().build_tensors(&preempt_out)?;
+        assert_eq!(
+            graph_worker.try_replay_cuda_graph_decode(&preempt_batch).err(),
+            Some(crate::model_runner::CudaGraphFallbackReason::PreemptionInStep)
+        );
+        assert_eq!(graph_worker.cuda_graphs.num_captured(), 2);
+
+        // Lifecycle invalidation on sleep drops all captured graph handles.
+        graph_worker.sleep(1)?;
+        assert_eq!(graph_worker.cuda_graphs.num_captured(), 0);
+        Ok(())
     }
 }

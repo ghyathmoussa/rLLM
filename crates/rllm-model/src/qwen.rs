@@ -430,6 +430,16 @@ impl Model for QwenForCausalLM {
     ) -> Result<Tensor> {
         self.model.forward_paged(input_ids, positions, cache, metadata, lora)
     }
+
+    fn forward_paged_graph_decode(
+        &self,
+        input_ids: &Tensor,
+        positions_dev: &Tensor,
+        cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<Tensor> {
+        self.model.forward_paged_graph_decode(input_ids, positions_dev, cache, device_meta)
+    }
 }
 
 impl CausalLM for QwenForCausalLM {
@@ -682,6 +692,32 @@ impl QwenDecoderLayer {
         )?;
         (hidden + feed_forward).map_err(Into::into)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged_graph_decode(
+        &self,
+        hidden: &Tensor,
+        positions_dev: &Tensor,
+        cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+        layer: usize,
+        rope: &RotaryEmbedding,
+    ) -> Result<Tensor> {
+        let FeedForward::Dense(mlp) = &self.feed_forward else {
+            anyhow::bail!("CUDA graph decode is unsupported for Qwen MoE layers");
+        };
+        let attention = self.attention.forward_paged_graph_decode(
+            &self.input_norm.forward(hidden)?,
+            positions_dev,
+            cache,
+            device_meta,
+            layer,
+            rope,
+        )?;
+        let hidden = (hidden + attention)?;
+        let feed_forward = mlp.forward(&self.post_attention_norm.forward(&hidden)?)?;
+        (hidden + feed_forward).map_err(Into::into)
+    }
 }
 
 struct QwenModel {
@@ -915,6 +951,29 @@ impl QwenModel {
             hidden = decoder
                 .forward_paged(&hidden, positions, cache, metadata, layer, &self.rope, lora)
                 .with_context(|| format!("Qwen layer {layer}"))?;
+        }
+        self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
+    }
+
+    fn forward_paged_graph_decode(
+        &self,
+        input_ids: &Tensor,
+        positions_dev: &Tensor,
+        cache: &rllm_kernels::cache_ops::GpuKVCache,
+        device_meta: crate::layers::PagedDecodeDeviceMeta,
+    ) -> Result<Tensor> {
+        let mut hidden = embedding_lookup(self.embed_tokens.weight()?, input_ids)?;
+        for (layer, decoder) in self.layers.iter().enumerate() {
+            hidden = decoder
+                .forward_paged_graph_decode(
+                    &hidden,
+                    positions_dev,
+                    cache,
+                    device_meta,
+                    layer,
+                    &self.rope,
+                )
+                .with_context(|| format!("Qwen graph decode layer {layer}"))?;
         }
         self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
     }
@@ -1170,11 +1229,11 @@ fn has_linear(weights: &WeightMap, prefix: &str) -> bool {
 }
 
 fn embedding_lookup(weight: &Tensor, ids: &Tensor) -> Result<Tensor> {
-    let values = ids.flatten_all()?.to_vec1::<u32>()?;
-    let batch = ids.dim(0)?;
-    let tokens = ids.dim(1)?;
+    let (batch, tokens) = ids.dims2()?;
     let hidden = weight.dim(D::Minus1)?;
-    let indices = Tensor::from_vec(values, batch * tokens, ids.device())?;
+    let indices = ids.reshape((batch * tokens,))?;
+    let indices =
+        if indices.dtype() == DType::U32 { indices } else { indices.to_dtype(DType::U32)? };
     weight.index_select(&indices, 0)?.reshape((batch, tokens, hidden)).map_err(Into::into)
 }
 

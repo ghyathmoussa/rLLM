@@ -111,6 +111,12 @@ pub unsafe fn fused_rmsnorm_f16(
 }
 
 /// Synchronous fused RMSNorm for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers.
+/// - `weight` must have `hidden_size` elements.
+/// - `input` and `output` must have `n_elements` elements.
+/// - `n_elements` must be a multiple of `hidden_size`.
 #[cfg(has_cuda)]
 pub unsafe fn fused_rmsnorm_f16_sync(
     output: *mut u16,
@@ -145,6 +151,9 @@ pub unsafe fn fused_silu_mul_f16(
 }
 
 /// Synchronous fused SiLU-Mul for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers with `n_elements` elements.
 #[cfg(has_cuda)]
 pub unsafe fn fused_silu_mul_f16_sync(
     output: *mut u16,
@@ -199,6 +208,13 @@ pub unsafe fn fused_rope_f16(
 }
 
 /// Synchronous fused RoPE for testing.
+///
+/// # Safety
+/// - All pointers must be valid device pointers.
+/// - `query` and `out_q` must have `num_tokens * num_q_heads * head_dim` elements.
+/// - `key` and `out_k` must have `num_tokens * num_kv_heads * head_dim` elements.
+/// - `positions` must have `num_tokens` elements.
+/// - `head_dim` must be even.
 #[cfg(has_cuda)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn fused_rope_f16_sync(
