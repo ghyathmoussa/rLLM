@@ -26,6 +26,7 @@ enum EngineCommand {
 /// Requests are submitted via async methods and outputs are consumed
 /// through a `Stream<Item = Vec<RequestOutput>>`.
 pub struct AsyncLLMEngine {
+    max_model_len: usize,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     /// Watch channel for output batches: each step produces a Vec<RequestOutput>.
     output_rx: watch::Receiver<Vec<RequestOutput>>,
@@ -40,15 +41,22 @@ impl AsyncLLMEngine {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = watch::channel(vec![]);
 
+        let max_model_len = core.max_model_len();
         let core = Arc::new(Mutex::new(core));
 
         tokio::spawn(engine_loop(core.clone(), cmd_rx, output_tx));
 
-        Self { cmd_tx, output_rx, core }
+        Self { cmd_tx, output_rx, core, max_model_len }
+    }
+
+    /// Check the tokenized prompt before enqueueing any part of a batch.
+    pub fn validate_prompt_len(&self, tokens: usize) -> anyhow::Result<()> {
+        crate::engine_core::validate_prompt_len(tokens, self.max_model_len)
     }
 
     /// Add a new inference request.
     pub fn add_request(&self, request: InferenceRequest) -> anyhow::Result<()> {
+        self.validate_prompt_len(request.token_ids.as_ref().map_or(0, Vec::len))?;
         self.cmd_tx
             .send(EngineCommand::AddRequest { request: Box::new(request) })
             .map_err(|_| anyhow::anyhow!("Engine task shut down"))?;
@@ -60,6 +68,7 @@ impl AsyncLLMEngine {
         &self,
         request: InferenceRequest,
     ) -> anyhow::Result<mpsc::UnboundedReceiver<RequestOutput>> {
+        self.validate_prompt_len(request.token_ids.as_ref().map_or(0, Vec::len))?;
         let (sender, receiver) = mpsc::unbounded_channel();
         self.cmd_tx
             .send(EngineCommand::AddRequestStream { request: Box::new(request), sender })

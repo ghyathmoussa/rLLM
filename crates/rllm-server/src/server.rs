@@ -1128,6 +1128,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_chat_is_rejected_before_streaming() {
+        let (state, executor) = test_state_with_scripts(vec![], None);
+        let mut router = build_router(state);
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            for stream in [false, true] {
+                let resp = post_json(
+                    &mut router,
+                    endpoint,
+                    serde_json::json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hello ".repeat(257)}],
+                        "max_tokens": 5,
+                        "stream": stream
+                    }),
+                )
+                .await;
+                assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert!(body["error"]["message"].as_str().unwrap().contains("256-token"));
+            }
+        }
+        assert!(executor.lock().unwrap().submissions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompts_must_leave_room_for_generation() {
+        let (state, executor) = test_state_with_scripts(vec![vec![3]], None);
+        let mut router = build_router(state);
+        for stream in [false, true] {
+            for len in [256, 257] {
+                let resp = post_json(
+                    &mut router,
+                    "/v1/completions",
+                    serde_json::json!({
+                        "model": "test-model",
+                        "prompt": ["hello", "world ".repeat(len)],
+                        "stream": stream
+                    }),
+                )
+                .await;
+                assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+            }
+        }
+        assert!(executor.lock().unwrap().submissions.is_empty());
+        let resp = post_json(
+            &mut router,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "test-model",
+                "prompt": "hello ".repeat(255),
+                "max_tokens": 5
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.usage.total_tokens, 256);
+        assert_eq!(body.choices[0].finish_reason.as_deref(), Some("length"));
+    }
+
+    #[tokio::test]
     async fn chat_completions_multi_choice_ordering_finish_usage_and_seeds() {
         // Choice 0: "alpha" + EOS (2 tokens, stop)
         // Choice 1: "beta gamma more" (3 tokens, length at max_tokens=3)
@@ -2474,6 +2541,14 @@ async fn chat_completions_handler(
             );
         }
     };
+    if let Err(error) = runtime.engine.validate_prompt_len(token_ids.len()) {
+        return typed_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            &error.to_string(),
+            "invalid_request_error",
+            started,
+        );
+    }
     let mut sampling_params = request_sampling_params;
     runtime.apply_default_speculative_decoding(&mut sampling_params);
     let response_tools =
@@ -2969,18 +3044,28 @@ async fn completions_handler(
     };
 
     let request_timeout = Duration::from_secs(state.request_timeout_secs);
+    let tokenized = match tokenize_completion_prompts(&runtime, prompts).await {
+        Ok(tokenized) => tokenized,
+        Err(e) => {
+            return typed_error_response(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to tokenize completion prompt: {e}"),
+                "internal_error",
+                started,
+            );
+        }
+    };
+    for (_, ids) in &tokenized {
+        if let Err(error) = runtime.engine.validate_prompt_len(ids.len()) {
+            return typed_error_response(
+                axum::http::StatusCode::BAD_REQUEST,
+                &error.to_string(),
+                "invalid_request_error",
+                started,
+            );
+        }
+    }
     if is_stream {
-        let tokenized = match tokenize_completion_prompts(&runtime, prompts).await {
-            Ok(tokenized) => tokenized,
-            Err(e) => {
-                return typed_error_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("failed to tokenize completion prompt: {e}"),
-                    "internal_error",
-                    started,
-                );
-            }
-        };
         let mut sampling_params = request_sampling_params;
         runtime.apply_default_speculative_decoding(&mut sampling_params);
         let prompt_tokens = tokenized.iter().fold(0u32, |acc, (_, ids)| {
@@ -3172,7 +3257,10 @@ async fn completions_handler(
             .into_response();
     }
 
-    match run_text_completion_n(runtime, req, request_timeout).await {
+    let prompts = tokenized.into_iter().map(|(prompt, ids)| (Some(prompt), ids)).collect();
+    match submit_and_collect_prompts_n(runtime, prompts, request_sampling_params, request_timeout)
+        .await
+    {
         Ok(multi) => {
             let choices = multi
                 .completions
