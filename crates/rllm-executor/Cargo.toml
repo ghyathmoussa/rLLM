@@ -10,7 +10,7 @@ description = "Single-process and multi-process executor abstraction for rLLM"
 rllm-core.workspace = true
 rllm-cache.workspace = true
 rllm-metrics.workspace = true
-rllm-worker = { path = "../rllm-worker", version = "1.6.0", default-features = false }
+rllm-worker = { path = "../rllm-worker", version = "1.8.0", default-features = false }
 rllm-scheduler.workspace = true
 rllm-sampling.workspace = true
 anyhow.workspace = true
@@ -20,7 +20,7 @@ candle-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 rllm-tensor.workspace = true
-rllm-model = { path = "../rllm-model", version = "1.6.0", default-features = false }
+rllm-model = { path = "../rllm-model", version = "1.8.0", default-features = false }
 
 [features]
 default = []

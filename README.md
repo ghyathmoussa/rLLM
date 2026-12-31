@@ -55,7 +55,9 @@ What rLLM provides:
 - **Prometheus metrics** – Built-in monitoring: TTFT, TPOT, request rate, token throughput
 - **OpenTelemetry tracing** – Optional OTLP/gRPC span export with graceful flush and shutdown
 - **Rich sampling** – Temperature, top-k, top-p, min-p, frequency/presence penalties, logit bias
-- **Beam-search sampler** – Deterministic multi-hypothesis decoding with length penalty and typed errors
+- **Beam search** – Deterministic multi-hypothesis decoding over the HTTP API, with length penalty and early stopping
+- **Speculative decoding** – Opt-in N-gram drafts with greedy verification
+- **Multiple choices** – `n > 1` and prompt lists, with indexed streaming
 - **Llama, Qwen & DeepSeek support** – Llama-family architectures, text-only Qwen2/Qwen2.5/Qwen3 dense and MoE decoders, and native DeepSeek V2/V3/R1 with MLA + MoE
 - **GGUF support** – Direct single-file loading of pre-quantized GGUF models on CPU and GPU
 - **AWQ & GPTQ support** – Classic 4-bit packed inference via optimized CUDA kernels and CPU reference dequantization; GPTQ v2, AWQ GEMV/Marlin, and zero-point-free AWQ layouts are rejected ([guide](docs/quantization.md))
@@ -253,7 +255,11 @@ We provide multi-stage, optimized Docker builds for CPU-only and GPU-accelerated
 | `--max-num-seqs` | `256` | Maximum concurrent sequences |
 | `--max-num-batched-tokens` | `4096` | Maximum batched tokens per step |
 | `--gpu-memory-utilization` | `0.9` | GPU memory target (0.01-1.0) |
-| `--enable-prefix-caching` | `true` | Enable prefix caching |
+| `--enable-prefix-caching` | `false` | Enable prefix caching |
+| `--enable-speculative-ngram` | `false` | Enable N-gram speculative decoding for eligible greedy requests |
+| `--num-speculative-tokens` | `3` | Draft tokens proposed per step |
+| `--speculative-ngram-min` | `2` | Minimum N-gram length |
+| `--speculative-ngram-max` | `4` | Maximum N-gram length |
 | `--api-key` | (none) | API key for authenticated endpoints (env: `RLLM_API_KEY`) |
 | `--cors-allowed-origins` | `*` | CORS allowed origins (comma-separated) |
 | `--enable-debug-endpoints` | `false` | Enable `/debug/model` endpoint |
@@ -276,6 +282,18 @@ We provide multi-stage, optimized Docker builds for CPU-only and GPU-accelerated
 | `GET` | `/v1/models` | List available models |
 | `POST` | `/v1/chat/completions` | Chat completions |
 | `POST` | `/v1/completions` | Text completions |
+
+### Beam search
+
+Set `beam_width` (2–8) on `/v1/chat/completions` or `/v1/completions`, with optional `length_penalty` (default `1.0`) and `early_stopping` (default `false`). The best result is returned:
+
+```bash
+curl http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "meta-llama/Llama-3.2-1B-Instruct", "prompt": "Once upon a time", "max_tokens": 32, "beam_width": 4}'
+```
+
+Beam search can't be combined with streaming, `n > 1`, `stop` strings, logprobs, or structured outputs. It recomputes the full context for every beam at every step, and a whole search runs in one engine step, so it is slow and delays other requests.
 
 ### gRPC service
 
@@ -407,7 +425,7 @@ cargo run --release --features cuda,otel -- serve meta-llama/Llama-3.2-1B-Instru
 
 Startup returns a descriptive error if the exporter, filter, or global subscriber cannot be initialized. The CLI flushes and shuts down the tracer provider on both successful and failed commands. Library users can initialize the same pipeline with `rllm_metrics::init_otel_tracing` and must retain the returned `OtelGuard` until shutdown.
 
-Beam search is exposed as the `rllm_sampling::BeamSearch` state machine. The caller supplies logits for each active beam and uses each step’s `active_parent_indices` to reorder or branch KV state; it is not an HTTP request option. Unsupported combinations that need detokenizer, grammar, or speculative-decoding state return `BeamSearchError::InvalidSamplingParams`.
+Beam search is exposed as the `rllm_sampling::BeamSearch` state machine. The caller supplies logits for each active beam and uses each step’s `active_parent_indices` to reorder or branch KV state; the HTTP API exposes it through `beam_width`. Unsupported combinations that need detokenizer, grammar, or speculative-decoding state return `BeamSearchError::InvalidSamplingParams`.
 
 ## Benchmarking & Concurrency Testing
 
@@ -428,6 +446,11 @@ For local and simulated offline benchmarks, you can use the built-in `rllm-bench
 ```bash
 # Run offline benchmark with 100 requests
 cargo run --release -p rllm-bench -- offline --num-requests 100 --concurrency 32
+
+# Compare ordinary and N-gram speculative decoding on two running servers
+cargo run --release -p rllm-bench -- compare-decode \
+  --ordinary-url http://localhost:8000 --speculative-url http://localhost:8001 \
+  --model meta-llama/Llama-3.2-1B-Instruct
 ```
 
 ---
