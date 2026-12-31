@@ -4,7 +4,7 @@ info:
   description: |
     OpenAI-compatible HTTP API for rLLM, a high-performance Rust Large Language Model (LLM) inference engine.
     Supports token streaming, continuous batching, and Prometheus metrics.
-  version: 1.6.0
+  version: 1.8.0
 servers:
   - url: /
     description: Current Server Host
@@ -173,7 +173,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CompletionResponse'
             text/event-stream:
-              description: 'SSE stream of token chunks. Each event is prefixed with "data: " and contains a chunk JSON object.'
+              description: 'SSE stream of token chunks. Each event is prefixed with "data: " and contains a chunk JSON object, ending with "data: [DONE]".'
               schema:
                 type: string
         '401':
@@ -678,7 +678,12 @@ components:
         n:
           type: integer
           nullable: true
+          minimum: 1
+          maximum: 128
           default: 1
+          description: >-
+            Number of choices to generate. Values above 1 require a
+            temperature above 0.
           example: 1
         logprobs:
           type: boolean
@@ -705,6 +710,29 @@ components:
           format: int64
           nullable: true
           example: 42
+          description: Incremented by the choice index when several choices are generated.
+        beam_width:
+          type: integer
+          nullable: true
+          minimum: 2
+          maximum: 8
+          description: >-
+            Enables deterministic beam search with this many beams and returns
+            the best result. Cannot be combined with streaming, `n > 1`, `stop`,
+            logprobs, or structured outputs.
+        length_penalty:
+          type: number
+          format: float
+          nullable: true
+          default: 1.0
+          description: Beam search length penalty exponent. Requires `beam_width`.
+        early_stopping:
+          type: boolean
+          nullable: true
+          default: false
+          description: >-
+            Stop once `beam_width` finished results are available. Requires
+            `beam_width`.
         guided_json:
           description: JSON Schema object or serialized schema
         guided_regex:
@@ -865,9 +893,11 @@ components:
           oneOf:
             - type: string
             - type: array
+              minItems: 1
               items:
                 type: string
           example: "Once upon a time,"
+          description: A prompt, or a list of prompts that each get their own completion.
         suffix:
           type: string
           nullable: true
@@ -890,6 +920,16 @@ components:
           type: boolean
           nullable: true
           default: false
+        stream_options:
+          type: object
+          nullable: true
+          properties:
+            include_usage:
+              type: boolean
+              default: false
+              description: >-
+                When true, a final chunk with empty `choices` carries a `usage`
+                object.
         stop:
           oneOf:
             - type: string
@@ -900,7 +940,12 @@ components:
         n:
           type: integer
           nullable: true
+          minimum: 1
+          maximum: 128
           default: 1
+          description: >-
+            Number of choices per prompt. Values above 1 require a temperature
+            above 0, and prompts multiplied by `n` must not exceed 128.
         logprobs:
           type: integer
           nullable: true
@@ -918,6 +963,29 @@ components:
           type: integer
           format: int64
           nullable: true
+          description: Incremented by the choice index when several choices are generated.
+        beam_width:
+          type: integer
+          nullable: true
+          minimum: 2
+          maximum: 8
+          description: >-
+            Enables deterministic beam search with this many beams and returns
+            the best result. Cannot be combined with streaming, `n > 1`, `stop`,
+            logprobs, or structured outputs.
+        length_penalty:
+          type: number
+          format: float
+          nullable: true
+          default: 1.0
+          description: Beam search length penalty exponent. Requires `beam_width`.
+        early_stopping:
+          type: boolean
+          nullable: true
+          default: false
+          description: >-
+            Stop once `beam_width` finished results are available. Requires
+            `beam_width`.
 
         guided_json:
           description: JSON Schema object or serialized schema
