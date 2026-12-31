@@ -672,6 +672,14 @@ pub(crate) async fn messages_handler(
         }
     };
 
+    if let Err(error) = runtime.engine.validate_prompt_len(token_ids.len()) {
+        return anthropic_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &error.to_string(),
+        );
+    }
+
     let response_tools = if matches!(req.tool_choice, Some(AnthropicToolChoice::None)) {
         None
     } else {

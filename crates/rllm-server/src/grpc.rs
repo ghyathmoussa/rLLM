@@ -960,6 +960,9 @@ fn usage_to_proto(usage: openai::UsageInfo) -> pb::UsageInfo {
 }
 
 fn internal_status(error: anyhow::Error) -> Status {
+    if let Some(limit) = error.downcast_ref::<rllm_engine::engine_core::PromptTooLong>() {
+        return Status::invalid_argument(limit.to_string());
+    }
     tracing::error!(?error, "gRPC request failed");
     Status::internal("An internal error occurred while processing your request.")
 }

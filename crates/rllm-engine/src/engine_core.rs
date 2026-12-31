@@ -9,6 +9,20 @@ use rllm_core::{
 use rllm_executor::Executor;
 use rllm_scheduler::Scheduler;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Prompt has {tokens} tokens. Generation needs at least one free token in the {limit}-token context."
+)]
+pub struct PromptTooLong {
+    tokens: usize,
+    limit: usize,
+}
+
+pub(crate) fn validate_prompt_len(tokens: usize, limit: usize) -> Result<()> {
+    anyhow::ensure!(tokens < limit, PromptTooLong { tokens, limit });
+    Ok(())
+}
+
 /// Per-request state tracked by the engine core across steps.
 struct EngineRequest {
     prompt_token_ids: Vec<u32>,
@@ -60,6 +74,10 @@ impl EngineCore {
         self
     }
 
+    pub(crate) fn max_model_len(&self) -> usize {
+        self.scheduler.max_model_len()
+    }
+
     /// Add a new inference request.
     ///
     /// Tokenizes the prompt if token IDs are not already provided,
@@ -79,6 +97,7 @@ impl EngineCore {
         }
         let request_id = request.request_id;
         request.sampling_params.validate()?;
+        validate_prompt_len(request.token_ids.as_ref().map_or(0, Vec::len), self.max_model_len())?;
         let token_ids = request.token_ids.clone().unwrap_or_default();
         let max_tokens = request.sampling_params.max_tokens.unwrap_or(16);
         let sampling_params = request.sampling_params.clone();
@@ -434,6 +453,36 @@ mod tests {
         let scheduler = Scheduler::new(scheduler_config, &cache_config, 16, max_model_len);
         let executor = Box::new(MultiTokenStubExecutor { responses: responses.into() });
         EngineCore::new(executor, scheduler, 0).with_stop_token_ids(vec![0])
+    }
+
+    #[test]
+    fn full_prompt_never_enters_the_scheduler() {
+        let mut engine = make_engine(3, vec![]);
+        let request = InferenceRequest {
+            request_id: RequestId::new(),
+            prompt: None,
+            token_ids: Some(vec![1, 2, 3]),
+            messages: None,
+            sampling_params: SamplingParams::default(),
+            arrival_time: std::time::Instant::now(),
+            priority: 0,
+            stream: false,
+            cache_salt: None,
+            lora_adapter_id: None,
+        };
+        assert!(engine.add_request(request.clone()).unwrap_err().is::<PromptTooLong>());
+        assert_eq!(engine.num_active_requests(), 0);
+        assert!(!engine.has_work());
+
+        let valid = InferenceRequest {
+            request_id: RequestId::new(),
+            token_ids: Some(vec![1]),
+            ..request.clone()
+        };
+        let mut sync = crate::LLMEngine::new(engine);
+        assert!(sync.generate(vec![valid, request]).unwrap_err().is::<PromptTooLong>());
+        assert_eq!(sync.num_active_requests(), 0);
+        assert!(!sync.has_work());
     }
 
     #[test]

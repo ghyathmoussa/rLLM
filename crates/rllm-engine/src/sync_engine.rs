@@ -45,6 +45,13 @@ impl LLMEngine {
     ///
     /// Returns all outputs collected during generation.
     pub fn generate(&mut self, requests: Vec<InferenceRequest>) -> Result<Vec<RequestOutput>> {
+        // A rejected batch must not leave its earlier prompts in the next call.
+        for req in &requests {
+            crate::engine_core::validate_prompt_len(
+                req.token_ids.as_ref().map_or(0, Vec::len),
+                self.core.max_model_len(),
+            )?;
+        }
         for req in requests {
             self.add_request(req)?;
         }
