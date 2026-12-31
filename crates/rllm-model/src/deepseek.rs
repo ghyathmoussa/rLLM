@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor, D};
 use candle_transformers::models::deepseek2::{DeepSeekV2RopeScaling, ScaledRopeType};
 use rllm_core::config::ModelConfig;
 
@@ -113,7 +113,7 @@ impl CausalLM for DeepseekForCausalLM {
 
 enum Projection {
     Linear(Linear),
-    BlockFp8(BlockFp8Linear),
+    BlockFp8 { linear: BlockFp8Linear, bias: Option<Tensor> },
 }
 
 impl Projection {
@@ -124,27 +124,55 @@ impl Projection {
         device: &Device,
         block_size: usize,
     ) -> Result<Self> {
+        let bias_name = format!("{prefix}.bias");
+        let bias = if weights.weights.contains_key(&bias_name) {
+            Some(take_tensor(weights, &bias_name, device)?)
+        } else {
+            None
+        };
         let scale_name = format!("{prefix}.weight_scale_inv");
         if weights.weights.contains_key(&scale_name) {
             let weight = take_tensor(weights, &format!("{prefix}.weight"), device)?;
+            if let Some(bias) = &bias {
+                anyhow::ensure!(
+                    bias.dims() == [weight.dim(0)?],
+                    "{prefix}: bias shape does not match projection output width"
+                );
+            }
             let scales = take_tensor(weights, &scale_name, device)?;
-            Ok(Self::BlockFp8(BlockFp8Linear::new(weight, scales, block_size)?))
+            Ok(Self::BlockFp8 { linear: BlockFp8Linear::new(weight, scales, block_size)?, bias })
         } else {
-            Ok(Self::Linear(crate::llama::load_linear(prefix, weights, config, device)?))
+            let linear = crate::llama::load_linear(prefix, weights, config, device)?;
+            if let Some(bias) = bias {
+                anyhow::ensure!(
+                    bias.dims() == [linear.out_features()?],
+                    "{prefix}: bias shape does not match projection output width"
+                );
+                Ok(Self::Linear(linear.with_bias(bias)))
+            } else {
+                Ok(Self::Linear(linear))
+            }
         }
     }
 
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         match self {
             Self::Linear(linear) => linear.forward(input).map_err(Into::into),
-            Self::BlockFp8(linear) => linear.forward(input),
+            Self::BlockFp8 { linear, bias } => {
+                let output = linear.forward(input)?;
+                if let Some(bias) = bias {
+                    Ok(output.broadcast_add(&bias.to_dtype(output.dtype())?)?)
+                } else {
+                    Ok(output)
+                }
+            }
         }
     }
 
     fn is_quantized(&self) -> bool {
         match self {
             Self::Linear(linear) => linear.is_quantized(),
-            Self::BlockFp8(_) => true,
+            Self::BlockFp8 { .. } => true,
         }
     }
 }
@@ -197,7 +225,11 @@ impl DeepseekRope {
                     })
                     .collect();
                 let yarn_scale = |value: f32| {
-                    if *factor <= 1.0 { 1.0 } else { 0.1 * value * factor.ln() + 1.0 }
+                    if *factor <= 1.0 {
+                        1.0
+                    } else {
+                        0.1 * value * factor.ln() + 1.0
+                    }
                 };
                 (inv, yarn_scale(*mscale) / yarn_scale(*mscale_all_dim))
             }
@@ -345,7 +377,11 @@ impl MlaAttention {
                 let position = positions[query_index];
                 (0..key_len).map(
                     move |key_index| {
-                        if key_index > position { f32::NEG_INFINITY } else { 0.0 }
+                        if key_index > position {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.0
+                        }
                     },
                 )
             })
@@ -1095,6 +1131,67 @@ mod tests {
         let decode = Tensor::new(&[[3u32]], device)?;
         let logits = model.forward(&decode, &[2], &mut cache, None)?;
         assert_eq!(logits.dims(), &[1, 1, 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn biased_mla_checkpoint_prefill_and_decode_cpu() -> Result<()> {
+        let device = Device::Cpu;
+        let mut config = toy_config();
+        config.attention_bias = true;
+        config.validate()?;
+        let mut weights = toy_weights(&device, DType::F32)?;
+        weights.weights.insert(
+            "model.layers.0.self_attn.q_b_proj.bias".to_string(),
+            Tensor::ones((16,), DType::F32, &device)?,
+        );
+        let model = DeepseekForCausalLM::from_weights(
+            core_config("DeepseekV2ForCausalLM", rllm_core::dtype::DType::F32),
+            config,
+            weights,
+        )?;
+        let mut cache = vec![None];
+        let prompt = Tensor::new(&[[1u32, 2]], &device)?;
+        assert_eq!(model.forward(&prompt, &[0, 1], &mut cache, None)?.dims(), [1, 2, 32]);
+        let next = Tensor::new(&[[3u32]], &device)?;
+        assert_eq!(model.forward(&next, &[2], &mut cache, None)?.dims(), [1, 1, 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn attention_projection_bias_applies_to_dense_and_fp8() -> Result<()> {
+        let device = Device::Cpu;
+        for fp8 in [false, true] {
+            let prefix = "model.layers.0.self_attn.q_proj";
+            let mut weights = toy_weights(&device, DType::F32)?;
+            weights.weights.insert(
+                format!("{prefix}.weight"),
+                if fp8 {
+                    Tensor::zeros((4, 4), DType::F32, &device)?.to_dtype(DType::F8E4M3)?
+                } else {
+                    Tensor::zeros((4, 4), DType::F32, &device)?
+                },
+            );
+            if fp8 {
+                weights.weights.insert(
+                    format!("{prefix}.weight_scale_inv"),
+                    Tensor::ones((2, 2), DType::F32, &device)?,
+                );
+            }
+            weights
+                .weights
+                .insert(format!("{prefix}.bias"), Tensor::new(&[1.0f32, 2.0, 3.0, 4.0], &device)?);
+            let projection = Projection::load(
+                prefix,
+                &mut weights,
+                &core_config("DeepseekV2ForCausalLM", rllm_core::dtype::DType::F32),
+                &device,
+                2,
+            )?;
+            let output = projection.forward(&Tensor::zeros((1, 4), DType::F32, &device)?)?;
+            assert_eq!(output.flatten_all()?.to_vec1::<f32>()?, [1.0, 2.0, 3.0, 4.0]);
+            assert!(!weights.weights.contains_key(&format!("{prefix}.bias")));
+        }
         Ok(())
     }
 

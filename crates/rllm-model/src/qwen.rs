@@ -2,11 +2,11 @@ use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result};
 use candle_core::{
-    D, DType, Device, Tensor,
     quantized::{
-        GgmlDType, QTensor,
         gguf_file::{Content, Value},
+        GgmlDType, QTensor,
     },
+    DType, Device, Tensor, D,
 };
 use candle_transformers::fused_moe::FusedMoeGGUF;
 use rllm_core::config::ModelConfig;
@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::{
     layers::{Linear, LlamaAttention, RmsNorm},
     llama::{load_linear, validate_linear_shape},
-    loader::{WeightMap, validate_quantized_checkpoint},
+    loader::{validate_quantized_checkpoint, WeightMap},
     registry::{CausalLM, Model},
     rope::RotaryEmbedding,
 };
@@ -231,6 +231,36 @@ impl QwenConfig {
         }
     }
 
+    fn rope_linear_factor(&self) -> Result<f64> {
+        let Some(scaling) = &self.rope_scaling else {
+            return Ok(1.0);
+        };
+        let fields =
+            scaling.as_object().ok_or_else(|| anyhow::anyhow!("rope_scaling must be an object"))?;
+        let scaling_type = fields
+            .get("rope_type")
+            .or_else(|| fields.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("rope_scaling requires rope_type or type"))?;
+        anyhow::ensure!(
+            scaling_type == "linear",
+            "unsupported Qwen rope_scaling type '{scaling_type}'; only linear is supported"
+        );
+        anyhow::ensure!(
+            fields.keys().all(|key| matches!(key.as_str(), "rope_type" | "type" | "factor")),
+            "unsupported fields in linear Qwen rope_scaling"
+        );
+        let factor = fields
+            .get("factor")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| anyhow::anyhow!("linear rope_scaling requires numeric factor"))?;
+        anyhow::ensure!(
+            factor.is_finite() && factor >= 1.0,
+            "linear rope_scaling factor must be finite and >= 1"
+        );
+        Ok(factor)
+    }
+
     fn validate_fields(&self) -> Result<()> {
         let architecture = self.architecture()?;
         let label = self
@@ -298,11 +328,7 @@ impl QwenConfig {
                 self.rope_theta
             );
         }
-        if self.rope_scaling.is_some() {
-            anyhow::bail!(
-                "{label}: field 'rope_scaling' is configured, but scaled Qwen RoPE is not supported"
-            );
-        }
+        self.rope_linear_factor().with_context(|| format!("{label}: invalid rope_scaling"))?;
         if self.use_sliding_window {
             anyhow::bail!(
                 "{label}: field 'use_sliding_window' is true (sliding_window={:?}), but sliding-window attention is not fully implemented in rLLM",
@@ -888,10 +914,11 @@ impl QwenModel {
         if !weights.is_empty() {
             tracing::warn!(unconsumed = ?weights.unconsumed_names(), "unconsumed Qwen checkpoint tensors");
         }
-        let rope = RotaryEmbedding::new(
+        let rope = RotaryEmbedding::new_with_linear_scale(
             core.head_dim,
             config.max_position_embeddings,
             config.rope_theta as f32,
+            config.rope_linear_factor()?,
             &device,
         )
         .context("creating Qwen rotary embeddings")?;
@@ -1364,15 +1391,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sliding_window_and_rope_scaling() {
+    fn rejects_sliding_window_and_unsupported_rope_scaling() {
         let sliding = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
             "\"tie_word_embeddings\": true",
             "\"tie_word_embeddings\": true, \"use_sliding_window\": true",
         );
         assert!(QwenConfig::from_json(&sliding).is_err());
-        let scaling = qwen_json("Qwen2ForCausalLM", "qwen2", false)
-            .replace("\"tie_word_embeddings\": true", "\"tie_word_embeddings\": true, \"rope_scaling\": {\"type\": \"linear\", \"factor\": 2.0}");
-        assert!(QwenConfig::from_json(&scaling).is_err());
+        for scaling in [
+            r#"{"type":"yarn","factor":2.0}"#,
+            r#"{"type":"linear","factor":0.5}"#,
+            r#"{"type":"linear","factor":2.0,"extra":1}"#,
+        ] {
+            let json = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
+                "\"tie_word_embeddings\": true",
+                &format!("\"tie_word_embeddings\": true, \"rope_scaling\": {scaling}"),
+            );
+            assert!(QwenConfig::from_json(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_linear_rope_scaling() -> Result<()> {
+        let json = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
+            "\"tie_word_embeddings\": true",
+            "\"tie_word_embeddings\": true, \"rope_scaling\": {\"rope_type\": \"linear\", \"factor\": 2.0}",
+        );
+        let config = QwenConfig::from_json(&json)?;
+        assert_eq!(config.rope_linear_factor()?, 2.0);
+        let model = QwenForCausalLM::from_weights(
+            core("Qwen2ForCausalLM"),
+            config,
+            weights(QwenArchitecture::Qwen2, false)?,
+        )?;
+        assert_eq!(model.generate(&[1, 2], 3)?.len(), 3);
+        Ok(())
     }
 
     #[test]

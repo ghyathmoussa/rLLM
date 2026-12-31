@@ -1,5 +1,5 @@
 #[cfg(feature = "candle-backend")]
-use candle_core::{D, DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, D};
 
 /// Precomputed RoPE (Rotary Position Embedding) cache.
 #[cfg(feature = "candle-backend")]
@@ -11,6 +11,20 @@ pub struct RotaryEmbedding {
 #[cfg(feature = "candle-backend")]
 impl RotaryEmbedding {
     pub fn new(dim: usize, max_seq_len: usize, theta: f32, device: &Device) -> Result<Self> {
+        Self::new_with_linear_scale(dim, max_seq_len, theta, 1.0, device)
+    }
+
+    /// Linear RoPE scaling divides positions by `factor` before computing phases.
+    pub fn new_with_linear_scale(
+        dim: usize,
+        max_seq_len: usize,
+        theta: f32,
+        factor: f64,
+        device: &Device,
+    ) -> Result<Self> {
+        if !factor.is_finite() || factor < 1.0 {
+            candle_core::bail!("RoPE linear scale factor must be finite and >= 1, got {factor}");
+        }
         let inv_freq: Vec<f64> =
             (0..dim).step_by(2).map(|i| 1.0 / (theta as f64).powf(i as f64 / dim as f64)).collect();
 
@@ -18,9 +32,10 @@ impl RotaryEmbedding {
         let inv_freq =
             Tensor::from_vec(inv_freq, (1, inv_freq_len), device)?.to_dtype(DType::F64)?;
 
-        let positions = Tensor::arange(0u32, max_seq_len as u32, device)?
+        let positions = (Tensor::arange(0u32, max_seq_len as u32, device)?
             .to_dtype(DType::F64)?
-            .reshape((max_seq_len, 1))?;
+            .reshape((max_seq_len, 1))?
+            / factor)?;
 
         let freqs = positions.matmul(&inv_freq.reshape((1, inv_freq_len))?)?;
 
@@ -152,6 +167,19 @@ mod tests {
         let v1 = q_pos1.flatten_all()?.to_vec1::<f32>()?;
 
         assert_ne!(v0, v1, "different positions should produce different embeddings");
+        Ok(())
+    }
+
+    #[test]
+    fn linear_scale_halves_rotary_phase() -> Result<()> {
+        let device = Device::Cpu;
+        let normal = RotaryEmbedding::new(4, 8, 10000.0, &device)?;
+        let scaled = RotaryEmbedding::new_with_linear_scale(4, 8, 10000.0, 2.0, &device)?;
+        let q = Tensor::new(&[[[[1.0f32, 2.0, 3.0, 4.0]]]], &device)?;
+        let (expected, _) = normal.apply(&q, &q, &[1])?;
+        let (actual, _) = scaled.apply(&q, &q, &[2])?;
+        let diff = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-6, "linear RoPE phase mismatch: {diff}");
         Ok(())
     }
 
