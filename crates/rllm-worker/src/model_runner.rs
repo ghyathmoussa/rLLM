@@ -652,6 +652,7 @@ pub struct CudaGraphDecodeContext {
 pub struct CudaGraphDecodeBuffers {
     pub batch_size: usize,
     pub max_blocks_per_seq: usize,
+    pub num_splits: usize,
     pub vocab_size: usize,
     stream: std::sync::Arc<cudarc::driver::CudaStream>,
     pub input_ids: candle_core::Tensor,
@@ -659,7 +660,8 @@ pub struct CudaGraphDecodeBuffers {
     pub logits: candle_core::Tensor,
     slot_mapping: cudarc::driver::CudaSlice<i64>,
     block_tables: cudarc::driver::CudaSlice<i32>,
-    seq_lens: cudarc::driver::CudaSlice<i32>,
+    items: cudarc::driver::CudaSlice<i32>,
+    partials: cudarc::driver::CudaSlice<f32>,
 }
 
 #[cfg(all(has_cuda, feature = "candle-backend"))]
@@ -683,6 +685,7 @@ impl CudaGraphDecodeBuffers {
     pub fn new(
         batch_size: usize,
         max_blocks_per_seq: usize,
+        attention_shape: &rllm_kernels::fast_attention::AttentionShape,
         vocab_size: usize,
         logits_dtype: candle_core::DType,
         device: &candle_core::Device,
@@ -711,7 +714,11 @@ impl CudaGraphDecodeBuffers {
         for seq in 0..batch_size {
             init_bt[seq * max_blocks_per_seq] = 0;
         }
-        let init_seq_lens = vec![1i32; batch_size];
+        let init_items: Vec<i32> =
+            (0..batch_size).flat_map(|seq| [seq as i32, seq as i32, 1]).collect();
+        let num_splits = rllm_kernels::fast_attention::AttentionShape::splits(
+            max_blocks_per_seq * attention_shape.block_size,
+        );
 
         let slot_mapping = stream
             .clone_htod(&init_slots[..])
@@ -719,14 +726,18 @@ impl CudaGraphDecodeBuffers {
         let block_tables = stream
             .clone_htod(&init_bt[..])
             .map_err(|e| anyhow::anyhow!("alloc block_tables buffer: {e}"))?;
-        let seq_lens = stream
-            .clone_htod(&init_seq_lens[..])
-            .map_err(|e| anyhow::anyhow!("alloc seq_lens buffer: {e}"))?;
+        let items = stream
+            .clone_htod(&init_items[..])
+            .map_err(|e| anyhow::anyhow!("alloc decode items buffer: {e}"))?;
+        let partials = stream
+            .alloc_zeros::<f32>(attention_shape.partial_len(batch_size, num_splits))
+            .map_err(|e| anyhow::anyhow!("alloc split partials buffer: {e}"))?;
         stream.synchronize().map_err(|e| anyhow::anyhow!("sync after buffer allocation: {e}"))?;
 
         Ok(Self {
             batch_size,
             max_blocks_per_seq,
+            num_splits,
             vocab_size,
             stream,
             input_ids,
@@ -734,7 +745,8 @@ impl CudaGraphDecodeBuffers {
             logits,
             slot_mapping,
             block_tables,
-            seq_lens,
+            items,
+            partials,
         })
     }
 
@@ -743,11 +755,14 @@ impl CudaGraphDecodeBuffers {
         use cudarc::driver::DevicePtr;
         let (slot_mapping_ptr, _gs) = self.slot_mapping.device_ptr(&self.stream);
         let (block_tables_ptr, _gb) = self.block_tables.device_ptr(&self.stream);
-        let (seq_lens_ptr, _gl) = self.seq_lens.device_ptr(&self.stream);
+        let (items_ptr, _gi) = self.items.device_ptr(&self.stream);
+        let (partials_ptr, _gp) = self.partials.device_ptr(&self.stream);
         rllm_model::layers::PagedDecodeDeviceMeta {
             slot_mapping_ptr,
             block_tables_ptr,
-            seq_lens_ptr,
+            items_ptr,
+            partials_ptr,
+            num_splits: self.num_splits,
             num_seqs: self.batch_size,
             max_num_blocks_per_seq: self.max_blocks_per_seq,
         }
@@ -824,6 +839,19 @@ impl CudaGraphDecodeBuffers {
             .iter()
             .map(|&s| i32::try_from(s).context("seq_len exceeds i32"))
             .collect::<Result<_>>()?;
+        let items: Vec<i32> = seq_lens_i32
+            .iter()
+            .enumerate()
+            .flat_map(|(seq, &len)| [seq as i32, seq as i32, len])
+            .collect();
+        anyhow::ensure!(
+            seq_lens_i32.iter().all(|&len| {
+                len > 0
+                    && rllm_kernels::fast_attention::AttentionShape::splits(len as usize)
+                        <= self.num_splits
+            }),
+            "decode sequence exceeds captured split capacity"
+        );
 
         // Ensure the capture stream is idle before synchronous H2D updates.
         self.stream
@@ -857,8 +885,8 @@ impl CudaGraphDecodeBuffers {
             .memcpy_htod(flat_bt.as_slice(), &mut self.block_tables)
             .map_err(|e| anyhow::anyhow!("H2D block_tables update failed: {e}"))?;
         self.stream
-            .memcpy_htod(seq_lens_i32.as_slice(), &mut self.seq_lens)
-            .map_err(|e| anyhow::anyhow!("H2D seq_lens update failed: {e}"))?;
+            .memcpy_htod(items.as_slice(), &mut self.items)
+            .map_err(|e| anyhow::anyhow!("H2D decode items update failed: {e}"))?;
         self.stream
             .synchronize()
             .map_err(|e| anyhow::anyhow!("sync after H2D metadata update: {e}"))?;
@@ -1724,6 +1752,119 @@ mod tests {
     }
 
     // ── Test 1: Model runner builds correct positions ──
+
+    #[cfg(has_cuda)]
+    #[test]
+    fn cuda_buffers_used_in_a_capture_drop_without_errors() -> anyhow::Result<()> {
+        // Event tracking stays on, so both buffers carry events.
+        let ctx = cudarc::driver::CudaContext::new(0)?;
+        let stream = ctx.new_stream()?;
+        let source = stream.clone_htod(&[1u32, 2, 3])?;
+        let mut target = stream.alloc_zeros::<u32>(3)?;
+        let mut capture = CudaGraphCapture::with_batch_sizes(vec![1]);
+        let slot = capture.get_slot_mut(1).unwrap();
+        slot.capture_on_stream(&stream, || Ok(stream.memcpy_dtod(&source, &mut target)?))?;
+        slot.replay()?;
+        assert_eq!(stream.clone_dtoh(&target)?, [1, 2, 3]);
+        drop((source, target));
+        capture.clear_all();
+        // Errors raised while dropping surface here.
+        ctx.check_err()?;
+        Ok(())
+    }
+
+    #[cfg(has_cuda)]
+    #[test]
+    fn cuda_pageable_host_copies_have_completion_guards() -> anyhow::Result<()> {
+        use cudarc::driver::{CudaContext, HostSlice, SyncOnDrop};
+        let stream = CudaContext::new(0)?.new_stream()?;
+        let mut array = [1u32, 2, 3];
+        let mut vector = vec![4u32, 5, 6];
+        // These assertions fail deterministically for the old no-op guards;
+        // relying on a fast copy completing by chance would mask the bug.
+        unsafe {
+            assert!(matches!(array.stream_synced_slice(&stream).1, SyncOnDrop::Sync(Some(_))));
+            assert!(matches!(array.stream_synced_mut_slice(&stream).1, SyncOnDrop::Sync(Some(_))));
+            assert!(matches!(vector.stream_synced_slice(&stream).1, SyncOnDrop::Sync(Some(_))));
+            assert!(matches!(vector.stream_synced_mut_slice(&stream).1, SyncOnDrop::Sync(Some(_))));
+            assert!(matches!(array[..].stream_synced_slice(&stream).1, SyncOnDrop::Sync(Some(_))));
+            assert!(matches!(
+                array[..].stream_synced_mut_slice(&stream).1,
+                SyncOnDrop::Sync(Some(_))
+            ));
+        }
+        let device = stream.clone_htod(&vector)?;
+        vector.fill(99);
+        assert_eq!(stream.clone_dtoh(&device)?, [4, 5, 6]);
+        Ok(())
+    }
+
+    /// Small uploads must neither wait for the stream nor read the caller's
+    /// memory later. Every decode step makes several of them.
+    #[cfg(has_cuda)]
+    #[test]
+    fn cuda_small_uploads_do_not_wait_and_keep_their_source() -> anyhow::Result<()> {
+        use std::{
+            ffi::c_void,
+            sync::mpsc::{Receiver, channel},
+            time::Duration,
+        };
+
+        use cudarc::driver::{CudaContext, result};
+
+        struct Gate {
+            release: Receiver<()>,
+            timed_out: bool,
+        }
+        unsafe extern "C" fn hold(arg: *mut c_void) {
+            let gate = unsafe { &mut *arg.cast::<Gate>() };
+            gate.timed_out = gate.release.recv_timeout(Duration::from_secs(5)).is_err();
+        }
+
+        let stream = CudaContext::new(0)?.new_stream()?;
+        let (open, release) = channel();
+        let mut gate = Box::new(Gate { release, timed_out: false });
+        // Hold the stream, so that an upload that waits for it can not return.
+        unsafe {
+            result::stream::launch_host_function(
+                stream.cu_stream(),
+                hold,
+                (&raw mut *gate).cast::<c_void>(),
+            )?;
+        }
+        let mut uploads = Vec::new();
+        for i in 0..100u32 {
+            let mut source = vec![i; 1024];
+            uploads.push(stream.clone_htod(&source)?);
+            source.fill(u32::MAX);
+        }
+        let _ = open.send(());
+        stream.synchronize()?;
+        assert!(!gate.timed_out, "an upload waited for the stream");
+        for (i, device) in uploads.iter().enumerate() {
+            assert!(stream.clone_dtoh(device)?.iter().all(|&v| v == i as u32), "upload {i}");
+        }
+
+        // More than the stream keeps alive, mixed with uploads that do wait.
+        let mut uploads = Vec::new();
+        for i in 0..200u32 {
+            let len = if i % 50 == 0 { 600_000 } else { 250_000 };
+            let mut source = vec![i; len];
+            uploads.push(stream.clone_htod(&source)?);
+            source.fill(u32::MAX);
+        }
+        for (i, device) in uploads.iter().enumerate() {
+            assert!(stream.clone_dtoh(device)?.iter().all(|&v| v == i as u32), "upload {i}");
+        }
+
+        // Dropping the stream handle with uploads pending must finish them first.
+        let other = stream.context().new_stream()?;
+        let device = other.clone_htod(&vec![7u32; 250_000])?;
+        drop(other);
+        assert!(stream.clone_dtoh(&device)?.iter().all(|&v| v == 7));
+        stream.context().check_err()?;
+        Ok(())
+    }
 
     #[test]
     fn test_build_tensors_correct_positions() {

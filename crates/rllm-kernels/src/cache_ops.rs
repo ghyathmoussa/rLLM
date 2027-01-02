@@ -86,8 +86,8 @@ mod ffi {
             head_dim: i64,
             block_size: i64,
             num_blocks: i64,
-            k_scale: f32,
-            v_scale: f32,
+            k_scales: *const f32,
+            v_scales: *const f32,
             stream: usize,
         ) -> c_int;
 
@@ -102,8 +102,8 @@ mod ffi {
             head_dim: i64,
             block_size: i64,
             num_blocks: i64,
-            k_scale: f32,
-            v_scale: f32,
+            k_scales: *const f32,
+            v_scales: *const f32,
         ) -> c_int;
 
         // Cache block copy
@@ -328,12 +328,10 @@ pub unsafe fn cache_write_fp8_sync(
 
 /// Launch async cache write (INT8): writes new K/V into physical cache, converting from FP16.
 ///
-/// Uses symmetric per-tensor quantization `round(x / scale)` clamped to
-/// `[-127, 127]` (mirrors vLLM's `scaled_int8_quant`), storing one byte per
-/// scalar. `k_scale`/`v_scale` are the key/value dequantization scales; pass the
-/// values carried by [`GpuKVCache`] (default `1.0` until calibration lands — see
-/// [`GpuKVCache::k_scale`]). The matching paged-attention INT8 read kernel
-/// (Layer 2) must dequantize with the same scales.
+/// Uses symmetric quantization `round(x / scale)` clamped to `[-127, 127]`,
+/// storing one byte per scalar. `k_scales`/`v_scales` are device tables of
+/// `[num_kv_heads, head_dim]` scales; the reads must use the same ones, see
+/// [`GpuKVCache::k_scales_ptr`].
 ///
 /// # Safety
 /// - All pointers must be valid device pointers.
@@ -353,8 +351,8 @@ pub unsafe fn cache_write_i8(
     head_dim: i64,
     block_size: i64,
     num_blocks: i64,
-    k_scale: f32,
-    v_scale: f32,
+    k_scales: *const f32,
+    v_scales: *const f32,
     stream: usize,
 ) -> Result<(), CudaKernelError> {
     let rc = unsafe {
@@ -369,8 +367,8 @@ pub unsafe fn cache_write_i8(
             head_dim,
             block_size,
             num_blocks,
-            k_scale,
-            v_scale,
+            k_scales,
+            v_scales,
             stream,
         )
     };
@@ -395,8 +393,8 @@ pub unsafe fn cache_write_i8_sync(
     head_dim: i64,
     block_size: i64,
     num_blocks: i64,
-    k_scale: f32,
-    v_scale: f32,
+    k_scales: *const f32,
+    v_scales: *const f32,
 ) -> Result<(), CudaKernelError> {
     let rc = unsafe {
         ffi::rllm_cache_write_i8_sync(
@@ -410,8 +408,8 @@ pub unsafe fn cache_write_i8_sync(
             head_dim,
             block_size,
             num_blocks,
-            k_scale,
-            v_scale,
+            k_scales,
+            v_scales,
         )
     };
     check(rc)
@@ -563,12 +561,9 @@ pub struct GpuKVCache {
     element_size: usize,
     /// Cache element data type.
     dtype: rllm_core::dtype::DType,
-    /// Per-layer key dequantization scale for INT8 caches (`x ~= q * k_scale`).
-    /// Defaults to `1.0` per layer (uncalibrated). Ignored for non-INT8 dtypes.
-    k_scales: Vec<f32>,
-    /// Per-layer value dequantization scale for INT8 caches (`x ~= q * v_scale`).
-    /// Defaults to `1.0` per layer (uncalibrated). Ignored for non-INT8 dtypes.
-    v_scales: Vec<f32>,
+    /// INT8 dequantization scales on the device, null for other dtypes:
+    /// `[num_layers, 2 (key, value), num_kv_heads, head_dim]`.
+    scales: *mut f32,
 }
 
 unsafe impl Send for GpuKVCache {}
@@ -589,33 +584,40 @@ impl GpuKVCache {
     ) -> Result<Self, CudaKernelError> {
         let element_size = dtype.bytes_per_scalar();
         let kv_bytes_per_layer = num_blocks * num_kv_heads * head_dim * block_size * element_size;
-        let mut layer_ptrs = Vec::with_capacity(num_layers);
-        let layer_sizes = vec![(kv_bytes_per_layer, kv_bytes_per_layer); num_layers];
-
-        for _ in 0..num_layers {
-            unsafe {
-                let key_ptr = gpu_alloc(kv_bytes_per_layer)?;
-                let value_ptr = gpu_alloc(kv_bytes_per_layer)?;
-                // Zero-initialize
-                cache_zero(key_ptr, kv_bytes_per_layer as i64, 0)?;
-                cache_zero(value_ptr, kv_bytes_per_layer as i64, 0)?;
-                layer_ptrs.push((key_ptr, value_ptr));
-            }
-        }
-
-        // INT8 caches start with unit scales; callers must set calibrated ones.
-        Ok(Self {
-            layer_ptrs,
-            layer_sizes,
+        // Own each allocation immediately, so a later CUDA allocation or
+        // initialization failure releases the already allocated layers.
+        let mut cache = Self {
+            layer_ptrs: Vec::with_capacity(num_layers),
+            layer_sizes: vec![(kv_bytes_per_layer, kv_bytes_per_layer); num_layers],
             num_blocks,
             num_kv_heads,
             head_dim,
             block_size,
             element_size,
             dtype,
-            k_scales: vec![1.0; num_layers],
-            v_scales: vec![1.0; num_layers],
-        })
+            scales: std::ptr::null_mut(),
+        };
+        for layer in 0..num_layers {
+            unsafe {
+                let key = gpu_alloc(kv_bytes_per_layer)?;
+                cache.layer_ptrs.push((key, std::ptr::null_mut()));
+                let value = gpu_alloc(kv_bytes_per_layer)?;
+                cache.layer_ptrs[layer].1 = value;
+                // The model uses a non-default stream. Finish initialization
+                // before handing raw pointers to that stream.
+                cache_zero_sync(key, kv_bytes_per_layer as i64)?;
+                cache_zero_sync(value, kv_bytes_per_layer as i64)?;
+            }
+        }
+        if dtype == rllm_core::dtype::DType::INT8 {
+            let host = vec![1.0f32; num_layers * 2 * num_kv_heads * head_dim];
+            let bytes = std::mem::size_of_val(host.as_slice());
+            unsafe {
+                cache.scales = gpu_alloc(bytes)? as *mut f32;
+                gpu_memcpy_h2d(cache.scales as *mut u8, host.as_ptr() as *const u8, bytes)?;
+            }
+        }
+        Ok(cache)
     }
 
     /// Get the key tensor device pointer for a layer.
@@ -643,47 +645,53 @@ impl GpuKVCache {
         self.dtype
     }
 
-    /// Per-layer key dequantization scale for INT8 caches (`x ~= q * k_scale`).
-    /// `1.0` when uncalibrated. Meaningless for non-INT8 dtypes.
-    pub fn k_scale(&self, layer: usize) -> f32 {
-        self.k_scales[layer]
+    /// Device table of a layer's INT8 key scales, `[num_kv_heads, head_dim]`
+    /// (`x ~= q * scale`). Null for other dtypes.
+    pub fn k_scales_ptr(&self, layer: usize) -> *const f32 {
+        self.scale_table(layer, 0)
     }
 
-    /// Per-layer value dequantization scale for INT8 caches (`x ~= q * v_scale`).
-    /// `1.0` when uncalibrated. Meaningless for non-INT8 dtypes.
-    pub fn v_scale(&self, layer: usize) -> f32 {
-        self.v_scales[layer]
+    /// Device table of a layer's INT8 value scales; see [`Self::k_scales_ptr`].
+    pub fn v_scales_ptr(&self, layer: usize) -> *const f32 {
+        self.scale_table(layer, 1)
     }
 
-    /// Set the INT8 key/value dequantization scales for a single layer.
-    /// Both must be finite and `> 0`; invalid values are ignored and the
-    /// previous scale is kept. The matching INT8 write and read kernels
-    /// consume these scales — keep them in sync.
-    pub fn set_kv_scales(&mut self, layer: usize, k_scale: f32, v_scale: f32) {
-        if k_scale.is_finite() && k_scale > 0.0 {
-            self.k_scales[layer] = k_scale;
+    fn scale_table(&self, layer: usize, kind: usize) -> *const f32 {
+        assert!(layer < self.num_layers(), "layer {layer} is out of range");
+        if self.scales.is_null() {
+            return std::ptr::null();
         }
-        if v_scale.is_finite() && v_scale > 0.0 {
-            self.v_scales[layer] = v_scale;
-        }
+        let table = self.num_kv_heads * self.head_dim;
+        // In bounds: the allocation holds `num_layers * 2` tables.
+        unsafe { self.scales.add((layer * 2 + kind) * table) }
     }
 
-    /// Set the INT8 key/value dequantization scales for all layers at once.
-    /// Values must be finite and `> 0`; invalid entries are skipped.
-    /// The vectors must have length equal to the number of layers.
-    pub fn set_all_kv_scales(&mut self, k_scales: Vec<f32>, v_scales: Vec<f32>) {
-        if k_scales.len() != self.k_scales.len() || v_scales.len() != self.v_scales.len() {
-            tracing::warn!(
-                expected = self.k_scales.len(),
-                got_k = k_scales.len(),
-                got_v = v_scales.len(),
-                "ignoring set_all_kv_scales: length mismatch"
-            );
-            return;
+    /// Set a layer's INT8 scales, each `[num_kv_heads, head_dim]`. Entries already
+    /// in the cache are not converted, so call this before the cache is used.
+    #[cfg(has_cuda)]
+    pub fn set_kv_scales(
+        &mut self,
+        layer: usize,
+        k_scales: &[f32],
+        v_scales: &[f32],
+    ) -> Result<(), CudaKernelError> {
+        let table = self.num_kv_heads * self.head_dim;
+        for scales in [k_scales, v_scales] {
+            if self.scales.is_null()
+                || scales.len() != table
+                || !scales.iter().all(|&scale| scale.is_finite() && scale > 0.0)
+            {
+                return Err(CudaKernelError::InvalidScales { expected: table });
+            }
         }
-        for (i, (&k, &v)) in k_scales.iter().zip(v_scales.iter()).enumerate() {
-            self.set_kv_scales(i, k, v);
+        for (target, scales) in
+            [(self.k_scales_ptr(layer), k_scales), (self.v_scales_ptr(layer), v_scales)]
+        {
+            unsafe {
+                gpu_memcpy_h2d(target as *mut u8, scales.as_ptr() as *const u8, table * 4)?;
+            }
         }
+        Ok(())
     }
 
     /// Number of layers.
@@ -731,6 +739,11 @@ impl Drop for GpuKVCache {
             unsafe {
                 let _ = gpu_free(*key_ptr);
                 let _ = gpu_free(*value_ptr);
+            }
+        }
+        if !self.scales.is_null() {
+            unsafe {
+                let _ = gpu_free(self.scales as *mut u8);
             }
         }
     }
@@ -825,8 +838,8 @@ mod stubs {
         _head_dim: i64,
         _block_size: i64,
         _num_blocks: i64,
-        _k_scale: f32,
-        _v_scale: f32,
+        _k_scales: *const f32,
+        _v_scales: *const f32,
         _stream: usize,
     ) -> Result<(), CudaKernelError> {
         Err(CudaKernelError::NotAvailable)
@@ -844,8 +857,8 @@ mod stubs {
         _head_dim: i64,
         _block_size: i64,
         _num_blocks: i64,
-        _k_scale: f32,
-        _v_scale: f32,
+        _k_scales: *const f32,
+        _v_scales: *const f32,
     ) -> Result<(), CudaKernelError> {
         Err(CudaKernelError::NotAvailable)
     }
@@ -933,8 +946,8 @@ mod tests {
                 0,
                 0,
                 0,
-                1.0,
-                1.0,
+                std::ptr::null(),
+                std::ptr::null(),
                 0,
             );
             assert!(matches!(result, Err(CudaKernelError::NotAvailable)));
@@ -1077,39 +1090,33 @@ mod tests {
         }
 
         #[test]
-        fn kv_scales_default_to_one_and_set() {
-            let mut cache = GpuKVCache::new(4, 2, 1, 8, 4, rllm_core::dtype::DType::INT8)
-                .expect("GpuKVCache::new failed");
-            // Per-layer defaults
-            assert_eq!(cache.k_scale(0), 1.0);
-            assert_eq!(cache.v_scale(0), 1.0);
-            assert_eq!(cache.k_scale(1), 1.0);
-            assert_eq!(cache.v_scale(1), 1.0);
+        fn kv_scales_are_stored_per_layer_and_validated() {
+            use rllm_core::dtype::DType;
+            let read = |table: *const f32| {
+                let mut host = [0.0f32; 4];
+                unsafe { gpu_memcpy_d2h(host.as_mut_ptr() as *mut u8, table as *const u8, 16) }
+                    .unwrap();
+                host
+            };
+            // Two layers of two heads with two channels.
+            let mut cache = GpuKVCache::new(4, 2, 2, 2, 4, DType::INT8).unwrap();
+            let (keys, values) = ([0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]);
+            cache.set_kv_scales(1, &keys, &values).unwrap();
+            assert_eq!(read(cache.k_scales_ptr(0)), [1.0; 4]);
+            assert_eq!(read(cache.v_scales_ptr(0)), [1.0; 4]);
+            assert_eq!(read(cache.k_scales_ptr(1)), keys);
+            assert_eq!(read(cache.v_scales_ptr(1)), values);
 
-            // Set per-layer scales
-            cache.set_kv_scales(0, 0.05, 0.1);
-            assert_eq!(cache.k_scale(0), 0.05);
-            assert_eq!(cache.v_scale(0), 0.1);
-            assert_eq!(cache.k_scale(1), 1.0); // layer 1 unchanged
+            // Rejected updates change nothing.
+            assert!(cache.set_kv_scales(1, &[1.0; 3], &values).is_err());
+            for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                assert!(cache.set_kv_scales(1, &[1.0; 4], &[1.0, bad, 1.0, 1.0]).is_err());
+            }
+            assert_eq!(read(cache.k_scales_ptr(1)), keys);
 
-            // Set all layers at once
-            cache.set_all_kv_scales(vec![0.02, 0.03], vec![0.04, 0.05]);
-            assert_eq!(cache.k_scale(0), 0.02);
-            assert_eq!(cache.v_scale(0), 0.04);
-            assert_eq!(cache.k_scale(1), 0.03);
-            assert_eq!(cache.v_scale(1), 0.05);
-
-            // Invalid scales are rejected; previous values are kept.
-            cache.set_kv_scales(0, 0.0, -1.0);
-            assert_eq!(cache.k_scale(0), 0.02);
-            assert_eq!(cache.v_scale(0), 0.04);
-            cache.set_kv_scales(1, f32::NAN, f32::INFINITY);
-            assert_eq!(cache.k_scale(1), 0.03);
-            assert_eq!(cache.v_scale(1), 0.05);
-
-            // Length mismatch is rejected
-            cache.set_all_kv_scales(vec![1.0], vec![1.0]);
-            assert_eq!(cache.k_scale(0), 0.02); // unchanged
+            let mut half = GpuKVCache::new(4, 1, 2, 2, 4, DType::F16).unwrap();
+            assert!(half.k_scales_ptr(0).is_null());
+            assert!(half.set_kv_scales(0, &keys, &values).is_err());
         }
 
         #[test]
@@ -1123,8 +1130,9 @@ mod tests {
             let elems = (num_tokens * num_kv_heads * head_dim) as usize;
             let cache_elems = (num_blocks * num_kv_heads * head_dim * block_size) as usize;
 
-            let k_scale = 0.05_f32;
-            let v_scale = 0.1_f32;
+            // One scale per channel of the single head.
+            let k_scales = [0.05_f32, 0.1, 0.02, 0.5];
+            let v_scales = [0.1_f32, 0.01, 0.3, 0.05];
 
             // Host f16 K/V values (as raw u16 bit patterns) and slot mapping.
             let k_vals = [0.10_f32, -0.30, 6.0, 0.02, -0.07, 0.20, -100.0, 0.0];
@@ -1141,6 +1149,8 @@ mod tests {
             let value_cache = unsafe { gpu_alloc(cache_elems).expect("alloc value") } as *mut i8;
             let new_key = unsafe { gpu_alloc(elems * 2).expect("alloc new_key") } as *mut u16;
             let new_value = unsafe { gpu_alloc(elems * 2).expect("alloc new_value") } as *mut u16;
+            let k_scale_dev = unsafe { gpu_alloc(16).expect("alloc k scales") } as *mut f32;
+            let v_scale_dev = unsafe { gpu_alloc(16).expect("alloc v scales") } as *mut f32;
             let slot_dev = unsafe { gpu_alloc(slots.len() * 8).expect("alloc slots") } as *mut i64;
 
             unsafe {
@@ -1151,6 +1161,9 @@ mod tests {
                     .unwrap();
                 gpu_memcpy_h2d(slot_dev as *mut u8, slots.as_ptr() as *const u8, slots.len() * 8)
                     .unwrap();
+
+                gpu_memcpy_h2d(k_scale_dev as *mut u8, k_scales.as_ptr() as *const u8, 16).unwrap();
+                gpu_memcpy_h2d(v_scale_dev as *mut u8, v_scales.as_ptr() as *const u8, 16).unwrap();
 
                 cache_write_i8_sync(
                     key_cache,
@@ -1163,8 +1176,8 @@ mod tests {
                     head_dim,
                     block_size,
                     num_blocks,
-                    k_scale,
-                    v_scale,
+                    k_scale_dev,
+                    v_scale_dev,
                 )
                 .expect("cache_write_i8_sync failed");
             }
@@ -1189,8 +1202,7 @@ mod tests {
 
             // Verify each written element against the CPU oracle. NHD cache layout:
             // idx = ((block_id*num_kv_heads + kv_head)*head_dim + d)*block_size + off
-            for token in 0..num_tokens as usize {
-                let slot = slots[token];
+            for (token, &slot) in slots.iter().enumerate() {
                 let block_id = slot / block_size;
                 let off = slot % block_size;
                 for d in 0..head_dim as usize {
@@ -1202,12 +1214,12 @@ mod tests {
                     let vf = half::f16::from_f32(v_vals[src]).to_f32();
                     assert_eq!(
                         key_host[cache_idx],
-                        quantize_kv_i8_reference(kf, k_scale),
+                        quantize_kv_i8_reference(kf, k_scales[d]),
                         "key token={token} d={d}"
                     );
                     assert_eq!(
                         val_host[cache_idx],
-                        quantize_kv_i8_reference(vf, v_scale),
+                        quantize_kv_i8_reference(vf, v_scales[d]),
                         "val token={token} d={d}"
                     );
                 }
@@ -1218,6 +1230,8 @@ mod tests {
                 gpu_free(value_cache as *mut u8).unwrap();
                 gpu_free(new_key as *mut u8).unwrap();
                 gpu_free(new_value as *mut u8).unwrap();
+                gpu_free(k_scale_dev as *mut u8).unwrap();
+                gpu_free(v_scale_dev as *mut u8).unwrap();
                 gpu_free(slot_dev as *mut u8).unwrap();
             }
         }
@@ -1275,8 +1289,7 @@ mod tests {
                     gpu_memcpy_d2h(key_host.as_mut_ptr(), key_cache, cache_elems).unwrap();
                     gpu_memcpy_d2h(value_host.as_mut_ptr(), value_cache, cache_elems).unwrap();
                 }
-                for token in 0..num_tokens as usize {
-                    let slot = slots[token];
+                for (token, &slot) in slots.iter().enumerate() {
                     let block = slot / block_size;
                     let offset = slot % block_size;
                     for d in 0..head_dim as usize {

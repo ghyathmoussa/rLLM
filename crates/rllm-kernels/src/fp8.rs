@@ -32,7 +32,10 @@ pub fn float_to_fp8_reference(value: f32, is_e5m2: bool) -> u8 {
         return (sign << 7) | max_value;
     }
 
-    (sign << 7) | ((new_exponent as u8) << mantissa_bits) | (mantissa >> (23 - mantissa_bits)) as u8
+    let magnitude =
+        ((new_exponent as u8) << mantissa_bits) | (mantissa >> (23 - mantissa_bits)) as u8;
+    // E4M3 has no infinities: the pattern above its maximum is NaN.
+    (sign << 7) | magnitude.min(max_value)
 }
 
 /// Decode an FP8 byte using the conversion implemented by the CUDA kernels.
@@ -67,6 +70,10 @@ mod tests {
         assert_eq!(float_to_fp8_reference(1.5, false), 0x3c);
         assert_eq!(float_to_fp8_reference(1.0e10, false), 0x7e);
         assert_eq!(float_to_fp8_reference(-1.0e10, false), 0xfe);
+        // The largest finite value ends where the NaN encoding would begin.
+        assert_eq!(float_to_fp8_reference(479.0, false), 0x7e);
+        assert_eq!(float_to_fp8_reference(500.0, false), 0x7e);
+        assert_eq!(float_to_fp8_reference(-500.0, false), 0xfe);
         assert!((fp8_to_float_reference(0x7e, false) - 448.0).abs() < 1e-6);
         assert!(fp8_to_float_reference(0x7f, false).is_nan());
     }

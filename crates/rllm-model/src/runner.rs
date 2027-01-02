@@ -109,6 +109,13 @@ impl ModelRunner {
             None
         };
 
+        // Precision the checkpoint declares for itself; `config` may override it.
+        let checkpoint_dtype = match &gguf_file_path {
+            Some(path) => crate::gguf_loader::parse_gguf_config(path),
+            None => hf_config::parse_hf_config(&model_dir.join("config.json")),
+        }
+        .ok()
+        .map(|config| config.dtype);
         let (mut config, mut weight_map) = if let Some(ref path) = gguf_file_path {
             let config = match config {
                 Some(config) => config,
@@ -169,6 +176,32 @@ impl ModelRunner {
                 );
                 config.dtype = CoreDType::F32;
             }
+        } else if let Some(dtype) = checkpoint_dtype.filter(|&dtype| dtype != config.dtype) {
+            // The caller asked for another precision than the checkpoint's own.
+            let target = match config.dtype {
+                CoreDType::F16 => Some(candle_core::DType::F16),
+                CoreDType::BF16 => Some(candle_core::DType::BF16),
+                CoreDType::F32 => Some(candle_core::DType::F32),
+                _ => None,
+            };
+            match target {
+                Some(target)
+                    if config.quantization.is_none() && weight_map.quantized.is_empty() =>
+                {
+                    let converted = loader::convert_float_weights(&mut weight_map, target)
+                        .context("converting model weights to the requested dtype")?;
+                    tracing::info!(tensors = converted, dtype = ?target, "converted model weights");
+                }
+                _ => {
+                    tracing::warn!(
+                        requested = ?config.dtype,
+                        checkpoint = ?dtype,
+                        "the requested dtype does not apply to quantized weights; \
+                         keeping the checkpoint's"
+                    );
+                    config.dtype = dtype;
+                }
+            }
         }
 
         tracing::debug!(
@@ -184,8 +217,11 @@ impl ModelRunner {
                 Box::new(LlamaForCausalLM::from_weights(config, weight_map)?)
             }
             "DeepseekV2ForCausalLM" | "DeepseekV3ForCausalLM" | "DeepseekR1ForCausalLM" => {
-                let deepseek_config =
-                    DeepseekForCausalLM::parse_config(&model_dir.join("config.json"))?;
+                let deepseek_config = if let Some(path) = gguf_file_path.as_deref() {
+                    crate::deepseek_gguf::config_from_gguf(path, &config)?
+                } else {
+                    DeepseekForCausalLM::parse_config(&model_dir.join("config.json"))?
+                };
                 Box::new(DeepseekForCausalLM::from_weights(config, deepseek_config, weight_map)?)
             }
             "Qwen2ForCausalLM"
@@ -452,6 +488,192 @@ mod tests {
             &[1, 450, 7483, 310, 3444, 338],
             3681,
         )
+    }
+
+    /// Expected results from an independent implementation of the same file.
+    #[cfg(feature = "cuda")]
+    struct CheckpointReference {
+        env_name: &'static str,
+        architecture: &'static str,
+        prompt: &'static [u32],
+        /// Greedy continuation of `prompt`.
+        tokens: &'static [u32],
+        /// Highest logit at the last prompt position.
+        top_logit: f32,
+        /// Allowed difference from `top_logit`.
+        reference_tolerance: f32,
+        /// Allowed CUDA vs CPU difference at the last prompt position.
+        device_tolerance: f32,
+    }
+
+    /// Compare CUDA and CPU execution of one checkpoint with each other and
+    /// with an external reference.
+    #[cfg(feature = "cuda")]
+    fn checkpoint_reference_parity(reference: &CheckpointReference) -> anyhow::Result<()> {
+        use candle_core::{DType, Device, Tensor};
+
+        let _guard = CUDA_FIXTURE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let env_name = reference.env_name;
+        anyhow::ensure!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for CUDA checkpoint parity tests"
+        );
+        let path = std::env::var(env_name).map_err(|_| anyhow::anyhow!("{env_name} is unset"))?;
+        let prompt = reference.prompt;
+        let run = |device: Device| -> anyhow::Result<Vec<f32>> {
+            let name = if device.is_cuda() { "CUDA" } else { "CPU" };
+            let runner =
+                ModelRunner::from_dir_path_with_device(std::path::Path::new(&path), None, device)?;
+            assert_eq!(runner.config().architecture, reference.architecture);
+            let input = Tensor::new(prompt, runner.device())?.reshape((1, prompt.len()))?;
+            let positions = (0..prompt.len()).collect::<Vec<_>>();
+            let mut cache = vec![None; runner.config().num_layers];
+            let logits = runner
+                .forward(&input, &positions, &mut cache, None)?
+                .narrow(1, prompt.len() - 1, 1)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let generated = runner.generate(prompt, prompt.len() + reference.tokens.len())?;
+            let generated = &generated[prompt.len()..];
+            eprintln!(
+                "{env_name} {name}: {} quantized linears, top logit {top:.4} (reference {:.4}), \
+                 tokens {generated:?}",
+                runner.quantized_layer_count(),
+                reference.top_logit
+            );
+            assert!(
+                (top - reference.top_logit).abs() < reference.reference_tolerance,
+                "{name} top logit {top} differs from reference {}",
+                reference.top_logit
+            );
+            assert_eq!(generated, reference.tokens, "{name} tokens differ from the reference");
+            Ok(logits)
+        };
+        let gpu = run(Device::new_cuda(0)?)?;
+        let cpu = run(Device::Cpu)?;
+        assert_eq!(gpu.len(), cpu.len());
+        let max_error = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("{env_name}: max CUDA vs CPU logit error {max_error:.4}");
+        assert!(
+            max_error < reference.device_tolerance,
+            "CUDA vs CPU max logit error was {max_error}"
+        );
+        Ok(())
+    }
+
+    /// Qwen3-0.6B with Qwen's documented YaRN `rope_scaling` (factor 4,
+    /// original context 32768). Reference: Transformers, F32.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_QWEN3_YARN"]
+    fn qwen3_yarn_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_QWEN3_YARN",
+            architecture: "Qwen3ForCausalLM",
+            prompt: &[785, 6722, 315, 9625, 374],
+            tokens: &[12095, 13, 576, 6722, 315, 15344, 374, 21718],
+            top_logit: 16.3834,
+            reference_tolerance: 0.3,
+            device_tolerance: 0.5,
+        })
+    }
+
+    /// Qwen2.5-0.5B-Instruct with the same YaRN settings. Reference:
+    /// Transformers, F32.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_QWEN25_YARN"]
+    fn qwen25_yarn_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_QWEN25_YARN",
+            architecture: "Qwen2ForCausalLM",
+            prompt: &[785, 6722, 315, 9625, 374],
+            tokens: &[12095, 13, 1084, 374, 279, 7772, 3283, 304],
+            top_logit: 17.0564,
+            reference_tolerance: 0.3,
+            device_tolerance: 0.5,
+        })
+    }
+
+    /// DeepSeek-R1-0528-Qwen3-8B Q4_K_M: a GGUF file whose own metadata
+    /// requests YaRN. Reference: Transformers, F32, on the dequantized GGUF
+    /// weights with the same YaRN settings.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_QWEN3_YARN_GGUF"]
+    fn qwen3_yarn_gguf_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_QWEN3_YARN_GGUF",
+            architecture: "Qwen3ForCausalLM",
+            // "One, two, three, four, five, six,"
+            prompt: &[3966, 11, 1378, 11, 2326, 11, 3040, 11, 4236, 11, 4743, 11],
+            tokens: &[8094, 11, 8063, 11, 11627, 11],
+            top_logit: 34.005,
+            reference_tolerance: 1.0,
+            // Dequantized, rLLM matches Transformers exactly here. Candle's CPU
+            // and CUDA quantized kernels each deviate by about 2 over the
+            // vocabulary (2.17 and 1.91), and by 2.57 from each other.
+            device_tolerance: 3.0,
+        })
+    }
+
+    /// Qwen2.5-0.5B-Instruct Q4_K_M. Its 896-wide rows need zeroed padding in
+    /// Candle's batched CUDA kernels, which run above eight tokens. Reference:
+    /// Transformers, F32, on the dequantized GGUF weights.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_QWEN25_GGUF"]
+    fn qwen25_gguf_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_QWEN25_GGUF",
+            architecture: "Qwen2ForCausalLM",
+            prompt: &[3966, 11, 1378, 11, 2326, 11, 3040, 11, 4236, 11, 4743, 11],
+            tokens: &[8094, 11, 8063, 11, 11627, 11],
+            top_logit: 19.956,
+            reference_tolerance: 1.0,
+            device_tolerance: 1.5,
+        })
+    }
+
+    /// DeepSeek-V2-Lite-Chat Q4_K_M: softmax routing, combined `attn_kv_b`.
+    /// Reference: llama.cpp.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_DEEPSEEK_V2_GGUF"]
+    fn deepseek_v2_gguf_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_DEEPSEEK_V2_GGUF",
+            architecture: "DeepseekV2ForCausalLM",
+            prompt: &[100000, 549, 6077, 280, 7239, 317],
+            tokens: &[8913, 13, 185, 185, 549, 6269, 4706, 317],
+            top_logit: 27.1886,
+            reference_tolerance: 1.0,
+            // Quantized activations differ between Candle's CPU and CUDA
+            // kernels: about 1.3 at most over the vocabulary on an A100, while CUDA
+            // is within 0.49 of its own dequantized F16 result.
+            device_tolerance: 1.5,
+        })
+    }
+
+    /// Moonlight-16B-A3B Q4_K_M: DeepSeek V3 sigmoid routing with correction
+    /// bias, split `attn_k_b`/`attn_v_b`. Reference: llama.cpp.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and RLLM19_DEEPSEEK_V3_GGUF"]
+    fn deepseek_v3_gguf_cuda_checkpoint() -> anyhow::Result<()> {
+        checkpoint_reference_parity(&CheckpointReference {
+            env_name: "RLLM19_DEEPSEEK_V3_GGUF",
+            architecture: "DeepseekV3ForCausalLM",
+            prompt: &[1008, 10484, 318, 15383, 387],
+            // The next llama.cpp step is a tie (16.69 vs 16.67).
+            tokens: &[17374],
+            top_logit: 15.1285,
+            reference_tolerance: 1.0,
+            device_tolerance: 1.0,
+        })
     }
 
     /// Local SafeTensors integration fixture. Set RLLM16_QWEN_AWQ to the

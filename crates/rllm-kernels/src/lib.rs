@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod backend;
 pub mod cache_ops;
+pub mod fast_attention;
 pub mod fp8;
 pub mod fused;
 pub mod quant_matmul;

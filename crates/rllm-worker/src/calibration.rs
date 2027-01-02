@@ -1,13 +1,14 @@
 //! KV cache scale calibration for INT8 quantization.
 //!
-//! Runs a calibration forward pass through the model to compute per-layer
-//! `k_scale` and `v_scale` values. The scales are derived from the absolute
-//! maximum of K/V activations observed during a forward pass with
-//! representative input tokens, following the same approach as vLLM:
+//! Runs a calibration forward pass with representative input tokens and derives
+//! one key and one value scale per layer, KV head and channel:
 //!
 //! ```text
-//! scale[layer] = absmax(K_or_V_activations[layer]) / 127.0
+//! scale[layer][head][channel] = absmax(activations[layer][head][channel]) / 127.0
 //! ```
+//!
+//! A few channels are much larger than the rest, so a scale shared by a layer or
+//! even a head leaves the small channels with only a few INT8 steps.
 
 use std::path::Path;
 
@@ -55,20 +56,24 @@ pub fn validate_calibration_tokens(
     Ok(())
 }
 
-/// Run a calibration forward pass and set per-layer KV scales on the GPU cache.
+/// INT8 key and value scales of one layer, each `[num_kv_heads, head_dim]`.
+pub type LayerScales = (Vec<f32>, Vec<f32>);
+
+/// Run a calibration forward pass and return the scales of every layer, or
+/// `None` when the KV cache is not INT8.
 ///
-/// This must be called after `initialize_kv_cache()` and only when the KV
-/// cache dtype is INT8.
+/// Call this before the KV cache is allocated: the pass needs memory that the
+/// cache would otherwise take.
 #[cfg(feature = "candle-backend")]
-pub fn calibrate_kv_cache(worker: &mut Worker) -> Result<()> {
-    let num_layers = worker.gpu_kv_cache().map(|c| c.num_layers()).unwrap_or(0);
-
-    let is_int8 = worker.gpu_kv_cache().is_some_and(|c| c.dtype() == rllm_core::dtype::DType::INT8);
-
-    if !is_int8 {
+pub fn calibrate_kv_scales(
+    worker: &Worker,
+    spec: &rllm_cache::spec::KVCacheSpec,
+) -> Result<Option<Vec<LayerScales>>> {
+    if spec.dtype != rllm_core::dtype::DType::INT8 {
         tracing::debug!("skipping KV cache calibration: dtype is not INT8");
-        return Ok(());
+        return Ok(None);
     }
+    let num_layers = spec.num_layers;
 
     // Scales from synthetic input clip real activations and corrupt output, so
     // there is no default.
@@ -99,49 +104,73 @@ pub fn calibrate_kv_cache(worker: &mut Worker) -> Result<()> {
     let mut kv_cache = vec![None; num_layers];
 
     // Forward pass populates kv_cache with post-RoPE K and raw V tensors.
-    let _logits = model.forward(&input_ids, &positions, &mut kv_cache, None)?;
+    model.forward(&input_ids, &positions, &mut kv_cache, None)?;
 
-    // Extract absmax per layer and compute scales.
-    let mut k_scales = Vec::with_capacity(num_layers);
-    let mut v_scales = Vec::with_capacity(num_layers);
-
+    let (num_kv_heads, head_dim) = (spec.num_kv_heads, spec.head_dim);
+    let mut scales = Vec::with_capacity(num_layers);
     for (i, kv) in kv_cache.iter().enumerate() {
         let (k, v) = kv.as_ref().ok_or_else(|| {
             anyhow::anyhow!("calibration forward did not populate KV cache for layer {i}")
         })?;
-
-        // K shape: [batch, num_kv_heads, seq_len, head_dim]
-        // V shape: [batch, num_kv_heads, seq_len, head_dim]
-        let k_f32 = k.to_dtype(candle_core::DType::F32)?;
-        let v_f32 = v.to_dtype(candle_core::DType::F32)?;
-
-        let k_absmax = k_f32.flatten_all()?.abs()?.max(0)?.to_scalar::<f32>()?;
-        let v_absmax = v_f32.flatten_all()?.abs()?.max(0)?.to_scalar::<f32>()?;
-
-        // Use the available INT8 range even when activations are smaller than 127.
-        // A unit scale would round most small activations to zero.
-        let k_scale = int8_scale(k_absmax)?;
-        let v_scale = int8_scale(v_absmax)?;
-
-        k_scales.push(k_scale);
-        v_scales.push(v_scale);
-
-        tracing::debug!(layer = i, k_absmax, v_absmax, k_scale, v_scale, "calibrated KV scales");
+        let k_scales = channel_scales(&rotation_magnitude(k)?, num_kv_heads, head_dim)?;
+        let v_scales = channel_scales(v, num_kv_heads, head_dim)?;
+        scales.push((k_scales, v_scales));
     }
 
-    if let Some(gpu_cache) = worker.gpu_kv_cache_mut() {
-        gpu_cache.set_all_kv_scales(k_scales.clone(), v_scales.clone());
-    }
+    // Freed buffers go back to the driver at the next synchronization, which has
+    // to happen before the KV cache is sized and allocated.
+    drop(kv_cache);
+    device.synchronize()?;
 
-    tracing::info!(
-        k_scale_min = k_scales.iter().cloned().fold(f32::INFINITY, f32::min),
-        k_scale_max = k_scales.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
-        v_scale_min = v_scales.iter().cloned().fold(f32::INFINITY, f32::min),
-        v_scale_max = v_scales.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
-        "INT8 KV cache calibration complete"
+    tracing::info!(num_layers = scales.len(), num_kv_heads, head_dim, "INT8 KV cache calibrated");
+    Ok(Some(scales))
+}
+
+/// Bound of each key channel over all rotary positions.
+///
+/// RoPE rotates channel `d` together with `d + head_dim / 2`, so a channel can
+/// reach the length of the pair at positions the calibration did not cover. For
+/// layouts that pair channels differently this is still an upper bound of the
+/// observed values.
+#[cfg(feature = "candle-backend")]
+fn rotation_magnitude(keys: &candle_core::Tensor) -> Result<candle_core::Tensor> {
+    use candle_core::{D, DType};
+    let half = keys.dim(D::Minus1)? / 2;
+    let squares = keys.to_dtype(DType::F32)?.sqr()?;
+    let first = squares.narrow(D::Minus1, 0, half)?;
+    let second = squares.narrow(D::Minus1, half, half)?;
+    let pair = (first + second)?.sqrt()?;
+    Ok(candle_core::Tensor::cat(&[&pair, &pair], D::Minus1)?)
+}
+
+/// INT8 scales `[num_kv_heads, head_dim]` for activations
+/// `[1, num_kv_heads, seq_len, channels]`. Channels the model pads in the cache
+/// (`channels < head_dim`) hold zeros and get a unit scale.
+#[cfg(feature = "candle-backend")]
+fn channel_scales(
+    activations: &candle_core::Tensor,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<Vec<f32>> {
+    let (batch, heads, _, channels) = activations.dims4()?;
+    anyhow::ensure!(
+        batch == 1 && heads == num_kv_heads && channels <= head_dim,
+        "calibration activations {:?} do not match a cache of {num_kv_heads} heads x {head_dim}",
+        activations.dims()
     );
-
-    Ok(())
+    let absmax = activations
+        .to_dtype(candle_core::DType::F32)?
+        .abs()?
+        .max(2)?
+        .squeeze(0)?
+        .to_vec2::<f32>()?;
+    let mut scales = Vec::with_capacity(num_kv_heads * head_dim);
+    for head in absmax {
+        for channel in 0..head_dim {
+            scales.push(int8_scale(head.get(channel).copied().unwrap_or(0.0))?);
+        }
+    }
+    Ok(scales)
 }
 
 #[cfg(feature = "candle-backend")]
@@ -153,14 +182,41 @@ fn int8_scale(absmax: f32) -> Result<f32> {
 }
 
 #[cfg(not(feature = "candle-backend"))]
-pub fn calibrate_kv_cache(_worker: &mut crate::worker::Worker) -> Result<()> {
+pub fn calibrate_kv_scales(
+    _worker: &crate::worker::Worker,
+    _spec: &rllm_cache::spec::KVCacheSpec,
+) -> Result<Option<Vec<LayerScales>>> {
     tracing::debug!("skipping KV cache calibration: candle-backend feature not enabled");
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(all(test, feature = "candle-backend"))]
 mod tests {
-    use super::{int8_scale, validate_calibration_tokens};
+    use candle_core::{Device, Tensor};
+
+    use super::{channel_scales, int8_scale, rotation_magnitude, validate_calibration_tokens};
+
+    #[test]
+    fn each_head_and_channel_gets_its_own_scale() {
+        // Two heads, two positions, two channels; the cache pads a third channel.
+        let values = [1.0f32, -20.0, -2.0, 10.0, 0.5, 0.0, 0.25, 0.0];
+        let values = Tensor::from_slice(&values, (1, 2, 2, 2), &Device::Cpu).unwrap();
+        let scales = channel_scales(&values, 2, 3).unwrap();
+        let expected = [2.0 / 127.0, 20.0 / 127.0, 1.0, 0.5 / 127.0, 1.0, 1.0];
+        for (scale, want) in scales.iter().zip(expected) {
+            assert!((scale - want).abs() < 1e-7, "{scales:?}");
+        }
+        assert!(channel_scales(&values, 4, 2).is_err());
+        assert!(channel_scales(&values, 2, 1).is_err());
+    }
+
+    #[test]
+    fn key_scales_cover_every_rotation_of_a_pair() {
+        // Channels 0 and 2 form one rotary pair, 1 and 3 the other.
+        let keys = Tensor::from_slice(&[3.0f32, 0.0, -4.0, 2.0], (1, 1, 1, 4), &Device::Cpu);
+        let bound = rotation_magnitude(&keys.unwrap()).unwrap();
+        assert_eq!(bound.flatten_all().unwrap().to_vec1::<f32>().unwrap(), [5.0, 2.0, 5.0, 2.0]);
+    }
 
     #[test]
     fn calibration_uses_full_int8_range_for_small_activations() {

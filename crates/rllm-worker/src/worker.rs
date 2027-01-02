@@ -68,6 +68,8 @@ pub struct Worker {
     max_loras: usize,
     max_cpu_loras: usize,
     int8_calibration_tokens: Option<Vec<u32>>,
+    /// Calibrated scales, applied when the INT8 KV cache is allocated.
+    int8_kv_scales: Option<Vec<crate::calibration::LayerScales>>,
 }
 
 impl Worker {
@@ -108,6 +110,7 @@ impl Worker {
             max_loras: 1,
             max_cpu_loras: 8,
             int8_calibration_tokens: None,
+            int8_kv_scales: None,
         }
     }
 
@@ -797,9 +800,11 @@ impl Worker {
         // Always keep at least this many blocks or refuse to start.
         const MIN_GPU_BLOCKS: usize = 256;
 
-        let mut free = self.determine_available_memory()?;
+        let free = self.determine_available_memory()?;
         let lora_reserve = self.lora_gpu_reservation_bytes();
-        free = free.saturating_sub(lora_reserve);
+        let attention_reserve = self
+            .attention_scratch_bytes(spec)
+            .saturating_add(self.graph_attention_scratch_bytes(spec));
 
         // When we can read the total too, bound the whole process to
         // `utilization * total`; otherwise fall back to `utilization * free`.
@@ -814,7 +819,10 @@ impl Worker {
         let util = gpu_memory_utilization.clamp(0.01, 1.0) as f64;
         let budget = (total as f64 * util) as usize; // total process cap
         let already_used = total.saturating_sub(free); // weights + context
-        let kv_budget = budget.saturating_sub(already_used);
+        let kv_budget = budget
+            .saturating_sub(already_used)
+            .saturating_sub(lora_reserve)
+            .saturating_sub(attention_reserve);
         let kv_budget = (kv_budget as f64 * KV_SAFETY_FRACTION) as usize;
 
         let mem_blocks = kv_budget / bytes_per_block;
@@ -829,6 +837,7 @@ impl Worker {
             mem_blocks,
             max_blocks,
             lora_reserve_bytes = lora_reserve,
+            attention_reserve_bytes = attention_reserve,
             chosen_blocks = num_blocks,
             "Profiled KV cache size"
         );
@@ -843,6 +852,41 @@ impl Worker {
         }
 
         Ok(num_blocks)
+    }
+
+    /// Temporary memory one attention layer needs at the longest context.
+    fn attention_scratch_bytes(&self, spec: &KVCacheSpec) -> usize {
+        rllm_kernels::fast_attention::AttentionShape {
+            num_q_heads: self.model_config.num_attention_heads,
+            num_kv_heads: spec.num_kv_heads,
+            head_dim: spec.head_dim,
+            block_size: spec.block_size,
+        }
+        .scratch_bytes(self.model_config.max_model_len)
+    }
+
+    /// Split-attention buffers owned by all configured graph shapes at once.
+    fn graph_attention_scratch_bytes(&self, spec: &KVCacheSpec) -> usize {
+        if !self.cuda_graph_replay_enabled {
+            return 0;
+        }
+        let shape = rllm_kernels::fast_attention::AttentionShape {
+            num_q_heads: self.model_config.num_attention_heads,
+            num_kv_heads: spec.num_kv_heads,
+            head_dim: spec.head_dim,
+            block_size: spec.block_size,
+        };
+        let splits = rllm_kernels::fast_attention::AttentionShape::splits(
+            self.model_config.max_model_len.div_ceil(spec.block_size) * spec.block_size,
+        );
+        self.cuda_graphs
+            .graphs()
+            .iter()
+            .map(|graph| {
+                shape.partial_len(graph.batch_size, splits) * std::mem::size_of::<f32>()
+                    + graph.batch_size * 3 * std::mem::size_of::<i32>()
+            })
+            .sum()
     }
 
     /// Conservative adapter-slot reservation used while sizing the KV cache.
@@ -901,7 +945,7 @@ impl Worker {
         // Allocate physical GPU KV cache when CUDA is available.
         #[cfg(has_cuda)]
         {
-            let cache = GpuKVCache::new(
+            let mut cache = GpuKVCache::new(
                 config.num_blocks,
                 config.spec.num_layers,
                 config.spec.num_kv_heads,
@@ -910,6 +954,9 @@ impl Worker {
                 config.spec.dtype,
             )
             .map_err(|e| anyhow::anyhow!("GPU KV cache allocation failed: {e}"))?;
+            for (layer, (k, v)) in self.int8_kv_scales.iter().flatten().enumerate() {
+                cache.set_kv_scales(layer, k, v)?;
+            }
             tracing::info!(
                 worker_id = self.id,
                 gpu_cache_bytes = cache.total_bytes(),
@@ -925,15 +972,13 @@ impl Worker {
         Ok(())
     }
 
-    /// Run INT8 KV cache scale calibration.
+    /// Measure INT8 KV cache scales with a forward pass over the calibration
+    /// tokens. No-op for other cache dtypes.
     ///
-    /// Runs a forward pass with representative tokens, measures per-layer K/V
-    /// activation absmax, and sets `k_scale`/`v_scale` on the GPU KV cache.
-    /// Only effective when the KV cache dtype is INT8; no-op otherwise.
-    ///
-    /// Must be called after `initialize_kv_cache()`.
-    pub fn calibrate_kv_cache(&mut self) -> Result<()> {
-        crate::calibration::calibrate_kv_cache(self)
+    /// Must be called before `initialize_kv_cache()`, which applies the scales.
+    pub fn calibrate_kv_cache(&mut self, spec: &KVCacheSpec) -> Result<()> {
+        self.int8_kv_scales = crate::calibration::calibrate_kv_scales(self, spec)?;
+        Ok(())
     }
 
     /// Warm up worker kernels and, when explicitly opted in via
@@ -992,10 +1037,19 @@ impl Worker {
             let Some(gpu_cache) = self.gpu_kv_cache.as_ref() else {
                 return Ok(());
             };
+            let Some(cache_config) = self.cache_config.as_ref() else {
+                return Ok(());
+            };
             let device = model.device().clone();
             let vocab_size = self.model_config.vocab_size;
             let max_blocks_per_seq =
                 self.model_config.max_model_len.div_ceil(self.block_size.max(1)).max(1);
+            let attention_shape = rllm_kernels::fast_attention::AttentionShape {
+                num_q_heads: self.model_config.num_attention_heads,
+                num_kv_heads: cache_config.spec.num_kv_heads,
+                head_dim: cache_config.spec.head_dim,
+                block_size: cache_config.spec.block_size,
+            };
             let logits_dtype = match self.model_config.dtype {
                 rllm_core::dtype::DType::F16 => candle_core::DType::F16,
                 rllm_core::dtype::DType::BF16 => candle_core::DType::BF16,
@@ -1017,6 +1071,7 @@ impl Worker {
                 let bufs = match crate::model_runner::CudaGraphDecodeBuffers::new(
                     bs,
                     max_blocks_per_seq,
+                    &attention_shape,
                     vocab_size,
                     logits_dtype,
                     &device,
@@ -2060,5 +2115,272 @@ mod cuda_graph_lifecycle_tests {
         graph_worker.sleep(1)?;
         assert_eq!(graph_worker.cuda_graphs.num_captured(), 0);
         Ok(())
+    }
+    #[cfg(all(has_cuda, feature = "candle-backend"))]
+    mod v19 {
+        use rllm_core::dtype::DType;
+
+        use super::*;
+
+        /// Most sequences in one batch. Each owns 40 cache blocks, 640 tokens.
+        const MAX_BATCH: usize = 8;
+
+        /// Load the checkpoint, in `dtype` instead of its own precision if given.
+        fn load_worker(dtype: Option<DType>) -> anyhow::Result<Worker> {
+            let dir = std::env::var("RLLM17_MODEL_DIR")?;
+            let mut cfg = rllm_model::hf_config::parse_hf_config(
+                &std::path::Path::new(&dir).join("config.json"),
+            )?;
+            cfg.model_id = dir;
+            cfg.dtype = dtype.unwrap_or(cfg.dtype);
+            anyhow::ensure!(cfg.max_model_len >= 528 && cfg.vocab_size > 64);
+            let mut worker = Worker::new(0, cfg, Device::cuda(0), 16);
+            worker.set_cuda_graph_replay_enabled(false);
+            worker.load_model_weights()?;
+            Ok(worker)
+        }
+
+        fn cache(worker: &mut Worker, dtype: DType) -> anyhow::Result<KVCacheConfig> {
+            let cfg = worker.model_config();
+            let config = KVCacheConfig {
+                num_blocks: 40 * MAX_BATCH,
+                spec: KVCacheSpec {
+                    block_size: 16,
+                    num_layers: cfg.num_layers,
+                    num_kv_heads: cfg.num_kv_heads,
+                    head_dim: cfg.head_dim,
+                    dtype,
+                    sliding_window: None,
+                },
+            };
+            if dtype == DType::INT8 {
+                let path = std::env::var("RLLM19_CALIBRATION_TOKENS")?;
+                worker.set_int8_calibration_tokens(crate::calibration::load_calibration_tokens(
+                    std::path::Path::new(&path),
+                )?)?;
+                worker.calibrate_kv_cache(&config.spec)?;
+            }
+            worker.initialize_kv_cache(&config)?;
+            Ok(config)
+        }
+
+        fn batch(start: usize, count: usize, size: usize) -> crate::batch::InputBatch {
+            batch_with(start, count, size, 11)
+        }
+
+        /// The first sequence is the same for any `salt`; its neighbours are not.
+        fn batch_with(
+            start: usize,
+            count: usize,
+            size: usize,
+            salt: usize,
+        ) -> crate::batch::InputBatch {
+            let mut b = decode_batch_for((0..size).map(|_| RequestId::new()).collect());
+            b.token_ids = (0..size)
+                .flat_map(|seq| {
+                    (start..start + count).map(move |p| 1 + ((p * 7 + seq * salt) % 63) as u32)
+                })
+                .collect();
+            b.positions =
+                (0..size).flat_map(|_| (start..start + count).map(|p| p as u32)).collect();
+            b.seq_lens = vec![(start + count) as u32; size];
+            b.tokens_per_seq = vec![count; size];
+            b.is_prefill = vec![count > 1; size];
+            b.num_prefill_tokens = if count > 1 { count * size } else { 0 };
+            b.num_decode_tokens = if count == 1 { size } else { 0 };
+            b.max_num_blocks_per_seq = (start + count).div_ceil(16);
+            b.block_tables = (0..size)
+                .map(|seq| {
+                    (0..b.max_num_blocks_per_seq).map(|block| (seq * 40 + block) as u32).collect()
+                })
+                .collect();
+            b.slot_mappings = (0..size)
+                .flat_map(|seq| (start..start + count).map(move |p| (seq * 640 + p) as i64))
+                .collect();
+            b
+        }
+
+        fn host(tensor: candle_core::Tensor) -> anyhow::Result<Vec<f32>> {
+            Ok(tensor
+                .to_device(&candle_core::Device::Cpu)?
+                .to_dtype(candle_core::DType::F32)?
+                .flatten_all()?
+                .to_vec1()?)
+        }
+
+        fn eager(worker: &Worker, b: &crate::batch::InputBatch) -> anyhow::Result<Vec<f32>> {
+            let mut meta = worker.model_runner().build_attention_metadata(b);
+            meta.logit_positions =
+                Some((1..=b.num_seqs).map(|s| s * b.tokens_per_seq[0] - 1).collect());
+            let dev = worker.worker_model_device().unwrap();
+            let ids = candle_core::Tensor::new(b.token_ids.as_slice(), dev)?
+                .reshape((1, b.token_ids.len()))?;
+            let pos = b.positions.iter().map(|&p| p as usize).collect::<Vec<_>>();
+            host(worker.forward_paged_batch(&ids, &pos, &meta, None)?)
+        }
+
+        /// How far the logits `b` of one token are from `a`.
+        struct Drift {
+            max_error: f32,
+            /// Error norm relative to the spread of `a`: about 1 for unrelated logits.
+            relative: f32,
+            top_changed: bool,
+        }
+
+        fn compare(label: &str, a: &[f32], b: &[f32]) -> Drift {
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().chain(b).all(|v| v.is_finite()), "{label}: NaN/Inf");
+            let top_and_gap = |row: &[f32]| {
+                let top = (0..row.len()).max_by(|&i, &j| row[i].total_cmp(&row[j])).unwrap();
+                let second = (0..row.len()).filter(|&i| i != top).map(|i| row[i]);
+                (top, row[top] - second.fold(f32::NEG_INFINITY, f32::max))
+            };
+            let ((top_a, gap_a), (top_b, gap_b)) = (top_and_gap(a), top_and_gap(b));
+            let mean = a.iter().sum::<f32>() / a.len() as f32;
+            let norm = |values: &mut dyn Iterator<Item = f32>| values.map(|v| v * v).sum::<f32>();
+            let spread = norm(&mut a.iter().map(|v| v - mean)).sqrt();
+            let drift = Drift {
+                max_error: a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max),
+                relative: norm(&mut a.iter().zip(b).map(|(a, b)| a - b)).sqrt() / spread,
+                top_changed: top_a != top_b,
+            };
+            println!(
+                "{label}: max_logit_difference={} relative={:.5} top1_top2_gap={gap_a}/{gap_b} \
+                 top_changed={}",
+                drift.max_error, drift.relative, drift.top_changed
+            );
+            drift
+        }
+
+        fn prompt(
+            worker: &mut Worker,
+            config: &KVCacheConfig,
+            chunks: &[usize],
+            size: usize,
+            salt: usize,
+        ) -> anyhow::Result<Vec<f32>> {
+            // Reallocation retains the worker's calibrated INT8 scales.
+            worker.initialize_kv_cache(config)?;
+            let mut start = 0;
+            let mut logits = Vec::new();
+            for &count in chunks {
+                logits = eager(worker, &batch_with(start, count, size, salt))?;
+                start += count;
+            }
+            logits.truncate(worker.model_config().vocab_size);
+            Ok(logits)
+        }
+
+        /// Separates rounding from logic errors when a request shares its batch.
+        ///
+        /// Rounding depends on the shape of a batch but not on its contents, so
+        /// replacing the neighbours' tokens must not change a single bit. Changing
+        /// the batch size does change rounding: drift must then shrink with the
+        /// model's precision. Lossy caches keep more of it because a tiny change
+        /// can move a stored value by a whole quantization step.
+        #[test]
+        #[ignore = "requires NVIDIA GPU, RLLM17_MODEL_DIR and RLLM19_CALIBRATION_TOKENS"]
+        fn paged_logits_batch_split_and_attention_diagnostics() -> anyhow::Result<()> {
+            let mut failures = Vec::new();
+            for model_dtype in [None, Some(DType::F32)] {
+                let mut worker = load_worker(model_dtype)?;
+                for dtype in [DType::F16, DType::FP8E4M3, DType::FP8E5M2, DType::INT8] {
+                    let cfg = cache(&mut worker, dtype)?;
+                    let name = format!("model {:?}, cache {dtype:?}", worker.model_config().dtype);
+                    let mut check = |case: String, a: &[f32], b: &[f32], limit: f32| {
+                        let label = format!("{name}, {case}");
+                        let drift = compare(&label, a, b);
+                        if drift.relative.is_nan() || drift.relative > limit {
+                            failures.push(format!("{label}: {} > {limit}", drift.relative));
+                        }
+                    };
+                    // Splitting a prompt changes the attention arithmetic, which
+                    // stays F16, and a lossy cache amplifies that.
+                    let split_limit = if dtype == DType::F16 { 0.05 } else { 0.25 };
+                    // About five times the 0.0022 measured on an A100.
+                    let exact = model_dtype.is_some() && dtype == DType::F16;
+                    let batch_limit = if exact { 0.01 } else { split_limit };
+
+                    let whole = prompt(&mut worker, &cfg, &[32], 1, 11)?;
+                    let repeat = prompt(&mut worker, &cfg, &[32], 1, 11)?;
+                    check("unchanged repeat".into(), &whole, &repeat, 0.0);
+
+                    // A prompt alone, then prompt and decode steps, each against
+                    // the same steps with neighbours.
+                    for chunks in [&[32][..], &[32, 1, 1, 1, 1, 1, 1, 1, 1]] {
+                        let alone = prompt(&mut worker, &cfg, chunks, 1, 11)?;
+                        for size in [2, MAX_BATCH] {
+                            let batched = prompt(&mut worker, &cfg, chunks, size, 11)?;
+                            let case = format!("batch of {size}, {} steps", chunks.len());
+                            check(case, &alone, &batched, batch_limit);
+                            let others = prompt(&mut worker, &cfg, chunks, size, 29)?;
+                            let case = format!("other neighbours, batch of {size}");
+                            check(case, &batched, &others, 0.0);
+                        }
+                    }
+                    for chunks in [&[16, 16][..], &[8, 8, 8, 8], &[5, 5, 5, 5, 5, 7]] {
+                        let split = prompt(&mut worker, &cfg, chunks, 1, 11)?;
+                        check(format!("split {chunks:?}"), &whole, &split, split_limit);
+                    }
+                    // Just below and at GEMM_MIN_TOKENS for the last chunk.
+                    let seven = prompt(&mut worker, &cfg, &[25, 7], 1, 11)?;
+                    let eight = prompt(&mut worker, &cfg, &[24, 8], 1, 11)?;
+                    check("last chunk 7 or 8".into(), &seven, &eight, split_limit);
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires NVIDIA GPU, RLLM17_MODEL_DIR and RLLM19_CALIBRATION_TOKENS"]
+        fn graph_decode_cache_formats_and_boundaries() -> anyhow::Result<()> {
+            let mut worker = load_worker(None)?;
+            let mut eager_worker = load_worker(None)?;
+            worker.cuda_graphs =
+                crate::model_runner::CudaGraphCapture::with_batch_sizes(vec![1, 2]);
+            for dtype in [DType::F16, DType::FP8E4M3, DType::FP8E5M2, DType::INT8] {
+                let cfg = cache(&mut worker, dtype)?;
+                eager_worker.int8_kv_scales = worker.int8_kv_scales.clone();
+                for size in [1, 2] {
+                    eager_worker.initialize_kv_cache(&cfg)?;
+                    worker.initialize_kv_cache(&cfg)?;
+                    worker.set_cuda_graph_replay_enabled(true);
+                    worker.warm_up()?;
+                    assert_eq!(worker.cuda_graphs.num_captured(), 2);
+                    eager(&worker, &batch(0, 248, size))?;
+                    eager(&eager_worker, &batch(0, 248, size))?;
+                    let mut changed = 0;
+                    for position in 248..=520 {
+                        let b = batch(position, 1, size);
+                        // Independent KV histories, identical input tokens and scales.
+                        let expected = eager(&eager_worker, &b)?;
+                        let actual = host(
+                            worker
+                                .try_replay_cuda_graph_decode(&b)
+                                .map_err(|r| anyhow::anyhow!("expected replay, got {r}"))?,
+                        )?;
+                        let vocab = worker.model_config().vocab_size;
+                        for (a, b) in expected.chunks(vocab).zip(actual.chunks(vocab)) {
+                            let label = format!("{dtype:?} bs={size} position={position}");
+                            let drift = compare(&label, a, b);
+                            // Both run the same kernels: allow two rounding steps of
+                            // the largest logit, and a new top token only on a tie.
+                            let peak = a.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
+                            let step = match worker.model_config().dtype {
+                                DType::F32 => 1e-5,
+                                DType::BF16 => 1.0 / 128.0,
+                                _ => 1.0 / 1024.0,
+                            };
+                            assert!(drift.max_error <= 2.0 * step * peak, "{label}: graph differs");
+                            changed += usize::from(drift.top_changed);
+                        }
+                    }
+                    println!("{dtype:?} bs={size}: {changed} near-tied top tokens changed");
+                    worker.set_cuda_graph_replay_enabled(false);
+                }
+            }
+            Ok(())
+        }
     }
 }

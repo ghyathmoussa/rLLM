@@ -25,6 +25,8 @@ struct HfConfigJson {
     max_position_embeddings: Option<usize>,
     rope_theta: Option<f64>,
     torch_dtype: Option<String>,
+    /// Newer name of `torch_dtype`. Some checkpoints carry both.
+    dtype: Option<serde_json::Value>,
     head_dim: Option<usize>,
     hidden_act: Option<String>,
     rms_norm_eps: Option<f64>,
@@ -74,7 +76,8 @@ pub fn parse_hf_config(path: &Path) -> Result<ModelConfig> {
 
     validate_config(&architecture, hidden_size, num_attention_heads, num_kv_heads, head_dim)?;
 
-    let dtype = match hf.torch_dtype.as_deref() {
+    let declared = hf.torch_dtype.as_deref().or(hf.dtype.as_ref().and_then(|v| v.as_str()));
+    let dtype = match declared {
         Some("float16") | Some("fp16") => DType::F16,
         Some("bfloat16") | Some("bf16") => DType::BF16,
         Some("float32") | Some("fp32") => DType::F32,

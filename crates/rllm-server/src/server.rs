@@ -547,8 +547,18 @@ fn build_runtime_blocking(model_ref: &str, args: &ServeArgs) -> Result<ModelRunt
     };
     let transformer_layer_count = actual_model_config.num_layers;
 
+    let max_model_len = servable_model_len(model_config.max_model_len, num_gpu_blocks);
+    if max_model_len < model_config.max_model_len {
+        tracing::warn!(
+            requested = model_config.max_model_len,
+            max_model_len,
+            num_gpu_blocks,
+            "the KV cache is smaller than one full-length sequence; limiting the context length. \
+             Raise --gpu-memory-utilization or use a smaller --kv-cache-dtype for longer contexts"
+        );
+    }
     let mut scheduler =
-        Scheduler::new(scheduler_config, &cache_config, num_gpu_blocks, model_config.max_model_len);
+        Scheduler::new(scheduler_config, &cache_config, num_gpu_blocks, max_model_len);
 
     scheduler.set_max_loras(args.max_loras);
     let device = worker_device.to_string();
@@ -779,6 +789,13 @@ fn cache_config(args: &ServeArgs, model_config: &ModelConfig) -> Result<CacheCon
 #[cfg(test)]
 mod tests {
     use rllm_core::config::QuantizationKind;
+
+    #[test]
+    fn context_length_is_limited_to_what_the_cache_holds() {
+        assert_eq!(servable_model_len(4096, 257), 4096);
+        assert_eq!(servable_model_len(65536, 2628), 2627 * BLOCK_SIZE);
+        assert_eq!(servable_model_len(4096, 0), 0);
+    }
 
     use super::*;
 
@@ -2055,6 +2072,195 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anthropic_stream_times_out_and_aborts_stalled_request() {
+        use tokio_stream::StreamExt;
+
+        let (mut state, exec_state) = test_state_with_scripts(vec![vec![3, 0]], None);
+        state.request_timeout_secs = 1;
+        exec_state.lock().unwrap().step_delay = Some(Duration::from_secs(3));
+        let mut router = build_router(state);
+        let response = post_json(
+            &mut router,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let events = tokio::time::timeout(Duration::from_millis(1800), async {
+            let mut events = String::new();
+            while let Some(frame) = body.next().await {
+                events.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+                if events.contains("event: error") {
+                    break;
+                }
+            }
+            events
+        })
+        .await
+        .expect("stalled Anthropic stream did not time out");
+        assert!(events.contains("event: error"), "{events}");
+        assert!(events.contains("request timed out"), "{events}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let aborted = {
+                let guard = exec_state.lock().unwrap();
+                guard.submissions.len() == 1
+                    && guard.aborted.contains(&guard.submissions[0].request_id)
+            };
+            if aborted {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "Anthropic request was not aborted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_chat_stream_times_out_and_aborts_stalled_request() {
+        use tokio_stream::StreamExt;
+
+        use crate::grpc::pb::{self, inference_service_server::InferenceService};
+
+        let (mut state, exec_state) = test_state_with_scripts(vec![vec![3, 0]], None);
+        state.request_timeout_secs = 1;
+        exec_state.lock().unwrap().step_delay = Some(Duration::from_secs(3));
+        let service = grpc::GrpcInferenceService::new(state);
+        let request = pb::ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![pb::ChatMessage {
+                role: "user".into(),
+                content: Some("hello".into()),
+                ..Default::default()
+            }],
+            max_tokens: Some(4),
+            ..Default::default()
+        };
+        let mut stream = service
+            .stream_chat_completion(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(stream.next().await.unwrap().is_ok());
+        let error = tokio::time::timeout(Duration::from_millis(1800), stream.next())
+            .await
+            .expect("stalled gRPC chat stream did not time out")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let aborted = {
+                let guard = exec_state.lock().unwrap();
+                guard.submissions.len() == 1
+                    && guard.aborted.contains(&guard.submissions[0].request_id)
+            };
+            if aborted {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "gRPC chat request was not aborted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_completion_stream_times_out_and_aborts_stalled_request() {
+        use tokio_stream::StreamExt;
+
+        use crate::grpc::pb::{self, inference_service_server::InferenceService};
+
+        let (mut state, exec_state) = test_state_with_scripts(vec![vec![3, 0]], None);
+        state.request_timeout_secs = 1;
+        exec_state.lock().unwrap().step_delay = Some(Duration::from_secs(3));
+        let service = grpc::GrpcInferenceService::new(state);
+        let request = pb::CompletionRequest {
+            model: "test-model".into(),
+            prompt: "hello".into(),
+            max_tokens: Some(4),
+            ..Default::default()
+        };
+        let mut stream =
+            service.stream_completion(tonic::Request::new(request)).await.unwrap().into_inner();
+        let error = tokio::time::timeout(Duration::from_millis(1800), stream.next())
+            .await
+            .expect("stalled gRPC completion stream did not time out")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let aborted = {
+                let guard = exec_state.lock().unwrap();
+                guard.submissions.len() == 1
+                    && guard.aborted.contains(&guard.submissions[0].request_id)
+            };
+            if aborted {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "gRPC completion request was not aborted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_generation_methods_reject_context_limit_before_executor() {
+        use tokio_stream::StreamExt;
+
+        use crate::grpc::pb::{self, inference_service_server::InferenceService};
+
+        let (state, exec_state) = test_state_with_scripts(vec![], None);
+        let service = grpc::GrpcInferenceService::new(state);
+        let prompt = "hello ".repeat(256);
+        let chat = || pb::ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![pb::ChatMessage {
+                role: "user".into(),
+                content: Some(prompt.clone()),
+                ..Default::default()
+            }],
+            max_tokens: Some(4),
+            ..Default::default()
+        };
+        let completion = || pb::CompletionRequest {
+            model: "test-model".into(),
+            prompt: prompt.clone(),
+            max_tokens: Some(4),
+            ..Default::default()
+        };
+
+        let chat_error = service.chat_completion(tonic::Request::new(chat())).await.unwrap_err();
+        assert_eq!(chat_error.code(), tonic::Code::InvalidArgument);
+        assert!(chat_error.message().contains("256"));
+        let text_error = service.completion(tonic::Request::new(completion())).await.unwrap_err();
+        assert_eq!(text_error.code(), tonic::Code::InvalidArgument);
+        assert!(text_error.message().contains("256"));
+
+        let mut chat_stream =
+            service.stream_chat_completion(tonic::Request::new(chat())).await.unwrap().into_inner();
+        let chat_stream_error = chat_stream.next().await.unwrap().unwrap_err();
+        assert_eq!(chat_stream_error.code(), tonic::Code::InvalidArgument);
+        assert!(chat_stream_error.message().contains("256"));
+
+        let mut text_stream = service
+            .stream_completion(tonic::Request::new(completion()))
+            .await
+            .unwrap()
+            .into_inner();
+        let text_stream_error = text_stream.next().await.unwrap().unwrap_err();
+        assert_eq!(text_stream_error.code(), tonic::Code::InvalidArgument);
+        assert!(text_stream_error.message().contains("256"));
+        assert!(exec_state.lock().unwrap().submissions.is_empty());
+    }
+
     #[tokio::test]
     async fn beam_search_http_chat_and_completions_cardinality_finish_and_speculative_gating() {
         let default_spec = rllm_core::request::SpeculativeDecodingConfig::default();
@@ -2264,7 +2470,14 @@ fn kv_cache_config(model_config: &ModelConfig, args: &ServeArgs) -> Result<KVCac
 
 fn num_cache_blocks(args: &ServeArgs, max_model_len: usize) -> usize {
     let blocks_per_seq = max_model_len.div_ceil(BLOCK_SIZE).max(1);
-    args.max_num_seqs.saturating_mul(blocks_per_seq).max(1)
+    // The block pool keeps one block back as its null block.
+    args.max_num_seqs.saturating_mul(blocks_per_seq).saturating_add(1)
+}
+
+/// Longest sequence the KV cache can hold. A longer one could never finish: it
+/// would be preempted and recomputed until the request times out.
+fn servable_model_len(max_model_len: usize, num_blocks: usize) -> usize {
+    max_model_len.min(num_blocks.saturating_sub(1).saturating_mul(BLOCK_SIZE))
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -2522,9 +2735,10 @@ async fn chat_completions_handler(
     {
         Ok(p) => p,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to render chat template");
             return typed_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to render chat template: {e}"),
+                "An internal error occurred while processing your request.",
                 "internal_error",
                 started,
             );
@@ -2533,9 +2747,10 @@ async fn chat_completions_handler(
     let token_ids = match runtime.tokenizer.encode(prompt.clone(), false).await {
         Ok(ids) => ids,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to tokenize chat prompt");
             return typed_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to tokenize chat prompt: {e}"),
+                "An internal error occurred while processing your request.",
                 "internal_error",
                 started,
             );
@@ -2586,9 +2801,10 @@ async fn chat_completions_handler(
             let receiver = match runtime.engine.add_request_stream(inference_req) {
                 Ok(rx) => rx,
                 Err(e) => {
+                    tracing::error!(error = ?e, "failed to submit chat stream request");
                     return typed_error_response(
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("failed to submit stream request: {e}"),
+                        "An internal error occurred while processing your request.",
                         "internal_error",
                         started,
                     );
@@ -3047,9 +3263,10 @@ async fn completions_handler(
     let tokenized = match tokenize_completion_prompts(&runtime, prompts).await {
         Ok(tokenized) => tokenized,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to tokenize completion prompt");
             return typed_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to tokenize completion prompt: {e}"),
+                "An internal error occurred while processing your request.",
                 "internal_error",
                 started,
             );
@@ -3096,9 +3313,10 @@ async fn completions_handler(
                 let receiver = match runtime.engine.add_request_stream(inference_req) {
                     Ok(rx) => rx,
                     Err(e) => {
+                        tracing::error!(error = ?e, "failed to submit completion stream request");
                         return typed_error_response(
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("failed to submit stream request: {e}"),
+                            "An internal error occurred while processing your request.",
                             "internal_error",
                             started,
                         );
@@ -3355,14 +3573,14 @@ fn split_unicode_stop() {
     assert_eq!(d.delta("hi終止more", true), "");
     assert_eq!(d.matched.as_deref(), Some("終止"));
 }
-struct AbortOnDrop {
+pub(crate) struct AbortOnDrop {
     engine: Arc<AsyncLLMEngine>,
     request_ids: Vec<RequestId>,
     finished: Vec<bool>,
 }
 
 impl AbortOnDrop {
-    fn new(engine: Arc<AsyncLLMEngine>, capacity: usize) -> Self {
+    pub(crate) fn new(engine: Arc<AsyncLLMEngine>, capacity: usize) -> Self {
         Self {
             engine,
             request_ids: Vec::with_capacity(capacity),
@@ -3370,18 +3588,18 @@ impl AbortOnDrop {
         }
     }
 
-    fn push(&mut self, request_id: RequestId) {
+    pub(crate) fn push(&mut self, request_id: RequestId) {
         self.request_ids.push(request_id);
         self.finished.push(false);
     }
 
-    fn mark_finished(&mut self, index: usize) {
+    pub(crate) fn mark_finished(&mut self, index: usize) {
         if let Some(done) = self.finished.get_mut(index) {
             *done = true;
         }
     }
 
-    fn abort_all_unfinished(&mut self) {
+    pub(crate) fn abort_all_unfinished(&mut self) {
         for (request_id, done) in self.request_ids.iter().zip(self.finished.iter_mut()) {
             if !*done {
                 let _ = self.engine.abort_request(*request_id);

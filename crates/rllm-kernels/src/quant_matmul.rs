@@ -351,6 +351,7 @@ mod stubs {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(has_cuda))]
     use super::*;
 
     #[cfg(not(has_cuda))]

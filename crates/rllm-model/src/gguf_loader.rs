@@ -1,13 +1,16 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
 use candle_core::{
-    Device,
-    quantized::gguf_file::{Content, Value},
+    Device, Shape,
+    quantized::{
+        GgmlDType, QStorage, QTensor,
+        gguf_file::{Content, Value},
+    },
 };
 use rllm_core::config::{ModelConfig, QuantizationConfig, QuantizationKind, TokenizerMode};
 
-use crate::loader::WeightMap;
+use crate::{deepseek_gguf, loader::WeightMap};
 
 fn get_metadata_string(metadata: &HashMap<String, Value>, key: &str) -> Option<String> {
     metadata.get(key).and_then(|v| v.to_string().ok().map(|s| s.to_string()))
@@ -53,7 +56,8 @@ pub fn parse_gguf_config(path: &Path) -> Result<ModelConfig> {
     if num_attention_heads == 0 {
         anyhow::bail!("GGUF attention head count must be greater than zero");
     }
-    let head_dim =
+    let mut num_kv_heads = num_kv_heads;
+    let mut head_dim =
         get_metadata_val_as_u64(&content.metadata, &format!("{arch}.attention.key_length"))
             .map(|value| value as usize)
             .unwrap_or(hidden_size / num_attention_heads);
@@ -65,6 +69,13 @@ pub fn parse_gguf_config(path: &Path) -> Result<ModelConfig> {
         "qwen3" => "Qwen3ForCausalLM".to_string(),
         "qwen2moe" => "Qwen2MoeForCausalLM".to_string(),
         "qwen3moe" => "Qwen3MoeForCausalLM".to_string(),
+        deepseek_gguf::ARCHITECTURE => {
+            // MLA caches expanded per-head keys, so it has no grouped KV heads.
+            let (architecture, mla_head_dim) = deepseek_gguf::core_architecture(&content.metadata)?;
+            head_dim = mla_head_dim;
+            num_kv_heads = num_attention_heads;
+            architecture
+        }
         other => anyhow::bail!("unsupported GGUF architecture '{other}'"),
     };
 
@@ -136,6 +147,15 @@ pub fn map_gguf_name_to_hf(gguf_name: &str) -> String {
                 "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight",
                 "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
                 "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
+                "attn_q_a.weight" => "self_attn.q_a_proj.weight",
+                "attn_q_a_norm.weight" => "self_attn.q_a_layernorm.weight",
+                "attn_q_b.weight" => "self_attn.q_b_proj.weight",
+                "attn_kv_a_mqa.weight" => "self_attn.kv_a_proj_with_mqa.weight",
+                "attn_kv_a_norm.weight" => "self_attn.kv_a_layernorm.weight",
+                "attn_kv_b.weight" => "self_attn.kv_b_proj.weight",
+                "attn_k_b.weight" => "self_attn.k_b_proj.weight",
+                "attn_v_b.weight" => "self_attn.v_b_proj.weight",
+                "exp_probs_b.bias" | "exp_probs_b" => "mlp.gate.e_score_correction_bias",
                 "attn_norm.weight" => "input_layernorm.weight",
                 "ffn_norm.weight" => "post_attention_layernorm.weight",
                 other => other,
@@ -147,34 +167,90 @@ pub fn map_gguf_name_to_hf(gguf_name: &str) -> String {
     gguf_name.to_string()
 }
 
+/// Tensors that stay quantized and run through a GGUF linear layer. DeepSeek's
+/// split `k_b_proj`/`v_b_proj` tensors are merged into one dense matrix instead.
+fn is_quantized_linear_name(hf_name: &str) -> bool {
+    if hf_name.ends_with(".k_b_proj.weight") || hf_name.ends_with(".v_b_proj.weight") {
+        return false;
+    }
+    hf_name.ends_with("_proj.weight")
+        || hf_name.ends_with(".kv_a_proj_with_mqa.weight")
+        || hf_name == "lm_head.weight"
+}
+
+/// Elements Candle's batched CUDA kernels may read past the end of a matrix.
+const CUDA_MATRIX_PADDING: usize = 512;
+
+/// Build a quantized matrix on `device` from raw GGUF blocks.
+///
+/// Candle's CUDA matmul kernels read past the last row when the row width is
+/// not a multiple of their stride. Candle reserves that padding but leaves it
+/// uninitialized, which yields NaN or run-to-run differences, so zeroed blocks
+/// are uploaded as part of the data.
+pub(crate) fn quantized_matrix(
+    data: &[u8],
+    dtype: GgmlDType,
+    shape: impl Into<Shape>,
+    device: &Device,
+) -> candle_core::Result<QTensor> {
+    let storage = if device.is_cuda() {
+        let mut padded = data.to_vec();
+        let padding_blocks = CUDA_MATRIX_PADDING.div_ceil(dtype.block_size());
+        padded.resize(data.len() + padding_blocks * dtype.type_size(), 0);
+        // Candle frees an owned buffer before reading it, so pass a borrow.
+        QStorage::from_data(Cow::Borrowed(&padded), device, dtype)?
+    } else {
+        QStorage::from_data(Cow::Borrowed(data), device, dtype)?
+    };
+    QTensor::new(storage, shape)
+}
+
 pub fn load_gguf_weights(path: &Path, device: &Device) -> Result<WeightMap> {
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("opening GGUF file {}", path.display()))?;
     let content =
         Content::read(&mut file).map_err(|e| anyhow::anyhow!("reading GGUF content: {e}"))?;
 
+    let is_deepseek = get_metadata_string(&content.metadata, "general.architecture").as_deref()
+        == Some(deepseek_gguf::ARCHITECTURE);
     let mut weights = HashMap::new();
     let mut gguf_weights = HashMap::new();
 
     for name in content.tensor_infos.keys() {
+        let mut hf_name = map_gguf_name_to_hf(name);
+        if is_deepseek {
+            hf_name = deepseek_gguf::map_name(hf_name);
+            if let Some((prefix, projection)) = deepseek_gguf::stacked_expert_projection(&hf_name) {
+                // Read to the CPU so the stacked tensor never occupies GPU memory.
+                let stacked = content
+                    .tensor(&mut file, name, &Device::Cpu)
+                    .map_err(|e| anyhow::anyhow!("loading GGUF tensor {name}: {e}"))?;
+                let experts = deepseek_gguf::split_experts(&stacked, device)
+                    .with_context(|| format!("splitting GGUF tensor {name}"))?;
+                for (expert, matrix) in experts.into_iter().enumerate() {
+                    gguf_weights
+                        .insert(format!("{prefix}.experts.{expert}.{projection}.weight"), matrix);
+                }
+                continue;
+            }
+        }
         let qtensor = content
-            .tensor(&mut file, name, device)
+            .tensor(&mut file, name, &Device::Cpu)
             .map_err(|e| anyhow::anyhow!("loading GGUF tensor {name}: {e}"))?;
 
-        let hf_name = map_gguf_name_to_hf(name);
+        let is_quantized =
+            !matches!(qtensor.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16);
 
-        let is_quantized = !matches!(
-            qtensor.dtype(),
-            candle_core::quantized::GgmlDType::F32
-                | candle_core::quantized::GgmlDType::F16
-                | candle_core::quantized::GgmlDType::BF16
-        );
-
-        let should_keep_quantized =
-            is_quantized && (hf_name.ends_with("_proj.weight") || hf_name == "lm_head.weight");
+        let should_keep_quantized = is_quantized && is_quantized_linear_name(&hf_name);
 
         if should_keep_quantized {
-            gguf_weights.insert(hf_name, Arc::new(qtensor));
+            let matrix = if device.is_cpu() {
+                qtensor
+            } else {
+                quantized_matrix(&qtensor.data()?, qtensor.dtype(), qtensor.shape(), device)
+                    .with_context(|| format!("uploading GGUF tensor {name}"))?
+            };
+            gguf_weights.insert(hf_name, Arc::new(matrix));
         } else {
             let tensor = qtensor
                 .dequantize(device)
@@ -195,6 +271,46 @@ pub fn load_gguf_weights(path: &Path, device: &Device) -> Result<WeightMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row widths that are not a multiple of the kernel stride make Candle read
+    /// past the last row. Freed NaN buffers stand in for dirty device memory.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA; set RLLM_REQUIRE_CUDA=1"]
+    fn cuda_matmul_ignores_memory_past_the_last_row() -> Result<()> {
+        use candle_core::{DType, Module, Tensor, quantized::QMatMul};
+
+        anyhow::ensure!(
+            std::env::var("RLLM_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set RLLM_REQUIRE_CUDA=1 for CUDA GGUF tests"
+        );
+        let (cpu, cuda) = (Device::Cpu, Device::new_cuda(0)?);
+        for dtype in [GgmlDType::Q5_0, GgmlDType::Q8_0] {
+            for width in [896usize, 1408] {
+                let dense = Tensor::randn(0f32, 1f32, (64, width), &cpu)?;
+                let source = QTensor::quantize(&dense, dtype)?;
+                let input = Tensor::randn(0f32, 1f32, (16, width), &cpu)?;
+                let expected = input.matmul(&source.dequantize(&cpu)?.t()?)?;
+                for _ in 0..8 {
+                    let dirty = (0..32)
+                        .map(|_| Tensor::full(f32::NAN, 32 * 1024, &cuda))
+                        .collect::<candle_core::Result<Vec<_>>>()?;
+                    drop(dirty);
+                    let matrix = quantized_matrix(&source.data()?, dtype, (64, width), &cuda)?;
+                    let actual = QMatMul::from_qtensor(matrix)?
+                        .forward(&input.to_device(&cuda)?)?
+                        .to_device(&cpu)?
+                        .to_dtype(DType::F32)?;
+                    let errors = (&actual - &expected)?.flatten_all()?.to_vec1::<f32>()?;
+                    assert!(
+                        errors.iter().all(|error| error.abs() < 2.0),
+                        "{dtype:?} width {width}: CUDA matmul differs from the CPU reference"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_map_gguf_name_to_hf() {

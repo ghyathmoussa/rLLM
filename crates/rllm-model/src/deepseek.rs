@@ -1,15 +1,16 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, Tensor, D};
-use candle_transformers::models::deepseek2::{DeepSeekV2RopeScaling, ScaledRopeType};
+use candle_core::{D, DType, Device, Tensor};
+use candle_transformers::models::deepseek2::DeepSeekV2RopeScaling;
 use rllm_core::config::ModelConfig;
 
 use crate::{
-    deepseek_v3::{BlockFp8Linear, DeepseekV3Config, DeepseekV3Moe},
+    deepseek_v3::{BlockFp8Linear, DeepseekV3Config, DeepseekV3Moe, NoAuxTcRouter},
     layers::{Linear, RmsNorm},
     loader::WeightMap,
     registry::{CausalLM, Model},
+    rope::YarnScaling,
 };
 
 /// Native DeepSeek V2/V3/R1 decoder.
@@ -37,11 +38,9 @@ impl DeepseekForCausalLM {
     pub fn from_weights(
         config: ModelConfig,
         deepseek_config: DeepseekV3Config,
-        weights: WeightMap,
+        mut weights: WeightMap,
     ) -> Result<Self> {
-        if !weights.gguf_weights.is_empty() {
-            anyhow::bail!("native DeepSeek MLA does not support GGUF checkpoints");
-        }
+        crate::deepseek_gguf::merge_split_kv_b(&mut weights, &deepseek_config)?;
         let model = DeepseekModel::new(&config, &deepseek_config, weights)?;
         Ok(Self { model, config })
     }
@@ -190,10 +189,12 @@ impl DeepseekRope {
             anyhow::bail!("DeepSeek rotary head dimension must be positive and even");
         }
 
-        let base = (0..dim)
-            .step_by(2)
-            .map(|i| 1f32 / config.rope_theta.powf(i as f32 / dim as f32))
-            .collect::<Vec<_>>();
+        let base = || {
+            (0..dim)
+                .step_by(2)
+                .map(|i| 1f32 / config.rope_theta.powf(i as f32 / dim as f32))
+                .collect::<Vec<_>>()
+        };
         let (inv_freq, mscale) = match &config.rope_scaling {
             Some(DeepSeekV2RopeScaling::Yarn {
                 original_max_position_embeddings,
@@ -204,43 +205,23 @@ impl DeepseekRope {
                 factor,
                 ..
             }) => {
-                let correction = |rotations: f32| {
-                    (dim as f32
-                        * (*original_max_position_embeddings as f32
-                            / (rotations * 2.0 * std::f32::consts::PI))
-                            .ln())
-                        / (2.0 * config.rope_theta.ln())
-                };
-                let low = correction(*beta_fast).floor().max(0.0);
-                let high = correction(*beta_slow).ceil().min((half - 1) as f32);
-                let ramp_denominator = (high - low).max(0.001);
-                let inv = base
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &extra)| {
-                        let ramp = ((i as f32 - low) / ramp_denominator).clamp(0.0, 1.0);
-                        let mask = 1.0 - ramp;
-                        let interpolated = extra / factor;
-                        interpolated * (1.0 - mask) + extra * mask
-                    })
-                    .collect();
                 let yarn_scale = |value: f32| {
-                    if *factor <= 1.0 {
-                        1.0
-                    } else {
-                        0.1 * value * factor.ln() + 1.0
-                    }
+                    if *factor <= 1.0 { 1.0 } else { 0.1 * value * factor.ln() + 1.0 }
                 };
-                (inv, yarn_scale(*mscale) / yarn_scale(*mscale_all_dim))
-            }
-            Some(DeepSeekV2RopeScaling::LinearOrDynamic { scaling_type, factor }) => {
-                let divisor = match scaling_type {
-                    ScaledRopeType::Linear | ScaledRopeType::Dynamic => *factor as f32,
-                    _ => *factor as f32,
+                let yarn = YarnScaling {
+                    factor: f64::from(*factor),
+                    original_max_position_embeddings: *original_max_position_embeddings,
+                    beta_fast: f64::from(*beta_fast),
+                    beta_slow: f64::from(*beta_slow),
+                    attention_factor: f64::from(yarn_scale(*mscale) / yarn_scale(*mscale_all_dim)),
                 };
-                (base.iter().map(|v| v / divisor).collect(), 1.0)
+                let inv = yarn.inv_freq(dim, f64::from(config.rope_theta));
+                (inv.into_iter().map(|v| v as f32).collect(), yarn.attention_factor)
             }
-            None => (base, 1.0),
+            Some(DeepSeekV2RopeScaling::LinearOrDynamic { factor, .. }) => {
+                (base().into_iter().map(|v| v / *factor as f32).collect(), 1.0)
+            }
+            None => (base(), 1.0),
         };
 
         let inv = Tensor::from_vec(inv_freq, (1, half), device)?;
@@ -248,7 +229,7 @@ impl DeepseekRope {
             .to_dtype(DType::F32)?
             .reshape((config.max_position_embeddings, 1))?;
         let freqs = positions.matmul(&inv)?;
-        Ok(Self { cos: (freqs.cos()? * mscale as f64)?, sin: (freqs.sin()? * mscale as f64)? })
+        Ok(Self { cos: (freqs.cos()? * mscale)?, sin: (freqs.sin()? * mscale)? })
     }
 
     fn apply(&self, input: &Tensor, positions: &[usize]) -> Result<Tensor> {
@@ -377,11 +358,7 @@ impl MlaAttention {
                 let position = positions[query_index];
                 (0..key_len).map(
                     move |key_index| {
-                        if key_index > position {
-                            f32::NEG_INFINITY
-                        } else {
-                            0.0
-                        }
+                        if key_index > position { f32::NEG_INFINITY } else { 0.0 }
                     },
                 )
             })
@@ -438,8 +415,8 @@ impl MlaAttention {
                 key_cache: gpu_cache.key_ptr(layer) as usize,
                 value_cache: gpu_cache.value_ptr(layer) as usize,
                 cache_dtype: gpu_cache.dtype(),
-                k_scale: gpu_cache.k_scale(layer),
-                v_scale: gpu_cache.v_scale(layer),
+                k_scales: gpu_cache.k_scales_ptr(layer) as usize,
+                v_scales: gpu_cache.v_scales_ptr(layer) as usize,
                 num_blocks: gpu_cache.num_blocks() as i64,
                 block_size: gpu_cache.block_size() as i64,
                 num_q_heads: self.num_heads as i64,
@@ -449,7 +426,6 @@ impl MlaAttention {
                 num_seqs: metadata.num_seqs() as i64,
                 max_num_blocks_per_seq: metadata.max_num_blocks_per_seq as i64,
                 scale: self.scale,
-                is_prefill: metadata.num_prefill_tokens > 0,
                 slot_mapping: metadata.slot_mapping.clone(),
                 block_tables_flat: metadata.flatten_block_tables(),
                 seq_lens: metadata.seq_lens.iter().map(|&v| v as i32).collect(),
@@ -497,10 +473,10 @@ impl DenseMlp {
     }
 }
 
-struct DenseMoe {
+/// DeepSeek V2 softmax router.
+struct SoftmaxRouter {
     gate_weight: Tensor,
-    experts: Vec<DenseMlp>,
-    shared: Option<DenseMlp>,
+    num_experts: usize,
     top_k: usize,
     num_groups: usize,
     topk_groups: usize,
@@ -509,17 +485,15 @@ struct DenseMoe {
     scaling: f64,
 }
 
-impl DenseMoe {
-    fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
-        let shape = hidden.shape().clone();
-        let width = hidden.dim(D::Minus1)?;
-        let tokens = hidden.elem_count() / width;
-        let flat = hidden.reshape((tokens, width))?;
+impl SoftmaxRouter {
+    /// Selected expert IDs and contribution weights, both `[tokens, top_k]`.
+    fn forward(&self, hidden: &Tensor) -> Result<(Tensor, Tensor)> {
+        let tokens = hidden.dim(0)?;
         let scores = candle_nn::ops::softmax_last_dim(
-            &flat.to_dtype(DType::F32)?.matmul(&self.gate_weight.to_dtype(DType::F32)?.t()?)?,
+            &hidden.to_dtype(DType::F32)?.matmul(&self.gate_weight.to_dtype(DType::F32)?.t()?)?,
         )?;
         let selection = if self.group_limited {
-            let experts_per_group = self.experts.len() / self.num_groups;
+            let experts_per_group = self.num_experts / self.num_groups;
             let grouped = scores.reshape((tokens, self.num_groups, experts_per_group))?;
             let group_scores = grouped.max(D::Minus1)?;
             let groups = group_scores
@@ -535,7 +509,7 @@ impl DenseMoe {
             let expert_mask = group_mask
                 .unsqueeze(D::Minus1)?
                 .expand((tokens, self.num_groups, experts_per_group))?
-                .reshape((tokens, self.experts.len()))?;
+                .reshape((tokens, self.num_experts))?;
             let negative =
                 Tensor::new(f32::NEG_INFINITY, hidden.device())?.broadcast_as(scores.shape())?;
             expert_mask.eq(0f32)?.where_cond(&negative, &scores)?
@@ -551,6 +525,32 @@ impl DenseMoe {
         } else {
             route_weights = (route_weights * self.scaling)?;
         }
+        Ok((ids, route_weights))
+    }
+}
+
+enum Router {
+    Softmax(SoftmaxRouter),
+    NoAuxTc(NoAuxTcRouter),
+}
+
+struct DenseMoe {
+    router: Router,
+    experts: Vec<DenseMlp>,
+    shared: Option<DenseMlp>,
+    top_k: usize,
+}
+
+impl DenseMoe {
+    fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
+        let shape = hidden.shape().clone();
+        let width = hidden.dim(D::Minus1)?;
+        let tokens = hidden.elem_count() / width;
+        let flat = hidden.reshape((tokens, width))?;
+        let (ids, route_weights) = match &self.router {
+            Router::Softmax(router) => router.forward(&flat)?,
+            Router::NoAuxTc(router) => router.forward(&flat)?,
+        };
 
         // Selection metadata is small. Expert activations and GEMMs stay on GPU.
         let cpu_ids = ids.to_device(&Device::Cpu)?.to_vec2::<u32>()?;
@@ -717,7 +717,12 @@ impl DeepseekModel {
             );
             let is_moe = layer_index >= config.first_k_dense_replace
                 && layer_index % config.moe_layer_freq == 0;
-            let feed_forward = if is_moe && is_v3 {
+            // V3 checkpoints without block-FP8 scales (GGUF or dense
+            // SafeTensors) run through the generic expert loop.
+            let block_fp8 = weights
+                .weights
+                .contains_key(&format!("{prefix}.mlp.experts.0.gate_proj.weight_scale_inv"));
+            let feed_forward = if is_moe && is_v3 && block_fp8 {
                 FeedForward::Fp8Moe(DeepseekV3Moe::from_weights(
                     config,
                     &mut weights,
@@ -798,6 +803,7 @@ impl DeepseekModel {
                 .forward_paged(&hidden, positions, cache, metadata, index)
                 .with_context(|| format!("DeepSeek paged layer {index}"))?;
         }
+        let hidden = crate::layers::select_logit_positions(hidden, metadata)?;
         self.lm_head.forward(&self.norm.forward(&hidden)?)
     }
 }
@@ -884,6 +890,28 @@ fn load_dense_moe(
     block_size: usize,
 ) -> Result<DenseMoe> {
     let gate_weight = take_tensor(weights, &format!("{prefix}.gate.weight"), device)?;
+    let router = if config.scoring_func == "sigmoid" {
+        Router::NoAuxTc(NoAuxTcRouter::new(
+            gate_weight,
+            take_tensor(weights, &format!("{prefix}.gate.e_score_correction_bias"), device)?,
+            config.num_experts_per_tok,
+            config.n_group,
+            config.topk_group,
+            config.norm_topk_prob,
+            config.routed_scaling_factor,
+        )?)
+    } else {
+        Router::Softmax(SoftmaxRouter {
+            gate_weight,
+            num_experts: config.n_routed_experts,
+            top_k: config.num_experts_per_tok,
+            num_groups: config.n_group,
+            topk_groups: config.topk_group,
+            group_limited: config.topk_method == "group_limited_greedy",
+            normalize: config.norm_topk_prob,
+            scaling: config.routed_scaling_factor,
+        })
+    };
     let mut experts = Vec::with_capacity(config.n_routed_experts);
     for expert in 0..config.n_routed_experts {
         experts.push(load_mlp(
@@ -899,17 +927,7 @@ fn load_dense_moe(
     } else {
         None
     };
-    Ok(DenseMoe {
-        gate_weight,
-        experts,
-        shared,
-        top_k: config.num_experts_per_tok,
-        num_groups: config.n_group,
-        topk_groups: config.topk_group,
-        group_limited: config.topk_method == "group_limited_greedy",
-        normalize: config.norm_topk_prob,
-        scaling: config.routed_scaling_factor,
-    })
+    Ok(DenseMoe { router, experts, shared, top_k: config.num_experts_per_tok })
 }
 
 fn take_tensor(weights: &mut WeightMap, name: &str, device: &Device) -> Result<Tensor> {
@@ -1358,6 +1376,7 @@ mod tests {
             max_num_blocks_per_seq: 1,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         };
         let logits = model.forward_paged(
             &Tensor::new(&[[1u32]], &device)?,
@@ -1391,6 +1410,7 @@ mod tests {
             max_num_blocks_per_seq: 1,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         };
         let logits = model.forward_paged(
             &Tensor::new(&[[1u32, 2]], &device)?,
@@ -1411,6 +1431,7 @@ mod tests {
             max_num_blocks_per_seq: 1,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         };
         let logits =
             model.forward_paged(&Tensor::new(&[[3u32]], &device)?, &[2], &cache, &decode, None)?;
@@ -1439,6 +1460,7 @@ mod tests {
             max_num_blocks_per_seq: 1,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         };
         let logits = model.forward_paged(
             &Tensor::new(&[[1u32, 2, 3, 4]], &device)?,
@@ -1459,6 +1481,7 @@ mod tests {
             max_num_blocks_per_seq: 1,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         };
         let logits = model.forward_paged(
             &Tensor::new(&[[5u32, 6]], &device)?,

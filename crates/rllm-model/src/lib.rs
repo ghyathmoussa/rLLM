@@ -7,6 +7,8 @@ pub mod registry;
 #[cfg(feature = "candle-backend")]
 pub mod deepseek;
 #[cfg(feature = "candle-backend")]
+pub mod deepseek_gguf;
+#[cfg(feature = "candle-backend")]
 pub mod deepseek_v3;
 #[cfg(feature = "candle-backend")]
 pub mod gguf_loader;
@@ -16,6 +18,8 @@ pub mod layers;
 pub mod llama;
 #[cfg(feature = "candle-backend")]
 pub mod lora;
+#[cfg(all(feature = "candle-backend", has_cuda))]
+mod paged_read;
 #[cfg(feature = "candle-backend")]
 pub mod qwen;
 #[cfg(feature = "candle-backend")]

@@ -108,19 +108,28 @@ impl WeightMap {
     }
 }
 
+/// Convert every floating-point weight to `dtype`. Returns how many changed.
+#[cfg(feature = "candle-backend")]
+pub fn convert_float_weights(weights: &mut WeightMap, dtype: candle_core::DType) -> Result<usize> {
+    use candle_core::DType;
+    let mut converted = 0;
+    for tensor in weights.weights.values_mut() {
+        if matches!(tensor.dtype(), DType::F16 | DType::BF16 | DType::F32)
+            && tensor.dtype() != dtype
+        {
+            *tensor = tensor.to_dtype(dtype)?;
+            converted += 1;
+        }
+    }
+    Ok(converted)
+}
+
 /// Candle's CPU matmul currently accepts F32 but not F16/BF16. Promote the
 /// floating checkpoint weights when the inference backend is CPU (including
 /// native macOS builds) so standard Hugging Face BF16 checkpoints can run.
 #[cfg(feature = "candle-backend")]
 pub fn promote_cpu_weights_to_f32(weights: &mut WeightMap) -> Result<usize> {
-    let mut promoted = 0;
-    for tensor in weights.weights.values_mut() {
-        if matches!(tensor.dtype(), candle_core::DType::F16 | candle_core::DType::BF16) {
-            *tensor = tensor.to_dtype(candle_core::DType::F32)?;
-            promoted += 1;
-        }
-    }
-    Ok(promoted)
+    convert_float_weights(weights, candle_core::DType::F32)
 }
 
 /// Load weights from a local directory containing SafeTensors files.
@@ -376,8 +385,8 @@ fn download_hf_files_concurrently(
 
         let handles = batch
             .iter()
-            .cloned()
             .map(|file| {
+                let file = file.clone();
                 let model_id = model_id.to_string();
                 let token = token.clone();
                 std::thread::spawn(move || download_one_hf_file(&model_id, &file, token))
@@ -657,6 +666,27 @@ fn load_shard_index(index_path: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_weights_convert_to_the_requested_dtype() {
+        use candle_core::{DType, Tensor};
+        let tensor = |dtype| Tensor::zeros(2, dtype, &Device::Cpu).unwrap();
+        let mut weights = WeightMap {
+            weights: HashMap::from([
+                ("bf16".to_string(), tensor(DType::BF16)),
+                ("f16".to_string(), tensor(DType::F16)),
+                ("ids".to_string(), tensor(DType::U32)),
+            ]),
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device: Device::Cpu,
+        };
+        assert_eq!(convert_float_weights(&mut weights, DType::F16).unwrap(), 1);
+        assert_eq!(weights.weights["bf16"].dtype(), DType::F16);
+        assert_eq!(weights.weights["f16"].dtype(), DType::F16);
+        assert_eq!(weights.weights["ids"].dtype(), DType::U32);
+    }
 
     #[test]
     fn find_shards_in_missing_dir() {

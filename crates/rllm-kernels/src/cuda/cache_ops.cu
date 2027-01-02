@@ -6,6 +6,14 @@
 #include <cuda_fp16.h>
 #include <cmath>
 
+// Widen before multiplying: byte offsets of large caches exceed 32 bits.
+__host__ __device__ constexpr int64_t cache_thread_index(
+    uint32_t block, uint32_t width, uint32_t thread) {
+    return static_cast<int64_t>(block) * width + thread;
+}
+static_assert(cache_thread_index(16777216, 256, 0) == 4294967296LL,
+              "cache byte indexing must not wrap at 4 GiB");
+
 // FP8 conversion helpers (software emulated)
 // E4M3 (1 sign bit, 4 exponent bits, 3 mantissa bits, bias = 7)
 // E5M2 (1 sign bit, 5 exponent bits, 2 mantissa bits, bias = 15)
@@ -41,8 +49,10 @@ __device__ inline uint8_t float_to_fp8_e4m3(float val) {
         return (sign << 7) | 0x7E; // max magnitude is 448
     }
 
-    uint8_t res = (sign << 7) | (new_exp << 3) | (mant >> 20);
-    return res;
+    uint8_t magnitude = (new_exp << 3) | (mant >> 20);
+    // 0x7F is NaN, so values from 480 up to 512 clip like larger ones.
+    if (magnitude == 0x7F) magnitude = 0x7E;
+    return (sign << 7) | magnitude;
 }
 
 __device__ inline float fp8_e4m3_to_float(uint8_t val) {
@@ -170,7 +180,7 @@ __global__ void cache_write_kernel(
     int64_t block_size,
     int64_t num_blocks) {
 
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = cache_thread_index(blockIdx.x, blockDim.x, threadIdx.x);
     int64_t total = num_tokens * num_kv_heads * head_dim;
     if (idx >= total) return;
 
@@ -255,7 +265,7 @@ __global__ void cache_block_copy_kernel(
     int64_t block_nbytes,
     int64_t num_blocks) {
 
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = cache_thread_index(blockIdx.x, blockDim.x, threadIdx.x);
     int64_t total = block_nbytes * num_blocks;
     if (idx >= total) return;
     dst[idx] = src[idx];
@@ -295,7 +305,7 @@ int32_t rllm_cache_block_copy_sync(
 // Zero out nbytes of cache memory.
 
 __global__ void cache_zero_kernel(uint8_t* ptr, int64_t nbytes) {
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = cache_thread_index(blockIdx.x, blockDim.x, threadIdx.x);
     if (idx < nbytes) {
         ptr[idx] = 0;
     }
@@ -332,7 +342,7 @@ __global__ void cache_write_fp8_kernel(
     int64_t num_blocks,
     int32_t is_e5m2) {
 
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = cache_thread_index(blockIdx.x, blockDim.x, threadIdx.x);
     int64_t total = num_tokens * num_kv_heads * head_dim;
     if (idx >= total) return;
 
@@ -411,7 +421,7 @@ int32_t rllm_cache_write_fp8_sync(
     return 0;
 }
 
-// Symmetric INT8 quantization with a per-tensor scale.
+// Symmetric INT8 quantization with one scale per (KV head, channel).
 // Mirrors vLLM's scaled_int8_quant: q = round(x / scale), clamped to [-127, 127].
 // Dequantization is the inverse: x ~= q * scale. A scale of 1.0 means the raw
 // value is rounded into [-127, 127] (uncalibrated default; see GpuKVCache).
@@ -432,10 +442,10 @@ __global__ void cache_write_i8_kernel(
     int64_t head_dim,
     int64_t block_size,
     int64_t num_blocks,
-    float k_scale,
-    float v_scale) {
+    const float* k_scales,
+    const float* v_scales) {
 
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = cache_thread_index(blockIdx.x, blockDim.x, threadIdx.x);
     int64_t total = num_tokens * num_kv_heads * head_dim;
     if (idx >= total) return;
 
@@ -456,10 +466,10 @@ __global__ void cache_write_i8_kernel(
     int64_t cache_idx = ((block_id * num_kv_heads + kv_head) * head_dim + d) * block_size + block_offset;
 
     int64_t key_src = (token_idx * num_kv_heads + kv_head) * head_dim + d;
-    key_cache[cache_idx] = float_to_i8_scaled(__half2float(new_key[key_src]), k_scale);
+    key_cache[cache_idx] = float_to_i8_scaled(__half2float(new_key[key_src]), k_scales[remainder]);
 
     int64_t val_src = (token_idx * num_kv_heads + kv_head) * head_dim + d;
-    value_cache[cache_idx] = float_to_i8_scaled(__half2float(new_value[val_src]), v_scale);
+    value_cache[cache_idx] = float_to_i8_scaled(__half2float(new_value[val_src]), v_scales[remainder]);
 }
 
 int32_t rllm_cache_write_i8(
@@ -473,8 +483,8 @@ int32_t rllm_cache_write_i8(
     int64_t head_dim,
     int64_t block_size,
     int64_t num_blocks,
-    float k_scale,
-    float v_scale,
+    const float* k_scales,
+    const float* v_scales,
     cudaStream_t stream) {
 
     if (num_tokens <= 0) return 0;
@@ -483,7 +493,7 @@ int32_t rllm_cache_write_i8(
     int64_t blocks = (total + threads - 1) / threads;
     cache_write_i8_kernel<<<blocks, threads, 0, stream>>>(
         key_cache, value_cache, new_key, new_value, slot_mapping,
-        num_tokens, num_kv_heads, head_dim, block_size, num_blocks, k_scale, v_scale);
+        num_tokens, num_kv_heads, head_dim, block_size, num_blocks, k_scales, v_scales);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int32_t>(err);
     return 0;
@@ -500,12 +510,12 @@ int32_t rllm_cache_write_i8_sync(
     int64_t head_dim,
     int64_t block_size,
     int64_t num_blocks,
-    float k_scale,
-    float v_scale) {
+    const float* k_scales,
+    const float* v_scales) {
 
     int32_t rc = rllm_cache_write_i8(
         key_cache, value_cache, new_key, new_value, slot_mapping,
-        num_tokens, num_kv_heads, head_dim, block_size, num_blocks, k_scale, v_scale, 0);
+        num_tokens, num_kv_heads, head_dim, block_size, num_blocks, k_scales, v_scales, 0);
     if (rc != 0) return rc;
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) return static_cast<int32_t>(err);
