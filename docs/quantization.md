@@ -19,8 +19,14 @@ layout with `--quantization none` is rejected.
 | MXFP8 / MXFP4 | Weight-only factories with CPU reference behavior | MXFP8 uses 8 bits; MXFP4 uses 4 bits; group geometry must be valid. Checkpoint layout and GPU accuracy are unverified. |
 | NVFP4 | Weight-only factory with CPU reference behavior | 4-bit group size 16 is the supported CUDA layout. Checkpoint scaling and GPU accuracy remain unverified. |
 | INT4 | Unsupported | The generic INT4 weight loader is not implemented; use a supported GPTQ/AWQ/MXFP4/NVFP4 checkpoint instead. |
-| GGUF | GGUF loader and Candle quantized tensor path | Model-family and device restrictions apply; native DeepSeek MLA GGUF is not supported. |
+| GGUF | GGUF loader and Candle quantized tensor path | Llama, Mistral, Qwen2/3 (dense and MoE), and native DeepSeek (`deepseek2`) files. Qwen MoE GGUF requires CUDA. Qwen files may use linear or YaRN RoPE scaling; other scaling types reject. |
 | ModelOpt / TorchAO | Unsupported | Startup rejects these formats instead of falling back to ordinary weights. |
+
+GGUF greedy output on CUDA can differ between a request run alone and the same
+request in a batch when two tokens are nearly tied. Candle uses different
+quantized kernels for up to eight tokens and for larger batches.
+`CANDLE_DEQUANTIZE_ALL_F16=1` gave identical output in both cases on
+DeepSeek-R1-0528-Qwen3-8B, at the memory cost of F16 weights.
 
 GPTQ/AWQ packed dispatch is available to the registered Llama-compatible and
 Qwen loaders, and to ordinary linear projections in native DeepSeek loaders.
@@ -68,14 +74,28 @@ cargo run --release --features cuda -- serve /models/llama-int8 \
   --int8-calibration-tokens ./calibration_tokens.json
 ```
 
-Without this option, rLLM retains its built-in 128-token repeated token-ID 1
-calibration input. Custom calibration improves representativeness but does not
-claim GPU accuracy until validated on the target checkpoint and hardware.
+Calibration measures one scale per layer, KV head and channel. Use ordinary text
+of a few thousand tokens; values beyond the calibrated range are clipped.
+
+`--kv-cache-dtype int8` requires this option; the server refuses to start without
+it. `--quantization int8` uses an F16 KV cache unless you request INT8.
+
+KV cache dtypes apply to paged attention, which is on by default on CUDA. Set
+`RLLM_PAGED_ATTENTION=0` to use the eager per-request forward instead; the KV cache
+dtype and prefix caching options then have no effect.
 
 The CLI rejects incompatible packed overrides before model loading. INT8
 requires `--quant-bits 8`; MXFP/NVFP defaults are format-specific; and INT4,
 ModelOpt, and TorchAO are rejected rather than silently selecting
 full-precision weights.
+
+### Same prompt, different batch
+
+Greedy output can differ slightly when a request runs alone or in a batch. The
+batch shape changes floating-point rounding, and a near-tie between two tokens
+can then go either way. Lossy KV caches (`fp8_e5m2` most, then `fp8_e4m3` and
+`int8`) magnify these differences; `f16` keeps them smallest. Other requests'
+contents never affect a result.
 
 ## Runtime metadata
 
@@ -127,15 +147,48 @@ cargo test --workspace --features cuda
 ./scripts/verify_cuda_build.sh
 ```
 
-For packed checkpoint smoke tests, provide local checkpoints through the
-ignored test variables used by the model runner:
+For packed checkpoint and CUDA kernel validation, provide local checkpoints
+through the fixture environment variables and run the v1.6.0 GPU verification
+script (which fails on missing fixtures, missing expected tests, or skipped
+CUDA tests):
 
 ```bash
 export RLLM16_TINYLLAMA_GPTQ=/models/tinyllama-gptq
 export RLLM16_TINYLLAMA_AWQ=/models/tinyllama-awq
 export RLLM16_QWEN_GPTQ=/models/qwen-gptq
 export RLLM16_QWEN_AWQ=/models/qwen-awq
-cargo test -p rllm-model --features cuda --lib runner::tests -- --ignored
+./scripts/verify_v16_gpu.sh
+```
+
+To verify the packaged CUDA container (`Dockerfile.cuda`) on a Linux host with
+Docker daemon access, NVIDIA Container Toolkit, GPU 0, and a local model
+directory containing `config.json`, `tokenizer.json`, and `*.safetensors` (no
+implicit weight downloads):
+
+```bash
+MODEL_DIR=/models/qwen-awq ./scripts/verify_v16_container.sh
+```
+
+`CUDA_COMPUTE_CAP` is auto-detected from GPU 0 when unset (or can be passed
+explicitly, e.g. `CUDA_COMPUTE_CAP=80`). The CUDA container build and GPU
+serving gate remains pending until executed on a Docker + NVIDIA GPU host.
+
+The v1.9.0 YaRN and GGUF checks compare CUDA, CPU, and reference results. The
+YaRN directories hold the original checkpoint with
+`"rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}`
+in `config.json`:
+
+```bash
+export RLLM_REQUIRE_CUDA=1
+export RLLM19_QWEN3_YARN=/models/Qwen3-0.6B-yarn
+export RLLM19_QWEN25_YARN=/models/Qwen2.5-0.5B-Instruct-yarn
+export RLLM19_QWEN25_GGUF=/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+export RLLM19_QWEN3_YARN_GGUF=/models/DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf
+export RLLM19_DEEPSEEK_V2_GGUF=/models/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf
+export RLLM19_DEEPSEEK_V3_GGUF=/models/Moonlight-16B-A3B-Instruct-Q4_K_M.gguf
+cargo test --release -p rllm-model --features cuda --lib -- \
+  --ignored --nocapture --test-threads=1 \
+  qwen3_yarn qwen25_yarn qwen25_gguf deepseek_v2_gguf deepseek_v3_gguf past_the_last_row
 ```
 
 Compare generated tokens and logits against the originating framework before
