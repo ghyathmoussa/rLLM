@@ -338,11 +338,14 @@ impl Scheduler {
         max_budget: usize,
     ) -> usize {
         let mut total_decode = 0usize;
-        let mut to_preempt = Vec::new();
         let running_ids: Vec<RequestId> = self.running.clone();
 
         for request_id in &running_ids {
             if *budget_used >= max_budget {
+                break;
+            }
+            // Preempted below to make room for an earlier request.
+            if output.preempted.contains(request_id) {
                 break;
             }
 
@@ -402,20 +405,30 @@ impl Scheduler {
 
             if needed_blocks > allocated_blocks {
                 let allocated_capacity = allocated_blocks * self.block_size;
-                match self.kv_cache_manager.allocate_slots(
-                    *request_id,
-                    total_tokens,
-                    allocated_capacity,
-                ) {
-                    Some(_) => {}
-                    None => {
-                        // Allocation failed — preempt this request
-                        to_preempt.push(*request_id);
-                        continue;
+                // Out of blocks: preempt the most recently admitted request, as
+                // vLLM does. It comes after this one, so it has no work in this
+                // step yet, and the oldest requests always make progress.
+                let mut allocated = false;
+                while !allocated {
+                    allocated = self
+                        .kv_cache_manager
+                        .allocate_slots(*request_id, total_tokens, allocated_capacity)
+                        .is_some();
+                    if !allocated {
+                        let Some(&victim) = self.running.last() else { break };
+                        self.preempt_request(victim);
+                        output.preempted.push(victim);
+                        if victim == *request_id {
+                            break;
+                        }
                     }
+                }
+                if !allocated {
+                    break;
                 }
             }
 
+            let Some(sched_req) = self.requests.get_mut(request_id) else { continue };
             sched_req.num_computed_tokens += tokens_to_schedule;
             *budget_used += tokens_to_schedule;
             total_decode += tokens_to_schedule;
@@ -430,12 +443,6 @@ impl Scheduler {
             if let Some(blocks) = self.kv_cache_manager.get_block_ids(*request_id) {
                 output.block_tables.insert(*request_id, blocks.to_vec());
             }
-        }
-
-        // Handle preemptions
-        for id in to_preempt {
-            self.preempt_request(id);
-            output.preempted.push(id);
         }
 
         total_decode
@@ -596,6 +603,22 @@ impl Scheduler {
                 break;
             }
 
+            // Admit a prompt only if all of it fits next to the prompts still being
+            // computed. Otherwise long prompts take each other's blocks chunk by
+            // chunk and keep preempting one another.
+            let missing_blocks = self.missing_prompt_blocks(&request_id);
+            if self.running.is_empty() {
+                if self.kv_cache_manager.usage().num_free_blocks < missing_blocks {
+                    self.release_waiting_prefixes(request_id);
+                }
+            } else {
+                let promised: usize =
+                    self.running.iter().map(|id| self.missing_prompt_blocks(id)).sum();
+                if self.kv_cache_manager.usage().num_free_blocks < promised + missing_blocks {
+                    break;
+                }
+            }
+
             // Allocate KV blocks
             let total_after = num_cached + tokens_to_schedule;
             match self.kv_cache_manager.allocate_slots(request_id, total_after, num_cached) {
@@ -638,6 +661,28 @@ impl Scheduler {
         }
 
         total_prefill
+    }
+
+    /// Blocks a request still has to allocate before its whole prompt is stored.
+    fn missing_prompt_blocks(&self, request_id: &RequestId) -> usize {
+        let prompt_len = self.requests.get(request_id).map_or(0, |r| r.prompt_token_ids.len());
+        let allocated = self.kv_cache_manager.get_block_ids(*request_id).map_or(0, <[_]>::len);
+        prompt_len.div_ceil(self.block_size).saturating_sub(allocated)
+    }
+
+    /// Drop the cached prefixes held by waiting requests other than `keep`.
+    ///
+    /// With nothing running, those are the only blocks in use, so `keep` could
+    /// otherwise wait forever. The requests look their prefixes up again later.
+    fn release_waiting_prefixes(&mut self, keep: RequestId) {
+        let waiting: Vec<RequestId> = self.waiting.iter().filter(|id| *id != keep).collect();
+        for id in waiting {
+            self.kv_cache_manager.free(id);
+            if let Some(request) = self.requests.get_mut(&id) {
+                request.cached_block_ids.clear();
+                request.num_computed_tokens = 0;
+            }
+        }
     }
 
     /// Pick the waiting request with the largest reusable prefix.
@@ -893,6 +938,83 @@ mod tests {
         let out2 = sched.step();
         // r1 should still be running (it has blocks)
         assert!(out2.scheduled_running.contains(&id1) || out2.preempted.contains(&id1));
+    }
+
+    #[test]
+    fn newest_request_is_preempted_and_the_oldest_keeps_running() {
+        // Four usable blocks of 4 tokens; both prompts fill two.
+        let mut sched = make_scheduler(4, 5, 10);
+        let (first, second) = (make_request(8, 0), make_request(8, 0));
+        let (id1, id2) = (first.request_id, second.request_id);
+        sched.add_request(first);
+        sched.add_request(second);
+        assert_eq!(sched.step().scheduled_new, [id1, id2]);
+
+        // Decoding needs a third block for the first request.
+        let out = sched.step();
+        assert_eq!(out.scheduled_running, [id1]);
+        assert_eq!(out.preempted, [id2]);
+        assert_eq!(out.block_tables[&id1].len(), 3);
+        assert!(!out.num_scheduled_tokens.contains_key(&id2));
+    }
+
+    #[test]
+    fn long_prompts_that_do_not_fit_together_run_one_after_another() {
+        // Ten usable blocks; each prompt needs six and arrives in chunks of one.
+        let mut sched = make_scheduler(4, 11, 10);
+        sched.config.enable_chunked_prefill = true;
+        sched.config.long_prefill_token_threshold = 4;
+        let (first, second) = (make_request(24, 0), make_request(24, 0));
+        let (id1, id2) = (first.request_id, second.request_id);
+        sched.add_request(first);
+        sched.add_request(second);
+
+        assert_eq!(sched.step().scheduled_new, [id1]);
+        for _ in 0..5 {
+            let out = sched.step();
+            assert_eq!(out.scheduled_running, [id1]);
+            assert!(out.scheduled_new.is_empty() && out.preempted.is_empty());
+        }
+        sched.abort_request(id1);
+        assert_eq!(sched.step().scheduled_new, [id2]);
+        assert_eq!(sched.total_preemptions, 0);
+    }
+
+    #[test]
+    fn cached_prefixes_of_waiting_requests_do_not_block_admission() {
+        let spec = KVCacheSpec {
+            block_size: 4,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            dtype: DType::F16,
+            sliding_window: None,
+        };
+        let cache = KVCacheManager::new(
+            KVCacheConfig { num_blocks: 9, spec },
+            true,
+            PrefixHashAlgorithm::Sha256Cbor,
+        );
+        let config = make_scheduler(4, 2, 10).config;
+        let mut sched = Scheduler::with_kv_cache_manager(config, 4, 1024, true, cache);
+        let request = |tokens: std::ops::Range<u32>| {
+            let mut request = make_request(0, 0);
+            request.token_ids = Some(tokens.collect());
+            request
+        };
+        // Leave two unrelated prefixes of four blocks in the cache.
+        for tokens in [0..16, 100..116] {
+            let seed = request(tokens);
+            let id = seed.request_id;
+            sched.add_request(seed);
+            sched.step();
+            sched.abort_request(id);
+        }
+        // Both hold their cached blocks while waiting, which fills the pool.
+        let (first, second) = (request(0..28), request(100..128));
+        sched.add_request(first);
+        sched.add_request(second);
+        assert_eq!(sched.step().scheduled_new.len(), 1);
     }
 
     #[test]

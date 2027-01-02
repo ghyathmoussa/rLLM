@@ -33,7 +33,7 @@ use crate::{
         now_timestamp, parse_chat_output_with_parser, tool_choice_for_chat_template,
         tools_for_chat_template, validate_tool_call_request,
     },
-    server::{AppState, serialize_sse, submit_and_collect},
+    server::{AbortOnDrop, AppState, serialize_sse, submit_and_collect},
 };
 
 // ── Request types ──────────────────────────────────────────────────────────
@@ -654,20 +654,22 @@ pub(crate) async fn messages_handler(
     {
         Ok(p) => p,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to render Anthropic chat template");
             return anthropic_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
-                &format!("failed to render chat template: {e}"),
+                "An internal error occurred while processing your request.",
             );
         }
     };
     let token_ids = match runtime.tokenizer.encode(prompt.clone(), false).await {
         Ok(ids) => ids,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to tokenize Anthropic prompt");
             return anthropic_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
-                &format!("failed to tokenize prompt: {e}"),
+                "An internal error occurred while processing your request.",
             );
         }
     };
@@ -698,6 +700,7 @@ pub(crate) async fn messages_handler(
             response_tools,
             response_tool_choice,
             reasoning_parser,
+            Duration::from_secs(state.request_timeout_secs()),
         )
         .into_response();
     }
@@ -816,6 +819,7 @@ fn stream_messages_response(
     response_tools: Option<Vec<ChatCompletionTool>>,
     response_tool_choice: Option<ToolChoice>,
     reasoning_parser: Option<Arc<dyn crate::reasoning::ReasoningParser>>,
+    request_timeout: Duration,
 ) -> axum::response::Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>
 {
     runtime.apply_default_speculative_decoding(&mut sampling_params);
@@ -851,6 +855,9 @@ fn stream_messages_response(
             ));
             return;
         };
+        let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), 1);
+        abort_guard.push(request_id);
+        let deadline = tokio::time::Instant::now() + request_timeout;
 
         yield Ok(sse_event(
             "message_start",
@@ -876,7 +883,19 @@ fn stream_messages_response(
         let mut stop_reason = "end_turn".to_string();
         let mut output_tokens = 0u32;
 
-        while let Some(output) = receiver.recv().await {
+        loop {
+            let output = match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                Ok(Some(output)) => output,
+                Ok(None) => break,
+                Err(_) => {
+                    abort_guard.abort_all_unfinished();
+                    yield Ok(sse_event(
+                        "error",
+                        &serde_json::json!({"type":"error","error":{"type":"api_error","message":"request timed out"}}),
+                    ));
+                    return;
+                }
+            };
             let Ok(chunk_text) = decoder.push(&runtime, &output).await else {
                 let _ = runtime.engine.abort_request(request_id);
                 yield Ok(sse_event(
@@ -910,6 +929,9 @@ fn stream_messages_response(
             let finished = output.finished || decoder.matched.is_some();
             if finished && !output.finished {
                 let _ = runtime.engine.abort_request(request_id);
+            }
+            if finished {
+                abort_guard.mark_finished(0);
             }
             output_tokens = output.usage.completion_tokens;
             if let Some(reason) = output.outputs.first().and_then(|c| c.finish_reason) {
@@ -1119,20 +1141,24 @@ pub(crate) async fn count_tokens_handler(
     {
         Ok(p) => p,
         Err(e) => {
+            tracing::error!(error = ?e, "failed to render Anthropic token-count template");
             return anthropic_error_response(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
-                &format!("failed to render chat template: {e}"),
+                "An internal error occurred while processing your request.",
             );
         }
     };
     match runtime.tokenizer.encode(prompt, false).await {
         Ok(ids) => Json(CountTokensResponse { input_tokens: ids.len() as u32 }).into_response(),
-        Err(e) => anthropic_error_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            &format!("failed to tokenize prompt: {e}"),
-        ),
+        Err(e) => {
+            tracing::error!(error = ?e, "failed to tokenize Anthropic token-count prompt");
+            anthropic_error_response(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "An internal error occurred while processing your request.",
+            )
+        }
     }
 }
 

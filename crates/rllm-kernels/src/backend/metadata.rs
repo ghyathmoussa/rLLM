@@ -183,6 +183,7 @@ mod tests {
             max_num_blocks_per_seq,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         }
     }
 

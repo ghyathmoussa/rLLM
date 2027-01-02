@@ -180,13 +180,11 @@ impl LoadedLoraAdapter {
                         key.0, key.1
                     )));
                 }
-            } else {
-                if b_by_key.insert(key.clone(), tensor).is_some() {
-                    return Err(candle_core::Error::Msg(format!(
-                        "adapter {adapter_id}: duplicate lora_B tensor for {}.{}",
-                        key.0, key.1
-                    )));
-                }
+            } else if b_by_key.insert(key.clone(), tensor).is_some() {
+                return Err(candle_core::Error::Msg(format!(
+                    "adapter {adapter_id}: duplicate lora_B tensor for {}.{}",
+                    key.0, key.1
+                )));
             }
         }
 

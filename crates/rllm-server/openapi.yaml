@@ -4,7 +4,7 @@ info:
   description: |
     OpenAI-compatible HTTP API for rLLM, a high-performance Rust Large Language Model (LLM) inference engine.
     Supports token streaming, continuous batching, and Prometheus metrics.
-  version: 1.8.0
+  version: 1.9.0
 servers:
   - url: /
     description: Current Server Host

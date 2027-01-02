@@ -32,7 +32,8 @@ What rLLM provides:
 - Prometheus metrics for monitoring
 - Full sampling options (top-k, top-p, min-p, temperature, penalties)
 - Llama-family, Qwen2/Qwen2.5/Qwen3 (dense + MoE), and DeepSeek model support
-- GGUF Quantization support for single-file model loading and CPU/GPU execution
+- GGUF Quantization support for single-file model loading and CPU/GPU execution, including native DeepSeek MLA/MoE files
+- Linear and YaRN RoPE scaling for Qwen checkpoints (`rope_scaling` in `config.json` or GGUF metadata)
 - AWQ & GPTQ 4-bit weight quantization support (optimized GPU CUDA kernels & CPU fallback)
 
 ---
@@ -251,7 +252,7 @@ We provide multi-stage, optimized Docker builds for CPU-only and GPU-accelerated
 | `--quantization` | `auto` | Quantization format (`auto`, `none`, `fp8` E4M3, `gptq`, `awq`, `mxfp8`, `mxfp4`, `nvfp4`, `int8`, `gguf`, `compressed-tensors`; INT4, ModelOpt/TorchAO, and activation-quantized layouts are rejected) |
 | `--quant-bits` | (none) | Quantization bit width, such as `8` for INT8 |
 | `--quant-group-size` | (none) | Quantization group size for formats that use grouped weights |
-| `--max-model-len` | (auto) | Maximum model context length |
+| `--max-model-len` | (auto) | Maximum model context length; lowered with a warning if the KV cache cannot hold one full sequence |
 | `--max-num-seqs` | `256` | Maximum concurrent sequences |
 | `--max-num-batched-tokens` | `4096` | Maximum batched tokens per step |
 | `--gpu-memory-utilization` | `0.9` | GPU memory target (0.01-1.0) |

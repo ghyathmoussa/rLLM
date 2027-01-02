@@ -481,6 +481,7 @@ mod tests {
             max_num_blocks_per_seq,
             common_prefix_blocks: 0,
             sliding_window: window,
+            logit_positions: None,
         };
         base.detect_common_prefix_blocks();
         base

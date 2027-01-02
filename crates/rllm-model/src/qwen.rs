@@ -17,7 +17,7 @@ use crate::{
     llama::{load_linear, validate_linear_shape},
     loader::{WeightMap, validate_quantized_checkpoint},
     registry::{CausalLM, Model},
-    rope::RotaryEmbedding,
+    rope::{RotaryEmbedding, YarnScaling},
 };
 
 /// Supported text-only Qwen decoder families.
@@ -124,6 +124,109 @@ fn one() -> usize {
     1
 }
 
+/// Resolved RoPE scaling for a Qwen checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+enum QwenRopeScaling {
+    None,
+    Linear(f64),
+    Yarn(YarnScaling),
+}
+
+/// Translate GGUF RoPE scaling metadata to the Hugging Face `rope_scaling`
+/// fields, so that both formats share one validation path.
+fn gguf_rope_scaling(
+    metadata: &std::collections::HashMap<String, Value>,
+    architecture: &str,
+) -> Result<Option<serde_json::Value>> {
+    let float = |suffix: &str| -> Result<Option<f64>> {
+        let key = format!("{architecture}.rope.{suffix}");
+        let Some(value) = metadata.get(&key) else { return Ok(None) };
+        match value {
+            Value::F32(value) => Ok(Some(f64::from(*value))),
+            Value::F64(value) => Ok(Some(*value)),
+            _ => anyhow::bail!("invalid GGUF metadata {key}: expected a float"),
+        }
+    };
+    let kind_key = format!("{architecture}.rope.scaling.type");
+    let kind = metadata
+        .get(&kind_key)
+        .map(|value| {
+            value
+                .to_string()
+                .map(|value| value.to_string())
+                .map_err(|e| anyhow::anyhow!("invalid GGUF metadata {kind_key}: {e}"))
+        })
+        .transpose()?;
+    let factor = float("scaling.factor")?;
+    let legacy_factor = float("scale_linear")?;
+    let linear = |factor: f64| {
+        anyhow::ensure!(
+            factor.is_finite() && factor >= 1.0,
+            "GGUF linear RoPE factor must be finite and >= 1"
+        );
+        Ok(Some(serde_json::json!({"type": "linear", "factor": factor})))
+    };
+    match kind.as_deref() {
+        Some("linear") => {
+            let factor = factor.ok_or_else(|| {
+                anyhow::anyhow!("GGUF linear RoPE requires {architecture}.rope.scaling.factor")
+            })?;
+            if let Some(legacy) = legacy_factor {
+                anyhow::ensure!(
+                    (factor - legacy).abs() < 1e-5,
+                    "GGUF linear RoPE factors disagree"
+                );
+            }
+            linear(factor)
+        }
+        Some("yarn") => {
+            anyhow::ensure!(
+                legacy_factor.is_none(),
+                "GGUF YaRN RoPE cannot be combined with {architecture}.rope.scale_linear"
+            );
+            let factor = factor.ok_or_else(|| {
+                anyhow::anyhow!("GGUF YaRN RoPE requires {architecture}.rope.scaling.factor")
+            })?;
+            for unsupported in ["scaling.yarn_ext_factor", "scaling.yarn_log_multiplier"] {
+                anyhow::ensure!(
+                    float(unsupported)?.is_none(),
+                    "unsupported Qwen GGUF YaRN metadata {architecture}.rope.{unsupported}"
+                );
+            }
+            let mut scaling = serde_json::json!({"type": "yarn", "factor": factor});
+            let original_key = format!("{architecture}.rope.scaling.original_context_length");
+            if let Some(value) = metadata.get(&original_key) {
+                scaling["original_max_position_embeddings"] = value
+                    .to_u64()
+                    .map_err(|e| anyhow::anyhow!("invalid GGUF metadata {original_key}: {e}"))?
+                    .into();
+            }
+            for (field, suffix) in [
+                ("attn_factor", "scaling.attn_factor"),
+                ("beta_fast", "scaling.yarn_beta_fast"),
+                ("beta_slow", "scaling.yarn_beta_slow"),
+            ] {
+                if let Some(value) = float(suffix)? {
+                    scaling[field] = value.into();
+                }
+            }
+            Ok(Some(scaling))
+        }
+        Some("none") => {
+            anyhow::ensure!(
+                factor.is_none() && legacy_factor.is_none(),
+                "GGUF unscaled RoPE has scaling factor metadata"
+            );
+            Ok(None)
+        }
+        Some(other) => anyhow::bail!("unsupported Qwen GGUF RoPE scaling type '{other}'"),
+        None => {
+            anyhow::ensure!(factor.is_none(), "GGUF RoPE factor requires {kind_key}");
+            legacy_factor.map_or(Ok(None), linear)
+        }
+    }
+}
+
 impl QwenConfig {
     pub fn from_json(content: &str) -> Result<Self> {
         let config: Self = serde_json::from_str(content).context("deserializing Qwen config")?;
@@ -155,6 +258,7 @@ impl QwenConfig {
             .get("general.architecture")
             .and_then(|value| value.to_string().ok())
             .ok_or_else(|| anyhow::anyhow!("GGUF metadata is missing general.architecture"))?;
+        let rope_scaling = gguf_rope_scaling(&content.metadata, gguf_arch)?;
         let rms_norm_key = format!("{gguf_arch}.attention.layer_norm_rms_epsilon");
         let rms_norm_eps = content
             .metadata
@@ -194,7 +298,7 @@ impl QwenConfig {
             rms_norm_eps,
             rope_theta: core.rope_theta as f64,
             max_position_embeddings: core.max_model_len,
-            rope_scaling: None,
+            rope_scaling,
             attention_bias: None,
             attention_dropout: 0.0,
             use_sliding_window: false,
@@ -229,6 +333,117 @@ impl QwenConfig {
         } else {
             self.attention_bias.unwrap_or(false)
         }
+    }
+
+    fn resolve_rope_scaling(&self) -> Result<QwenRopeScaling> {
+        let Some(scaling) = &self.rope_scaling else {
+            return Ok(QwenRopeScaling::None);
+        };
+        let fields =
+            scaling.as_object().ok_or_else(|| anyhow::anyhow!("rope_scaling must be an object"))?;
+        let scaling_type = fields
+            .get("rope_type")
+            .or_else(|| fields.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("rope_scaling requires rope_type or type"))?;
+        let allowed: &[&str] = match scaling_type {
+            "linear" => &["rope_type", "type", "factor"],
+            "yarn" => &[
+                "rope_type",
+                "type",
+                "factor",
+                "original_max_position_embeddings",
+                "attention_factor",
+                "attn_factor",
+                "beta_fast",
+                "beta_slow",
+            ],
+            other => anyhow::bail!(
+                "unsupported Qwen rope_scaling type '{other}'; only linear and yarn are supported"
+            ),
+        };
+        if let Some(field) = fields.keys().find(|key| !allowed.contains(&key.as_str())) {
+            anyhow::bail!("unsupported field '{field}' in {scaling_type} Qwen rope_scaling");
+        }
+        let number = |field: &str| -> Result<Option<f64>> {
+            match fields.get(field) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_f64()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{scaling_type} rope_scaling field '{field}' must be a positive number"
+                        )
+                    }),
+            }
+        };
+        let factor = number("factor")?
+            .ok_or_else(|| anyhow::anyhow!("{scaling_type} rope_scaling requires factor"))?;
+        anyhow::ensure!(factor >= 1.0, "{scaling_type} rope_scaling factor must be >= 1");
+        if scaling_type == "linear" {
+            return Ok(QwenRopeScaling::Linear(factor));
+        }
+
+        let original_max_position_embeddings = match fields.get("original_max_position_embeddings")
+        {
+            None | Some(serde_json::Value::Null) => self.max_position_embeddings,
+            Some(value) => value.as_u64().filter(|&value| value > 0).ok_or_else(|| {
+                anyhow::anyhow!("yarn original_max_position_embeddings must be a positive integer")
+            })? as usize,
+        };
+        let beta_fast = number("beta_fast")?.unwrap_or(32.0);
+        let beta_slow = number("beta_slow")?.unwrap_or(1.0);
+        anyhow::ensure!(beta_fast > beta_slow, "yarn beta_fast must be greater than beta_slow");
+        // `attention_factor` (Transformers) is absolute. `attn_factor` (vLLM and
+        // llama.cpp) multiplies the default factor; Transformers ignores it.
+        let attention_factor = match (number("attention_factor")?, number("attn_factor")?) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("yarn attention_factor and attn_factor are mutually exclusive")
+            }
+            (Some(absolute), None) => absolute,
+            (None, relative) => {
+                YarnScaling::default_attention_factor(factor) * relative.unwrap_or(1.0)
+            }
+        };
+        Ok(QwenRopeScaling::Yarn(YarnScaling {
+            factor,
+            original_max_position_embeddings,
+            beta_fast,
+            beta_slow,
+            attention_factor,
+        }))
+    }
+
+    fn rotary_embedding(&self, head_dim: usize, device: &Device) -> Result<RotaryEmbedding> {
+        let positions = self.max_position_embeddings;
+        let rope = match self.resolve_rope_scaling()? {
+            QwenRopeScaling::None => {
+                RotaryEmbedding::new(head_dim, positions, self.rope_theta as f32, device)
+            }
+            QwenRopeScaling::Linear(factor) => RotaryEmbedding::new_with_linear_scale(
+                head_dim,
+                positions,
+                self.rope_theta as f32,
+                factor,
+                device,
+            ),
+            QwenRopeScaling::Yarn(yarn) => {
+                // Checkpoints may keep the unscaled max_position_embeddings, so
+                // cover the full extended context.
+                let extended =
+                    (yarn.original_max_position_embeddings as f64 * yarn.factor).ceil() as usize;
+                RotaryEmbedding::new_with_yarn(
+                    head_dim,
+                    positions.max(extended),
+                    self.rope_theta,
+                    &yarn,
+                    device,
+                )
+            }
+        };
+        rope.context("creating Qwen rotary embeddings")
     }
 
     fn validate_fields(&self) -> Result<()> {
@@ -298,11 +513,7 @@ impl QwenConfig {
                 self.rope_theta
             );
         }
-        if self.rope_scaling.is_some() {
-            anyhow::bail!(
-                "{label}: field 'rope_scaling' is configured, but scaled Qwen RoPE is not supported"
-            );
-        }
+        self.resolve_rope_scaling().with_context(|| format!("{label}: invalid rope_scaling"))?;
         if self.use_sliding_window {
             anyhow::bail!(
                 "{label}: field 'use_sliding_window' is true (sliding_window={:?}), but sliding-window attention is not fully implemented in rLLM",
@@ -888,13 +1099,7 @@ impl QwenModel {
         if !weights.is_empty() {
             tracing::warn!(unconsumed = ?weights.unconsumed_names(), "unconsumed Qwen checkpoint tensors");
         }
-        let rope = RotaryEmbedding::new(
-            core.head_dim,
-            config.max_position_embeddings,
-            config.rope_theta as f32,
-            &device,
-        )
-        .context("creating Qwen rotary embeddings")?;
+        let rope = config.rotary_embedding(core.head_dim, &device)?;
         tracing::info!(
             architecture = ?architecture,
             layers = core.num_layers,
@@ -952,6 +1157,7 @@ impl QwenModel {
                 .forward_paged(&hidden, positions, cache, metadata, layer, &self.rope, lora)
                 .with_context(|| format!("Qwen layer {layer}"))?;
         }
+        let hidden = crate::layers::select_logit_positions(hidden, metadata)?;
         self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
     }
 
@@ -1364,15 +1570,129 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sliding_window_and_rope_scaling() {
+    fn rejects_sliding_window_and_unsupported_rope_scaling() {
         let sliding = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
             "\"tie_word_embeddings\": true",
             "\"tie_word_embeddings\": true, \"use_sliding_window\": true",
         );
         assert!(QwenConfig::from_json(&sliding).is_err());
-        let scaling = qwen_json("Qwen2ForCausalLM", "qwen2", false)
-            .replace("\"tie_word_embeddings\": true", "\"tie_word_embeddings\": true, \"rope_scaling\": {\"type\": \"linear\", \"factor\": 2.0}");
-        assert!(QwenConfig::from_json(&scaling).is_err());
+        for scaling in [
+            r#"{"type":"longrope","factor":2.0}"#,
+            r#"{"type":"yarn"}"#,
+            r#"{"type":"yarn","factor":2.0,"original_max_position_embeddings":0}"#,
+            r#"{"type":"yarn","factor":2.0,"beta_fast":1,"beta_slow":32}"#,
+            r#"{"type":"yarn","factor":2.0,"attention_factor":1.0,"attn_factor":1.0}"#,
+            r#"{"type":"yarn","factor":2.0,"mscale":0.7}"#,
+            r#"{"type":"linear","factor":0.5}"#,
+            r#"{"type":"linear","factor":2.0,"extra":1}"#,
+        ] {
+            let json = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
+                "\"tie_word_embeddings\": true",
+                &format!("\"tie_word_embeddings\": true, \"rope_scaling\": {scaling}"),
+            );
+            assert!(QwenConfig::from_json(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_linear_rope_scaling() -> Result<()> {
+        let json = qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
+            "\"tie_word_embeddings\": true",
+            "\"tie_word_embeddings\": true, \"rope_scaling\": {\"rope_type\": \"linear\", \"factor\": 2.0}",
+        );
+        let config = QwenConfig::from_json(&json)?;
+        assert_eq!(config.resolve_rope_scaling()?, QwenRopeScaling::Linear(2.0));
+        let model = QwenForCausalLM::from_weights(
+            core("Qwen2ForCausalLM"),
+            config,
+            weights(QwenArchitecture::Qwen2, false)?,
+        )?;
+        assert_eq!(model.generate(&[1, 2], 3)?.len(), 3);
+        Ok(())
+    }
+
+    fn qwen_with_scaling(scaling: &str) -> Result<QwenConfig> {
+        QwenConfig::from_json(&qwen_json("Qwen2ForCausalLM", "qwen2", false).replace(
+            "\"tie_word_embeddings\": true",
+            &format!("\"tie_word_embeddings\": true, \"rope_scaling\": {scaling}"),
+        ))
+    }
+
+    fn yarn(config: &QwenConfig) -> Result<YarnScaling> {
+        match config.resolve_rope_scaling()? {
+            QwenRopeScaling::Yarn(yarn) => Ok(yarn),
+            other => anyhow::bail!("expected YaRN, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn yarn_rope_scaling_resolves_defaults_and_attention_factors() -> Result<()> {
+        let defaults = yarn(&qwen_with_scaling(r#"{"rope_type":"yarn","factor":4.0}"#)?)?;
+        assert_eq!(defaults.original_max_position_embeddings, 32);
+        assert_eq!((defaults.beta_fast, defaults.beta_slow), (32.0, 1.0));
+        assert!((defaults.attention_factor - 1.138_629_436).abs() < 1e-8);
+        // DeepSeek-R1-0528-Qwen3-8B cancels the default factor with `attn_factor`.
+        let relative = yarn(&qwen_with_scaling(
+            r#"{"rope_type":"yarn","factor":4.0,"attn_factor":0.8782488562869419}"#,
+        )?)?;
+        assert!((relative.attention_factor - 1.0).abs() < 1e-6);
+        let absolute = yarn(&qwen_with_scaling(
+            r#"{"type":"yarn","factor":4.0,"attention_factor":1.5,"beta_fast":16,"beta_slow":2}"#,
+        )?)?;
+        assert_eq!(absolute.attention_factor, 1.5);
+        assert_eq!((absolute.beta_fast, absolute.beta_slow), (16.0, 2.0));
+        Ok(())
+    }
+
+    #[test]
+    fn yarn_model_generates_past_the_original_context() -> Result<()> {
+        let config = qwen_with_scaling(
+            r#"{"type":"yarn","factor":4.0,"original_max_position_embeddings":32}"#,
+        )?;
+        let model = QwenForCausalLM::from_weights(
+            core("Qwen2ForCausalLM"),
+            config,
+            weights(QwenArchitecture::Qwen2, false)?,
+        )?;
+        let prompt = vec![1; 40];
+        assert_eq!(model.generate(&prompt, 42)?.len(), 42);
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_yarn_metadata_matches_hugging_face_fields() -> Result<()> {
+        let mut metadata = HashMap::new();
+        let mut set = |key: &str, value| metadata.insert(format!("qwen3.rope.{key}"), value);
+        set("scaling.type", Value::String("yarn".into()));
+        set("scaling.factor", Value::F32(4.0));
+        set("scaling.original_context_length", Value::U32(32768));
+        set("scaling.attn_factor", Value::F32(0.878_248_9));
+        let mut config = qwen_with_scaling(r#"{"type":"linear","factor":1.0}"#)?;
+        config.rope_scaling = gguf_rope_scaling(&metadata, "qwen3")?;
+        let resolved = yarn(&config)?;
+        assert_eq!((resolved.factor, resolved.original_max_position_embeddings), (4.0, 32768));
+        assert!((resolved.attention_factor - 1.0).abs() < 1e-6);
+        metadata.remove("qwen3.rope.scaling.factor");
+        assert!(gguf_rope_scaling(&metadata, "qwen3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_linear_rope_metadata_is_not_discarded() -> Result<()> {
+        let mut metadata = HashMap::new();
+        metadata.insert("qwen2.rope.scaling.type".into(), Value::String("linear".into()));
+        metadata.insert("qwen2.rope.scaling.factor".into(), Value::F32(2.0));
+        let scaling = gguf_rope_scaling(&metadata, "qwen2")?.unwrap();
+        assert_eq!(scaling["type"], "linear");
+        assert_eq!(scaling["factor"], 2.0);
+        metadata.insert("qwen2.rope.scaling.type".into(), Value::String("longrope".into()));
+        assert!(gguf_rope_scaling(&metadata, "qwen2").is_err());
+        metadata.remove("qwen2.rope.scaling.type");
+        assert!(gguf_rope_scaling(&metadata, "qwen2").is_err());
+        metadata.remove("qwen2.rope.scaling.factor");
+        metadata.insert("qwen2.rope.scale_linear".into(), Value::F32(4.0));
+        assert_eq!(gguf_rope_scaling(&metadata, "qwen2")?.unwrap()["factor"], 4.0);
+        Ok(())
     }
 
     #[test]

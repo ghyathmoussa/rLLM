@@ -109,6 +109,12 @@ fn main() {
     let lib_dir = find_cuda_lib_dir(&cuda_home).unwrap_or_else(|| cuda_home.join("lib64"));
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
+
+    // nvcc emits C++ objects that need the C++ runtime (static guards, exception
+    // personality). Do not rely on another crate to link it.
+    if cfg!(target_os = "linux") {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
 
 fn require_cuda(reason: &str) {

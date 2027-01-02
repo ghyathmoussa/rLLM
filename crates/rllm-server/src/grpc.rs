@@ -15,7 +15,8 @@ use crate::{
         validate_tool_call_request,
     },
     server::{
-        AppState, EngineCompletion, ModelRuntime, finish_reason_to_openai, submit_and_collect,
+        AbortOnDrop, AppState, EngineCompletion, ModelRuntime, finish_reason_to_openai,
+        submit_and_collect,
     },
 };
 
@@ -190,10 +191,14 @@ impl InferenceService for GrpcInferenceService {
         let response_tools = response_tools(&req);
         let response_tool_choice = req.tool_choice.clone();
         let reasoning_parser = self.state.reasoning_parser().cloned();
+        let request_timeout = Duration::from_secs(self.state.request_timeout_secs());
         let stream = try_stream! {
             if let Some(runtime) = runtime {
                 let mut decoder = crate::server::StreamText::new(openai::extract_stop_strings(&req.stop));
-                let mut receiver = start_chat_stream(runtime.clone(), req).await?;
+                let (request_id, mut receiver) = start_chat_stream(runtime.clone(), req).await?;
+                let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), 1);
+                abort_guard.push(request_id);
+                let deadline = tokio::time::Instant::now() + request_timeout;
                 let id = generate_completion_id("chatcmpl");
                 let created = now_timestamp();
                 yield pb::ChatCompletionChunk {
@@ -219,11 +224,22 @@ impl InferenceService for GrpcInferenceService {
                 let mut arguments = crate::tool_parser::ArgumentStream::default();
                 let mut reasoning_state = reasoning_parser.as_ref().map(|p| p.new_stream_state());
                 let mut reasoning_text_so_far = String::new();
-                while let Some(output) = receiver.recv().await {
+                loop {
+                    let output = match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                        Ok(Some(output)) => output,
+                        Ok(None) => break,
+                        Err(_) => {
+                            abort_guard.abort_all_unfinished();
+                            Err(Status::deadline_exceeded("request timed out"))?
+                        }
+                    };
                     let chunk_text = decoder.push(&runtime, &output).await.map_err(internal_status)?;
                     let finished = output.finished || decoder.matched.is_some();
                     if finished && !output.finished {
                         let _ = runtime.engine.abort_request(output.request_id);
+                    }
+                    if finished {
+                        abort_guard.mark_finished(0);
                     }
                     if response_tools.is_some() {
                         tool_text.push_str(&chunk_text);
@@ -435,6 +451,7 @@ impl InferenceService for GrpcInferenceService {
         )?;
         let model = req.model.clone();
         let runtime = self.state.resolve_model(&req.model).map_err(Status::not_found)?;
+        let request_timeout = Duration::from_secs(self.state.request_timeout_secs());
         let stream = try_stream! {
             if let Some(runtime) = runtime {
                 let prompt = match &req.prompt {
@@ -443,10 +460,10 @@ impl InferenceService for GrpcInferenceService {
                         "gRPC currently only supports a single prompt",
                     ))?,
                 };
-                let token_ids =
-                    runtime.tokenizer.encode(prompt.clone(), true).await.map_err(|e| {
-                        Status::internal(format!("failed to tokenize completion prompt: {e}"))
-                    })?;
+                let token_ids = runtime.tokenizer.encode(prompt.clone(), true).await.map_err(|e| {
+                    tracing::error!(error = ?e, "failed to tokenize gRPC completion prompt");
+                    Status::internal("An internal error occurred while processing your request.")
+                })?;
                 let mut sampling_params = completion_request_to_sampling_params(&req);
                 runtime.apply_default_speculative_decoding(&mut sampling_params);
                 sampling_params
@@ -454,10 +471,11 @@ impl InferenceService for GrpcInferenceService {
                     .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
 
                 let mut decoder = crate::server::StreamText::new(sampling_params.stop.clone());
+                let request_id = RequestId::new();
                 let mut receiver = runtime
                     .engine
                     .add_request_stream(InferenceRequest {
-                        request_id: RequestId::new(),
+                        request_id,
                         prompt: Some(prompt),
                         token_ids: Some(token_ids.clone()),
                         messages: None,
@@ -469,15 +487,29 @@ impl InferenceService for GrpcInferenceService {
                         lora_adapter_id: runtime.adapter.clone(),
                     })
                     .map_err(internal_status)?;
+                let mut abort_guard = AbortOnDrop::new(runtime.engine.clone(), 1);
+                abort_guard.push(request_id);
+                let deadline = tokio::time::Instant::now() + request_timeout;
 
                 let id = generate_completion_id("cmpl");
                 let created = now_timestamp();
                 let elapsed_start = std::time::Instant::now();
-                while let Some(output) = receiver.recv().await {
+                loop {
+                    let output = match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                        Ok(Some(output)) => output,
+                        Ok(None) => break,
+                        Err(_) => {
+                            abort_guard.abort_all_unfinished();
+                            Err(Status::deadline_exceeded("request timed out"))?
+                        }
+                    };
                     let chunk_text = decoder.push(&runtime, &output).await.map_err(internal_status)?;
                     let finished = output.finished || decoder.matched.is_some();
                     if finished && !output.finished {
                         let _ = runtime.engine.abort_request(output.request_id);
+                    }
+                    if finished {
+                        abort_guard.mark_finished(0);
                     }
 
                     let finish_reason = decoder.matched.as_ref().map(|_| "stop".to_owned()).or_else(|| {
@@ -545,12 +577,14 @@ async fn run_chat_completion(
             req.chat_template_kwargs.clone(),
         )
         .await
-        .map_err(|e| Status::internal(format!("failed to render chat template: {e}")))?;
-    let token_ids = runtime
-        .tokenizer
-        .encode(prompt.clone(), false)
-        .await
-        .map_err(|e| Status::internal(format!("failed to tokenize chat prompt: {e}")))?;
+        .map_err(|e| {
+            tracing::error!(error = ?e, "failed to render gRPC chat template");
+            Status::internal("An internal error occurred while processing your request.")
+        })?;
+    let token_ids = runtime.tokenizer.encode(prompt.clone(), false).await.map_err(|e| {
+        tracing::error!(error = ?e, "failed to tokenize gRPC chat prompt");
+        Status::internal("An internal error occurred while processing your request.")
+    })?;
     let mut sampling_params = chat_request_to_sampling_params(&req);
     runtime.apply_default_speculative_decoding(&mut sampling_params);
     sampling_params
@@ -565,7 +599,10 @@ async fn run_chat_completion(
 async fn start_chat_stream(
     runtime: ModelRuntime,
     req: openai::ChatCompletionRequest,
-) -> Result<tokio::sync::mpsc::UnboundedReceiver<rllm_core::output::RequestOutput>, Status> {
+) -> Result<
+    (RequestId, tokio::sync::mpsc::UnboundedReceiver<rllm_core::output::RequestOutput>),
+    Status,
+> {
     validate_tool_call_request(&req).map_err(Status::invalid_argument)?;
     let messages = messages_for_chat_template(&req).map_err(Status::invalid_argument)?;
     let tools = tools_for_chat_template(&req).map_err(Status::invalid_argument)?;
@@ -581,22 +618,25 @@ async fn start_chat_stream(
             req.chat_template_kwargs.clone(),
         )
         .await
-        .map_err(|e| Status::internal(format!("failed to render chat template: {e}")))?;
-    let token_ids = runtime
-        .tokenizer
-        .encode(prompt.clone(), false)
-        .await
-        .map_err(|e| Status::internal(format!("failed to tokenize chat prompt: {e}")))?;
+        .map_err(|e| {
+            tracing::error!(error = ?e, "failed to render gRPC chat stream template");
+            Status::internal("An internal error occurred while processing your request.")
+        })?;
+    let token_ids = runtime.tokenizer.encode(prompt.clone(), false).await.map_err(|e| {
+        tracing::error!(error = ?e, "failed to tokenize gRPC chat stream prompt");
+        Status::internal("An internal error occurred while processing your request.")
+    })?;
     let mut sampling_params = chat_request_to_sampling_params(&req);
     runtime.apply_default_speculative_decoding(&mut sampling_params);
     sampling_params
         .validate()
         .map_err(|e| Status::invalid_argument(format!("invalid sampling params: {e}")))?;
 
-    runtime
+    let request_id = RequestId::new();
+    let receiver = runtime
         .engine
         .add_request_stream(InferenceRequest {
-            request_id: RequestId::new(),
+            request_id,
             prompt: Some(prompt),
             token_ids: Some(token_ids),
             messages: None,
@@ -607,7 +647,8 @@ async fn start_chat_stream(
             cache_salt: None,
             lora_adapter_id: runtime.adapter.clone(),
         })
-        .map_err(internal_status)
+        .map_err(internal_status)?;
+    Ok((request_id, receiver))
 }
 
 fn proto_to_chat_request(

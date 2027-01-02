@@ -31,7 +31,7 @@ pub trait Model: Send + Sync {
     ///
     /// Uses `GpuKVCache` for block-addressed K/V storage and `AttentionMetadata`
     /// for batched attention computation. Falls back to `forward()` when CUDA
-    /// is not available.
+    /// is not available. Returns logits for `attn_meta.logit_positions` only.
     fn forward_paged(
         &self,
         input_ids: &Tensor,
@@ -42,9 +42,10 @@ pub trait Model: Send + Sync {
     ) -> Result<Tensor> {
         // Default: fall back to legacy forward (no paged attention).
         // Models that support PagedAttention should override this.
-        let _ = (gpu_kv_cache, attn_meta);
+        let _ = gpu_kv_cache;
         let mut kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; self.config().num_layers];
-        self.forward(input_ids, positions, &mut kv_cache, lora)
+        let logits = self.forward(input_ids, positions, &mut kv_cache, lora)?;
+        Ok(crate::layers::select_logit_positions(logits, attn_meta)?)
     }
 
     /// Decode-only paged forward pass using pre-allocated, address-stable

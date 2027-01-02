@@ -105,6 +105,7 @@ impl Model for LlamaForCausalLM {
     ) -> Result<Tensor> {
         let hidden =
             self.model.forward_paged(input_ids, positions, gpu_kv_cache, attn_meta, lora)?;
+        let hidden = crate::layers::select_logit_positions(hidden, attn_meta)?;
         let logits = self.model.lm_head.forward(&hidden).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(logits)
     }
@@ -248,6 +249,19 @@ pub(crate) fn load_linear(
             return Ok(Linear::new(weight));
         }
         anyhow::bail!("{prefix}: missing packed qweight and dense weight");
+    }
+
+    // GGUF files can keep individual projections in F32/F16/BF16.
+    let is_gguf = config
+        .quantization
+        .as_ref()
+        .is_some_and(|q| q.kind == rllm_core::config::QuantizationKind::Gguf);
+    let weight_name = format!("{prefix}.weight");
+    if is_gguf
+        && !weights.gguf_weights.contains_key(&weight_name)
+        && let Some(weight) = weights.weights.remove(&weight_name)
+    {
+        return Ok(Linear::new(weight));
     }
 
     let quant_factory =

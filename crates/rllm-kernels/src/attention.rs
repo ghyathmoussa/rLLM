@@ -83,6 +83,11 @@ pub struct AttentionMetadata {
     /// `window_size` tokens. This reduces KV cache usage for long sequences.
     /// Set to `None` for full attention.
     pub sliding_window: Option<usize>,
+    /// Batch token indices that need logits, in output order.
+    ///
+    /// `None` computes logits for every token. A prompt only needs its last
+    /// token's, and the vocabulary projection of a whole chunk is large.
+    pub logit_positions: Option<Vec<usize>>,
 }
 
 impl AttentionMetadata {
@@ -98,6 +103,7 @@ impl AttentionMetadata {
             max_num_blocks_per_seq: 0,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         }
     }
 
@@ -123,6 +129,7 @@ impl AttentionMetadata {
             max_num_blocks_per_seq,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         }
     }
 
@@ -169,6 +176,7 @@ impl AttentionMetadata {
             max_num_blocks_per_seq,
             common_prefix_blocks: 0,
             sliding_window: None,
+            logit_positions: None,
         }
     }
 
@@ -1765,8 +1773,8 @@ mod tests {
             // must produce 4. The old kernel used query-chunk-relative length
             // and returned only the first cached value.
             let half_bits = |value: f32| half::f16::from_f32(value).to_bits();
-            let key_host = vec![half_bits(0.0); 4];
-            let value_host = vec![half_bits(2.0), half_bits(4.0), half_bits(6.0), half_bits(0.0)];
+            let key_host = [half_bits(0.0); 4];
+            let value_host = [half_bits(2.0), half_bits(4.0), half_bits(6.0), half_bits(0.0)];
             let query_host = [half_bits(0.0)];
             let block_tables = [0i32];
             let seq_lens = [3i32];

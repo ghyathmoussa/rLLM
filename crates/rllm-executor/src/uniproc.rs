@@ -112,6 +112,10 @@ impl Executor for UniProcExecutor {
         // Weights must be resident before profiling free memory.
         self.worker.load_model_weights()?;
         let num_blocks = if let Some(config) = kv_cache_configs.first() {
+            // Calibrate INT8 KV cache scales from a forward pass with
+            // representative tokens.  No-op when the cache dtype is not INT8.
+            self.worker.calibrate_kv_cache(&config.spec)?;
+
             // CPU inference uses Candle's per-request KV cache.  The block
             // count remains a logical scheduler limit, so do not try to size
             // it from GPU memory (which is zero on a CPU worker).
@@ -128,10 +132,6 @@ impl Executor for UniProcExecutor {
             };
             let fitted_config = KVCacheConfig { num_blocks: fitted, spec: config.spec.clone() };
             self.worker.initialize_kv_cache(&fitted_config)?;
-
-            // Calibrate INT8 KV cache scales from a forward pass with
-            // representative tokens.  No-op when the cache dtype is not INT8.
-            self.worker.calibrate_kv_cache()?;
 
             // Opt-in CUDA decode graph warmup/capture (no-op unless
             // `cuda_graph_replay_enabled` is set via `RLLM_CUDA_GRAPHS=1`
@@ -213,10 +213,40 @@ impl Executor for UniProcExecutor {
         }
 
         // 2. Build attention metadata.
-        let attn_meta = self.worker.model_runner().build_attention_metadata(&batch);
+        #[cfg_attr(not(feature = "candle-backend"), allow(unused_mut))]
+        let mut attn_meta = self.worker.model_runner().build_attention_metadata(&batch);
 
         // 3. Model forward pass.
         let vocab_size = self.worker.model_runner().vocab_size();
+
+        // Row of each request's first logits in the batched output. Speculative
+        // requests need every position; others need the last one, and prompt
+        // chunks that do not finish the prompt need none.
+        #[cfg(feature = "candle-backend")]
+        let logit_rows = {
+            let mut positions = Vec::with_capacity(batch.num_seqs);
+            let mut rows = Vec::with_capacity(batch.num_seqs);
+            let mut start = 0usize;
+            for i in 0..batch.num_seqs {
+                let (id, tokens) = (&batch.request_ids[i], batch.tokens_per_seq[i]);
+                let runner = self.worker.model_runner();
+                rows.push(positions.len());
+                if !batch.is_prefill[i] && speculative_draft_map.contains_key(id) {
+                    positions.extend(start..start + tokens);
+                } else if !batch.is_prefill[i]
+                    || runner.num_computed(id) + tokens >= runner.prompt_len(id)
+                {
+                    positions.push(start + tokens - 1);
+                }
+                start += tokens;
+            }
+            // The model needs at least one row.
+            if positions.is_empty() {
+                positions.push(0);
+            }
+            attn_meta.logit_positions = Some(positions);
+            rows
+        };
 
         // Opt-in CUDA decode graph replay: only attempted when explicitly
         // enabled on the worker (`RLLM_CUDA_GRAPHS=1` or
@@ -542,13 +572,14 @@ impl Executor for UniProcExecutor {
                         let mut eager_kv_base: Option<usize> = None;
 
                         if let Some(ref all_logits) = batched_logits {
+                            let first_row = logit_rows[i];
                             let total_logit_positions = all_logits.dim(1)?;
                             anyhow::ensure!(
-                                token_offset + n_tokens <= total_logit_positions,
+                                first_row + n_tokens <= total_logit_positions,
                                 "batched logits have {} positions, cannot extract {}..{} for speculative request {:?}",
                                 total_logit_positions,
-                                token_offset,
-                                token_offset + n_tokens,
+                                first_row,
+                                first_row + n_tokens,
                                 request_id
                             );
                             let vocab_dim = all_logits.dim(2)?;
@@ -558,7 +589,7 @@ impl Executor for UniProcExecutor {
                                 request_id
                             );
                             for j in 0..n_tokens {
-                                let pos_idx = token_offset + j;
+                                let pos_idx = first_row + j;
                                 let l = all_logits
                                     .narrow(1, pos_idx, 1)
                                     .and_then(|t| t.reshape((vocab_dim,)))
@@ -670,18 +701,15 @@ impl Executor for UniProcExecutor {
                         #[cfg(feature = "candle-backend")]
                         {
                             if let Some(ref all_logits) = batched_logits {
-                                let last_token_idx = token_offset + n_tokens - 1;
-                                if let Ok(req_logits) = all_logits
-                                    .narrow(1, last_token_idx, 1)
-                                    .and_then(|t| t.reshape((all_logits.dim(2)?,)))
-                                    .and_then(|t| t.to_dtype(candle_core::DType::F32))
-                                    .and_then(|t| t.to_vec1::<f32>())
-                                {
-                                    logits_vec = Some(req_logits);
+                                if !is_partial_prefill {
+                                    let row = all_logits
+                                        .narrow(1, logit_rows[i], 1)?
+                                        .reshape((all_logits.dim(2)?,))?
+                                        .to_dtype(candle_core::DType::F32)?
+                                        .to_vec1::<f32>()?;
+                                    logits_vec = Some(row);
                                 }
-                            }
-
-                            if logits_vec.is_none() && self.worker.has_loaded_model() {
+                            } else if self.worker.has_loaded_model() {
                                 let start = self.worker.model_runner().num_computed(&request_id);
                                 let tokens_to_run = if is_prefill {
                                     let end = start + n_tokens;
@@ -800,13 +828,13 @@ impl Executor for UniProcExecutor {
             Ok(())
         })();
 
-        if let Err(err) = step_result {
-            #[cfg(feature = "candle-backend")]
+        #[cfg(feature = "candle-backend")]
+        if step_result.is_err() {
             for (rid, orig_len) in eager_kv_rollbacks {
                 let _ = self.worker.model_runner_mut().truncate_kv_cache(&rid, orig_len);
             }
-            return Err(err);
         }
+        step_result?;
 
         // Commit all request state updates atomically after the batch succeeds.
         for update in pending_updates {
@@ -969,6 +997,203 @@ mod tests {
             quantization: None,
             tokenizer_mode: rllm_core::config::TokenizerMode::Auto,
         }
+    }
+
+    #[cfg(feature = "candle-backend")]
+    #[test]
+    fn greedy_context_is_independent_of_chunking_batching_and_eviction() -> Result<()> {
+        use candle_core::{Device as CandleDevice, Tensor};
+        use rllm_core::{
+            config::{CacheConfig, SchedulerConfig},
+            request::InferenceRequest,
+        };
+        use rllm_model::{ModelRunner, llama::LlamaForCausalLM, loader::WeightMap};
+        use rllm_scheduler::Scheduler;
+
+        // CPU uses real per-request Candle KV tensors, not shared GPU attention.
+        // This catches scheduling/bookkeeping bugs only, not GPU numeric drift.
+        let cfg = test_model_config();
+        let device = CandleDevice::Cpu;
+        let mut weights = HashMap::new();
+        let mut seed = 0x12345678u32;
+        let mut matrix = |rows: usize, cols: usize| -> Result<Tensor> {
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed as f32 / u32::MAX as f32 - 0.5) * 0.3
+                })
+                .collect();
+            Ok(Tensor::from_vec(values, (rows, cols), &device)?)
+        };
+        weights.insert("model.embed_tokens.weight".into(), matrix(32, 64)?);
+        weights.insert("lm_head.weight".into(), matrix(32, 64)?);
+        weights.insert(
+            "model.norm.weight".into(),
+            Tensor::ones(64, candle_core::DType::F32, &device)?,
+        );
+        for layer in 0..2 {
+            let prefix = format!("model.layers.{layer}");
+            for (name, rows, cols) in [
+                ("self_attn.q_proj", 64, 64),
+                ("self_attn.k_proj", 64, 64),
+                ("self_attn.v_proj", 64, 64),
+                ("self_attn.o_proj", 64, 64),
+                ("mlp.gate_proj", 128, 64),
+                ("mlp.up_proj", 128, 64),
+                ("mlp.down_proj", 64, 128),
+            ] {
+                weights.insert(format!("{prefix}.{name}.weight"), matrix(rows, cols)?);
+            }
+            for name in ["input_layernorm", "post_attention_layernorm"] {
+                weights.insert(
+                    format!("{prefix}.{name}.weight"),
+                    Tensor::ones(64, candle_core::DType::F32, &device)?,
+                );
+            }
+        }
+        let weights = WeightMap {
+            weights,
+            quantized: HashMap::new(),
+            gguf_weights: HashMap::new(),
+            quant_schema: None,
+            device: device.clone(),
+        };
+        // Verify the fixture really uses context and populates attention KV.
+        {
+            use rllm_model::Model;
+            let model = LlamaForCausalLM::from_weights(cfg.clone(), weights.clone())?;
+            let mut kv = vec![None; 2];
+            let a = model.forward(
+                &Tensor::new(&[[1u32, 2, 3]], &device)?,
+                &[0, 1, 2],
+                &mut kv,
+                None,
+            )?;
+            assert!(kv.iter().all(Option::is_some));
+            let mut other_kv = vec![None; 2];
+            let b = model.forward(
+                &Tensor::new(&[[4u32, 2, 3]], &device)?,
+                &[0, 1, 2],
+                &mut other_kv,
+                None,
+            )?;
+            assert_ne!(
+                a.narrow(1, 2, 1)?.flatten_all()?.to_vec1::<f32>()?,
+                b.narrow(1, 2, 1)?.flatten_all()?.to_vec1::<f32>()?
+            );
+        }
+        let prompts: Vec<Vec<u32>> = [3, 11, 19, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (0..n).map(|p| 1 + ((p * 7 + i * 3) % 30) as u32).collect())
+            .collect();
+        let run =
+            |prompts: &[Vec<u32>], budget, blocks| -> Result<(Vec<Vec<u32>>, bool, bool, usize)> {
+                let model = LlamaForCausalLM::from_weights(cfg.clone(), weights.clone())?;
+                let mut worker = Worker::new(0, cfg.clone(), Device::Cpu, 4);
+                worker.set_candle_model(ModelRunner::from_model(Box::new(model), device.clone()));
+                let mut executor = UniProcExecutor::new(worker);
+                executor.set_eos_token_id(32);
+                let mut scheduler = Scheduler::new(
+                    SchedulerConfig {
+                        max_num_seqs: 4,
+                        max_num_batched_tokens: budget,
+                        max_num_scheduled_tokens: budget,
+                        long_prefill_token_threshold: budget,
+                        enable_chunked_prefill: true,
+                        scheduling_policy: rllm_core::config::SchedulingPolicy::FCFS,
+                        stream_interval: 1,
+                        async_scheduling: false,
+                    },
+                    &CacheConfig {
+                        block_size: 4,
+                        enable_prefix_caching: false,
+                        hash_block_size: 4,
+                        gpu_memory_utilization: 0.9,
+                        cpu_swap_bytes: 0,
+                        cache_dtype: DType::F16,
+                        num_gpu_blocks: blocks,
+                        prefix_hash_algorithm: rllm_core::config::PrefixHashAlgorithm::Sha256Cbor,
+                        sliding_window: None,
+                    },
+                    blocks,
+                    128,
+                );
+                let ids: Vec<_> = prompts.iter().map(|_| RequestId::new()).collect();
+                let mut generated = vec![Vec::new(); prompts.len()];
+                for (&id, prompt) in ids.iter().zip(prompts) {
+                    let params = SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: Some(12),
+                        ..SamplingParams::default()
+                    };
+                    executor.add_request(id, prompt.clone(), params.clone(), None)?;
+                    scheduler.add_request(InferenceRequest {
+                        request_id: id,
+                        prompt: None,
+                        token_ids: Some(prompt.clone()),
+                        messages: None,
+                        sampling_params: params,
+                        arrival_time: std::time::Instant::now(),
+                        priority: 0,
+                        stream: false,
+                        cache_salt: None,
+                        lora_adapter_id: None,
+                    });
+                }
+                let (mut split, mut mixed, mut evictions) = (false, false, 0);
+                for _ in 0..1000 {
+                    if !scheduler.has_work() {
+                        break;
+                    }
+                    let scheduled = scheduler.step();
+                    split |= !scheduled.continuing_prefill.is_empty();
+                    mixed |=
+                        scheduled.stats.prefill_tokens > 0 && scheduled.stats.decode_tokens > 0;
+                    for id in &scheduled.preempted {
+                        let index = ids.iter().position(|i| i == id).unwrap();
+                        // Count only evictions that must recompute generated tokens.
+                        evictions += usize::from(!generated[index].is_empty());
+                        scheduler.append_recompute_tokens(*id, &generated[index]);
+                    }
+                    let output = executor.execute_model(&scheduled)?;
+                    for row in output.per_request_outputs {
+                        let index = ids.iter().position(|i| *i == row.request_id).unwrap();
+                        generated[index].extend(row.token_ids);
+                        if generated[index].len() >= 12 {
+                            scheduler.abort_request(row.request_id);
+                            executor.abort_request(&row.request_id);
+                        }
+                    }
+                }
+                assert!(
+                    generated.iter().all(|v| v.len() == 12),
+                    "requests did not complete: {generated:?}"
+                );
+                Ok((generated, split, mixed, evictions))
+            };
+        let expected = prompts
+            .iter()
+            .map(|p| run(std::slice::from_ref(p), 128, 64).map(|mut v| v.0.remove(0)))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, tokens) in expected.iter().enumerate() {
+            assert!(!expected[..index].contains(tokens), "prompts must give distinct outputs");
+        }
+        let mut total_evictions = 0;
+        for blocks in [9, 10, 12, 14] {
+            for budget in [5, 16] {
+                let (actual, split, mixed, evictions) = run(&prompts, budget, blocks)?;
+                println!("blocks={blocks} budget={budget} evictions={evictions}");
+                assert!(split, "no split prefill exercised");
+                assert!(mixed, "no mixed prefill/decode step exercised");
+                assert_eq!(actual, expected, "blocks={blocks} budget={budget}");
+                total_evictions += evictions;
+            }
+        }
+        assert!(total_evictions > 0, "no partly generated request was evicted");
+        Ok(())
     }
 
     #[test]

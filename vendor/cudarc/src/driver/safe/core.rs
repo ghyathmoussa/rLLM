@@ -4,12 +4,13 @@ use crate::driver::{
 };
 
 use std::{
+    collections::VecDeque,
     ffi::CString,
     marker::PhantomData,
     ops::{Bound, RangeBounds},
     string::String,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    sync::Arc,
+    sync::{Arc, Mutex},
     vec::Vec,
 };
 
@@ -627,10 +628,52 @@ impl CudaEvent {
 /// See [6.6. Event Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__EVENT.html)
 /// See [Out-of-order execution](https://en.wikipedia.org/wiki/Out-of-order_execution)
 /// See [Dependence analysis](https://en.wikipedia.org/wiki/Dependence_analysis)
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CudaStream {
     pub(crate) cu_stream: sys::CUstream,
     pub(crate) ctx: Arc<CudaContext>,
+    /// Host copies that submitted uploads may still be reading.
+    uploads: Mutex<PendingUploads>,
+}
+
+impl PartialEq for CudaStream {
+    fn eq(&self, other: &Self) -> bool {
+        self.cu_stream == other.cu_stream && self.ctx == other.ctx
+    }
+}
+
+impl Eq for CudaStream {}
+
+/// Uploads from pageable memory up to this size are copied and do not wait for
+/// the stream. Larger ones (model weights) wait instead of doubling host memory.
+const MAX_RETAINED_UPLOAD: usize = 1 << 20;
+/// Limit on the host copies one stream keeps alive.
+const MAX_PENDING_UPLOADS: usize = 64 << 20;
+
+#[derive(Default)]
+struct PendingUploads {
+    /// Oldest first. An event completes once its upload no longer reads the buffer.
+    queue: VecDeque<(CudaEvent, super::graph::OwnedHostBuffer)>,
+    bytes: usize,
+    spare_events: Vec<CudaEvent>,
+}
+
+impl std::fmt::Debug for PendingUploads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingUploads")
+            .field("len", &self.queue.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl PendingUploads {
+    fn release_front(&mut self) {
+        if let Some((event, buffer)) = self.queue.pop_front() {
+            self.bytes -= buffer.as_slice().len();
+            self.spare_events.push(event);
+        }
+    }
 }
 
 unsafe impl Send for CudaStream {}
@@ -639,6 +682,15 @@ unsafe impl Sync for CudaStream {}
 impl Drop for CudaStream {
     fn drop(&mut self) {
         self.ctx.record_err(self.ctx.bind_to_thread());
+        let uploads = self.uploads.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !uploads.queue.is_empty() {
+            let synced = unsafe { result::stream::synchronize(self.cu_stream) };
+            if synced.is_err() {
+                // The device may still read the buffers, so they can not be freed.
+                std::mem::forget(std::mem::take(&mut uploads.queue));
+            }
+            self.ctx.record_err(synced);
+        }
         let cu_stream = std::mem::replace(&mut self.cu_stream, std::ptr::null_mut());
         if !cu_stream.is_null() && cu_stream != (0x2 as _) {
             super::graph::clear_captured_host_sources(cu_stream);
@@ -656,6 +708,7 @@ impl CudaContext {
         Arc::new(CudaStream {
             cu_stream: std::ptr::null_mut(),
             ctx: self.clone(),
+            uploads: Default::default(),
         })
     }
 
@@ -665,6 +718,7 @@ impl CudaContext {
             // See https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html#group__CUDART__TYPES_1g7b7129befd6f52708309acafd1c46197
             cu_stream: 0x2 as _,
             ctx: self.clone(),
+            uploads: Default::default(),
         })
     }
 
@@ -682,6 +736,7 @@ impl CudaContext {
         Ok(Arc::new(CudaStream {
             cu_stream,
             ctx: self.clone(),
+            uploads: Default::default(),
         }))
     }
 
@@ -709,6 +764,7 @@ impl CudaContext {
         Ok(Arc::new(CudaStream {
             cu_stream,
             ctx: self.clone(),
+            uploads: Default::default(),
         }))
     }
 }
@@ -722,6 +778,7 @@ impl CudaStream {
         let stream = Arc::new(CudaStream {
             cu_stream,
             ctx: self.ctx.clone(),
+            uploads: Default::default(),
         });
         stream.join(self)?;
         Ok(stream)
@@ -746,6 +803,45 @@ impl CudaStream {
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.ctx.bind_to_thread()?;
         unsafe { result::stream::synchronize(self.cu_stream) }
+    }
+
+    /// Uploads `src` from a copy that stays alive until the device has read it,
+    /// so neither the caller's memory nor the stream has to wait.
+    ///
+    /// # Safety
+    /// `dst` must be valid for `src`'s size and the stream must not be capturing.
+    unsafe fn upload_retained<T: DeviceRepr>(
+        &self,
+        dst: sys::CUdeviceptr,
+        src: &[T],
+    ) -> Result<(), DriverError> {
+        let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        while uploads.queue.front().is_some_and(|(e, _)| e.is_complete()) {
+            uploads.release_front();
+        }
+        while uploads.bytes > MAX_PENDING_UPLOADS {
+            if let Some((event, _)) = uploads.queue.front() {
+                event.synchronize()?;
+            }
+            uploads.release_front();
+        }
+        let event = match uploads.spare_events.pop() {
+            Some(event) => event,
+            None => self.ctx.new_event(None)?,
+        };
+        let buffer = super::graph::OwnedHostBuffer::copy_from_slice(src);
+        let submitted = result::memcpy_htod_async(dst, buffer.as_slice(), self.cu_stream)
+            .and_then(|()| event.record(self));
+        if let Err(err) = submitted {
+            // Without an event, only an idle stream proves the buffer is unused.
+            if self.synchronize().is_err() {
+                std::mem::forget(buffer);
+            }
+            return Err(err);
+        }
+        uploads.bytes += buffer.as_slice().len();
+        uploads.queue.push_back((event, buffer));
+        Ok(())
     }
 
     /// Creates a new [CudaEvent] and records the current work in the stream to the event.
@@ -1133,7 +1229,11 @@ impl Drop for SyncOnDrop<'_> {
         match self {
             SyncOnDrop::Record(target) => {
                 if let Some((event, stream)) = std::mem::take(target) {
-                    stream.ctx.record_err(event.record(stream));
+                    // An event recorded during capture belongs to the graph. Waiting
+                    // on it afterwards, as dropping a slice does, is an error.
+                    if !super::graph::is_capturing_stream(stream.cu_stream) {
+                        stream.ctx.record_err(event.record(stream));
+                    }
                 }
             }
             SyncOnDrop::Sync(target) => {
@@ -1325,21 +1425,32 @@ pub trait HostSlice<T> {
     ) -> (&'a mut [T], SyncOnDrop<'a>);
 }
 
+// Pageable host allocations are borrowed only for the copy call. CUDA may
+// return asynchronously, so complete the copy before releasing that borrow.
+// Captured and small H2D copies instead retain their source in OwnedHostBuffer.
+fn pageable_copy_guard(stream: &CudaStream) -> SyncOnDrop<'_> {
+    if super::graph::is_capturing_stream(stream.cu_stream) {
+        SyncOnDrop::Sync(None)
+    } else {
+        SyncOnDrop::sync_stream(stream)
+    }
+}
+
 impl<T, const N: usize> HostSlice<T> for [T; N] {
     fn len(&self) -> usize {
         N
     }
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a mut [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
 }
 
@@ -1349,15 +1460,15 @@ impl<T> HostSlice<T> for [T] {
     }
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a mut [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
 }
 
@@ -1367,15 +1478,15 @@ impl<T> HostSlice<T> for Vec<T> {
     }
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> (&'a mut [T], SyncOnDrop<'a>) {
-        (self, SyncOnDrop::Sync(None))
+        (self, pageable_copy_guard(stream))
     }
 }
 
@@ -1607,7 +1718,7 @@ impl CudaStream {
     ) -> Result<(), DriverError> {
         assert!(dst.len() >= src.len());
         self.ctx.bind_to_thread()?;
-        let (src, _record_src) = unsafe { src.stream_synced_slice(self) };
+        let (src, mut record_src) = unsafe { src.stream_synced_slice(self) };
         let (dst, _record_dst) = dst.device_ptr_mut(self);
         if super::graph::is_capturing_stream(self.cu_stream) {
             let byte_len = std::mem::size_of_val(src);
@@ -1619,6 +1730,17 @@ impl CudaStream {
             super::graph::push_captured_host_source(self.cu_stream, owned);
             Ok(())
         } else {
+            // `Sync` means pageable memory, whose guard would stall the stream.
+            if let SyncOnDrop::Sync(wait) = &mut record_src {
+                if std::mem::size_of_val(src) <= MAX_RETAINED_UPLOAD {
+                    *wait = None;
+                    return if src.is_empty() {
+                        Ok(())
+                    } else {
+                        unsafe { self.upload_retained(dst, src) }
+                    };
+                }
+            }
             unsafe { result::memcpy_htod_async(dst, src, self.cu_stream) }
         }
     }

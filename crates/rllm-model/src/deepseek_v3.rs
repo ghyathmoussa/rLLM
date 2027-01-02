@@ -93,9 +93,6 @@ impl DeepseekV3Config {
         if self.qk_nope_head_dim + self.qk_rope_head_dim == 0 || self.v_head_dim == 0 {
             anyhow::bail!("DeepSeek V3 MLA head dimensions must be non-zero");
         }
-        if self.attention_bias {
-            anyhow::bail!("DeepSeek attention projection bias is not supported");
-        }
         if self.scoring_func != "softmax" && self.scoring_func != "sigmoid" {
             anyhow::bail!("unsupported DeepSeek scoring_func {}", self.scoring_func);
         }

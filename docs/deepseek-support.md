@@ -33,11 +33,41 @@ unquantized SafeTensors and compatible GPTQ, AWQ, INT8, MXFP, and
 compressed-tensors schemas use their existing GPU paths. DeepSeek V3 and R1
 checkpoints with weight_scale_inv use the native block-FP8 CUDA kernels.
 
+## GGUF checkpoints
+
+Files with the `deepseek2` GGUF architecture, which llama.cpp uses for V2, V3,
+and R1, load into the native decoder:
+
+- `expert_gating_func` selects V2 softmax or V3 sigmoid routing. Files without
+  it are treated as V2.
+- Stacked expert tensors are split per expert without requantizing.
+- Both `attn_kv_b` and the newer split `attn_k_b`/`attn_v_b` layouts load. The
+  split layout is merged into a dense F32 matrix.
+- Group-limited routing is not recorded in GGUF files of the 236B V2 models.
+  rLLM logs a warning and uses greedy top-k for them.
+
+V3-style SafeTensors without block-FP8 scales also use the generic expert loop
+with the sigmoid router; this path has not been tested on a real checkpoint.
+
+Checked on an A100 (CUDA 12.8): DeepSeek-V2-Lite-Chat Q4_K_M and
+Moonlight-16B-A3B-Instruct Q4_K_M (V3 routing) agree with llama.cpp and between
+CPU and CUDA. Run the same checks with:
+
+```bash
+export RLLM_REQUIRE_CUDA=1
+export RLLM19_DEEPSEEK_V2_GGUF=/models/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf
+export RLLM19_DEEPSEEK_V3_GGUF=/models/Moonlight-16B-A3B-Instruct-Q4_K_M.gguf
+cargo test --release -p rllm-model --features cuda --lib -- \
+  --ignored --nocapture --test-threads=1 deepseek_v2_gguf deepseek_v3_gguf
+```
+
+Long prompts are slow: a 7,300-token DeepSeek-V2-Lite prompt took about 39
+seconds on an A100. Raise `--request-timeout-secs` (default 120) when needed.
+
 ## GPU execution
 
 The serving worker requires CUDA and native DeepSeek paged MLA runs directly on
-the global GPU cache; it does not require the RLLM_PAGED_ATTENTION opt-in used
-by the older Llama path.
+the global GPU cache, regardless of the RLLM_PAGED_ATTENTION setting.
 
 Example:
 

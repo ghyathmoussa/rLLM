@@ -1,6 +1,47 @@
 #[cfg(feature = "candle-backend")]
 use candle_core::{D, DType, Device, Result, Tensor};
 
+/// YaRN context extension (<https://arxiv.org/abs/2309.00071>).
+#[derive(Debug, Clone, PartialEq)]
+pub struct YarnScaling {
+    pub factor: f64,
+    pub original_max_position_embeddings: usize,
+    pub beta_fast: f64,
+    pub beta_slow: f64,
+    /// Multiplier applied to the rotary cos/sin values.
+    pub attention_factor: f64,
+}
+
+impl YarnScaling {
+    /// Default attention factor from the YaRN paper: `0.1 * ln(factor) + 1`.
+    pub fn default_attention_factor(factor: f64) -> f64 {
+        if factor <= 1.0 { 1.0 } else { 0.1 * factor.ln() + 1.0 }
+    }
+
+    /// Inverse frequencies: high-frequency dimensions keep the original RoPE,
+    /// low-frequency ones are interpolated by `factor`, with a linear ramp
+    /// between the two correction bounds.
+    pub fn inv_freq(&self, dim: usize, theta: f64) -> Vec<f64> {
+        let correction = |rotations: f64| {
+            dim as f64
+                * (self.original_max_position_embeddings as f64
+                    / (rotations * 2.0 * std::f64::consts::PI))
+                    .ln()
+                / (2.0 * theta.ln())
+        };
+        let low = correction(self.beta_fast).floor().max(0.0);
+        let high = correction(self.beta_slow).ceil().min(dim as f64 - 1.0);
+        let width = if high == low { 0.001 } else { high - low };
+        (0..dim / 2)
+            .map(|i| {
+                let base = 1.0 / theta.powf(2.0 * i as f64 / dim as f64);
+                let ramp = ((i as f64 - low) / width).clamp(0.0, 1.0);
+                base / self.factor * ramp + base * (1.0 - ramp)
+            })
+            .collect()
+    }
+}
+
 /// Precomputed RoPE (Rotary Position Embedding) cache.
 #[cfg(feature = "candle-backend")]
 pub struct RotaryEmbedding {
@@ -11,21 +52,58 @@ pub struct RotaryEmbedding {
 #[cfg(feature = "candle-backend")]
 impl RotaryEmbedding {
     pub fn new(dim: usize, max_seq_len: usize, theta: f32, device: &Device) -> Result<Self> {
+        Self::new_with_linear_scale(dim, max_seq_len, theta, 1.0, device)
+    }
+
+    /// Linear RoPE scaling divides positions by `factor` before computing phases.
+    pub fn new_with_linear_scale(
+        dim: usize,
+        max_seq_len: usize,
+        theta: f32,
+        factor: f64,
+        device: &Device,
+    ) -> Result<Self> {
+        if !factor.is_finite() || factor < 1.0 {
+            candle_core::bail!("RoPE linear scale factor must be finite and >= 1, got {factor}");
+        }
         let inv_freq: Vec<f64> =
             (0..dim).step_by(2).map(|i| 1.0 / (theta as f64).powf(i as f64 / dim as f64)).collect();
+        Self::from_inv_freq(inv_freq, max_seq_len, factor, 1.0, device)
+    }
 
+    /// YaRN scaling: per-dimension frequency interpolation plus an attention
+    /// factor on the rotary values.
+    pub fn new_with_yarn(
+        dim: usize,
+        max_seq_len: usize,
+        theta: f64,
+        yarn: &YarnScaling,
+        device: &Device,
+    ) -> Result<Self> {
+        let inv_freq = yarn.inv_freq(dim, theta);
+        Self::from_inv_freq(inv_freq, max_seq_len, 1.0, yarn.attention_factor, device)
+    }
+
+    fn from_inv_freq(
+        inv_freq: Vec<f64>,
+        max_seq_len: usize,
+        position_divisor: f64,
+        attention_factor: f64,
+        device: &Device,
+    ) -> Result<Self> {
         let inv_freq_len = inv_freq.len();
         let inv_freq =
             Tensor::from_vec(inv_freq, (1, inv_freq_len), device)?.to_dtype(DType::F64)?;
 
-        let positions = Tensor::arange(0u32, max_seq_len as u32, device)?
+        let positions = (Tensor::arange(0u32, max_seq_len as u32, device)?
             .to_dtype(DType::F64)?
-            .reshape((max_seq_len, 1))?;
+            .reshape((max_seq_len, 1))?
+            / position_divisor)?;
 
         let freqs = positions.matmul(&inv_freq.reshape((1, inv_freq_len))?)?;
 
-        let cos_cache = freqs.cos()?.to_dtype(DType::F32)?;
-        let sin_cache = freqs.sin()?.to_dtype(DType::F32)?;
+        let cos_cache = (freqs.cos()? * attention_factor)?.to_dtype(DType::F32)?;
+        let sin_cache = (freqs.sin()? * attention_factor)?.to_dtype(DType::F32)?;
 
         Ok(Self { cos_cache, sin_cache })
     }
@@ -152,6 +230,90 @@ mod tests {
         let v1 = q_pos1.flatten_all()?.to_vec1::<f32>()?;
 
         assert_ne!(v0, v1, "different positions should produce different embeddings");
+        Ok(())
+    }
+
+    #[test]
+    fn linear_scale_halves_rotary_phase() -> Result<()> {
+        let device = Device::Cpu;
+        let normal = RotaryEmbedding::new(4, 8, 10000.0, &device)?;
+        let scaled = RotaryEmbedding::new_with_linear_scale(4, 8, 10000.0, 2.0, &device)?;
+        let q = Tensor::new(&[[[[1.0f32, 2.0, 3.0, 4.0]]]], &device)?;
+        let (expected, _) = normal.apply(&q, &q, &[1])?;
+        let (actual, _) = scaled.apply(&q, &q, &[2])?;
+        let diff = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-6, "linear RoPE phase mismatch: {diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn yarn_inv_freq_matches_transformers() {
+        // `inv_freq[[0, 1, 8, 14, 16, 18, 20, 24, 28, 31]]` from Transformers for
+        // Qwen2.5-0.5B (head_dim 64) and Qwen3-0.6B (head_dim 128), factor 4.
+        let indices = [0, 1, 8, 14, 16, 18, 20, 24, 28, 31];
+        for (dim, expected) in [
+            (
+                64,
+                [
+                    1.0,
+                    0.6493816375732422,
+                    0.03162277862429619,
+                    0.0017785303061828017,
+                    0.0005833333707414567,
+                    0.0001757068675942719,
+                    4.4456985051510856e-05,
+                    7.905693564680405e-06,
+                    1.405853367941745e-06,
+                    3.8498163235090033e-07,
+                ],
+            ),
+            (
+                128,
+                [
+                    1.0,
+                    0.8058422207832336,
+                    0.17782793939113617,
+                    0.04869675263762474,
+                    0.03162277862429619,
+                    0.02053525112569332,
+                    0.01333521492779255,
+                    0.005375321488827467,
+                    0.0018482765881344676,
+                    0.000802959781140089,
+                ],
+            ),
+        ] {
+            let yarn = YarnScaling {
+                factor: 4.0,
+                original_max_position_embeddings: 32768,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: YarnScaling::default_attention_factor(4.0),
+            };
+            assert!((yarn.attention_factor - 1.138629436111989).abs() < 1e-12);
+            let actual = yarn.inv_freq(dim, 1e6);
+            assert_eq!(actual.len(), dim / 2);
+            for (index, expected) in indices.into_iter().zip(expected) {
+                let error = (actual[index] - expected).abs() / expected;
+                assert!(error < 1e-6, "dim {dim} index {index}: {} vs {expected}", actual[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn yarn_attention_factor_scales_rotary_values() -> Result<()> {
+        let device = Device::Cpu;
+        let yarn = YarnScaling {
+            factor: 4.0,
+            original_max_position_embeddings: 8,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attention_factor: 1.25,
+        };
+        let rope = RotaryEmbedding::new_with_yarn(4, 32, 10000.0, &yarn, &device)?;
+        let q = Tensor::new(&[[[[1.0f32, 2.0, 3.0, 4.0]]]], &device)?;
+        let (rotated, _) = rope.apply(&q, &q, &[0])?;
+        assert_eq!(rotated.flatten_all()?.to_vec1::<f32>()?, [1.25, 2.5, 3.75, 5.0]);
         Ok(())
     }
 

@@ -178,6 +178,8 @@ pub unsafe fn lora_expand_f16(
 pub enum CudaKernelError {
     #[error("CUDA kernel returned error code {code}")]
     KernelError { code: i32 },
+    #[error("INT8 cache scales must be {expected} positive finite values")]
+    InvalidScales { expected: usize },
     #[error("CUDA is not available on this build")]
     NotAvailable,
 }
@@ -892,15 +894,15 @@ mod tests {
                 gpu_free(d_out as *mut u8).expect("gpu_free failed");
             }
 
-            for col in 0..8 {
+            for (col, &actual_bits) in out.iter().enumerate() {
                 let mut expected = 0.0f32;
-                for k in 0..8 {
+                for (k, &x) in x_f.iter().enumerate() {
                     let q = k as f32;
                     let zero = 2.0f32;
                     let w = (q - zero) * 0.5f32;
-                    expected += x_f[k] * w;
+                    expected += x * w;
                 }
-                let actual = f16_bits_to_f32(out[col]);
+                let actual = f16_bits_to_f32(actual_bits);
                 assert!(
                     (actual - expected).abs() < 0.2,
                     "col {col}: expected {expected:.4}, got {actual:.4}"

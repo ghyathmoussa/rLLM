@@ -848,8 +848,8 @@ impl LlamaAttention {
                 key_cache: gpu_kv_cache.key_ptr(layer_idx) as usize,
                 value_cache: gpu_kv_cache.value_ptr(layer_idx) as usize,
                 cache_dtype: gpu_kv_cache.dtype(),
-                k_scale: gpu_kv_cache.k_scale(layer_idx),
-                v_scale: gpu_kv_cache.v_scale(layer_idx),
+                k_scales: gpu_kv_cache.k_scales_ptr(layer_idx) as usize,
+                v_scales: gpu_kv_cache.v_scales_ptr(layer_idx) as usize,
                 num_blocks: gpu_kv_cache.num_blocks() as i64,
                 block_size: gpu_kv_cache.block_size() as i64,
                 num_q_heads: self.num_heads as i64,
@@ -859,7 +859,6 @@ impl LlamaAttention {
                 num_seqs: attn_meta.num_seqs() as i64,
                 max_num_blocks_per_seq: attn_meta.max_num_blocks_per_seq as i64,
                 scale: 1.0f32 / (self.head_dim as f32).sqrt(),
-                is_prefill: seq_len > 1,
                 slot_mapping: attn_meta.slot_mapping.clone(),
                 block_tables_flat: attn_meta.flatten_block_tables(),
                 seq_lens: attn_meta.seq_lens.iter().map(|&s| s as i32).collect(),
@@ -963,8 +962,8 @@ impl LlamaAttention {
                 key_cache: gpu_kv_cache.key_ptr(layer_idx) as usize,
                 value_cache: gpu_kv_cache.value_ptr(layer_idx) as usize,
                 cache_dtype: gpu_kv_cache.dtype(),
-                k_scale: gpu_kv_cache.k_scale(layer_idx),
-                v_scale: gpu_kv_cache.v_scale(layer_idx),
+                k_scales: gpu_kv_cache.k_scales_ptr(layer_idx) as usize,
+                v_scales: gpu_kv_cache.v_scales_ptr(layer_idx) as usize,
                 num_blocks: gpu_kv_cache.num_blocks() as i64,
                 block_size: gpu_kv_cache.block_size() as i64,
                 num_q_heads: self.num_heads as i64,
@@ -974,7 +973,6 @@ impl LlamaAttention {
                 num_seqs: device_meta.num_seqs as i64,
                 max_num_blocks_per_seq: device_meta.max_num_blocks_per_seq as i64,
                 scale: 1.0f32 / (self.head_dim as f32).sqrt(),
-                is_prefill: false,
                 slot_mapping: Vec::new(),
                 block_tables_flat: Vec::new(),
                 seq_lens: Vec::new(),
@@ -1064,16 +1062,23 @@ pub(crate) fn causal_mask(query_len: usize, key_len: usize, device: &Device) -> 
 // tensor. The device-pointer extraction mirrors the validated pattern in
 // `rllm_quant::int8::Int8MatmulOp::cuda_fwd`.
 //
-// Layer 3 makes the write+read kernels dispatch on the cache dtype:
-//   - F16 / BF16 → `cache_write_f16` + `paged_attention_*_f16`
-//   - FP8E4M3 / FP8E5M2 → `cache_write_fp8` + `paged_attention_*_fp8` (+ `is_e5m2`)
-//   - INT8 → `cache_write_i8` + `paged_attention_*_i8` (+ `k_scale`/`v_scale`)
-// Q/K/V are always f16 (the projections are cast to f16 before the op); only the
-// cache element type and the selected kernels change.
+// The cache dtype selects the write kernel and the element encoding of the read:
+// `cache_write_{f16,fp8,i8}`. Q/K/V are always f16 (the projections are cast to
+// f16 before the op). Reads are planned per batch in `paged_read`; captured CUDA
+// graphs use the fixed-shape `paged_attention_decode_*` kernels instead.
 //
-// This code is only compiled with `--features cuda` (sets `has_cuda`); it has
-// not been compiled on this dev host (no nvcc) and must be built/validated on
-// the GPU box. See docs/quantization-int8-kvcache-plan.md (Layers 0–3).
+// This code is only compiled with `--features cuda` (sets `has_cuda`).
+
+/// Keep only the hidden states whose logits the batch needs, `[1, rows, hidden]`.
+#[cfg(feature = "candle-backend")]
+pub(crate) fn select_logit_positions(
+    hidden: Tensor,
+    metadata: &rllm_kernels::AttentionMetadata,
+) -> Result<Tensor> {
+    let Some(positions) = &metadata.logit_positions else { return Ok(hidden) };
+    let indices: Vec<u32> = positions.iter().map(|&position| position as u32).collect();
+    hidden.index_select(&Tensor::new(indices, hidden.device())?, 1)
+}
 
 /// Whether paged attention is enabled. It is on unless `RLLM_PAGED_ATTENTION`
 /// is `0`, `false`, or `off`, which selects the eager per-request forward.
@@ -1083,6 +1088,23 @@ pub fn paged_attention_enabled() -> bool {
 
 fn is_disabled_flag(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+}
+
+#[cfg(all(test, feature = "candle-backend"))]
+mod logit_position_tests {
+    use super::*;
+
+    #[test]
+    fn only_requested_positions_are_kept_in_order() {
+        let hidden = Tensor::arange(0f32, 8.0, &candle_core::Device::Cpu).unwrap();
+        let hidden = hidden.reshape((1, 4, 2)).unwrap();
+        let mut metadata = rllm_kernels::AttentionMetadata::new();
+        let all = select_logit_positions(hidden.clone(), &metadata).unwrap();
+        assert_eq!(all.dims(), [1, 4, 2]);
+        metadata.logit_positions = Some(vec![1, 3]);
+        let kept = select_logit_positions(hidden, &metadata).unwrap();
+        assert_eq!(kept.to_vec3::<f32>().unwrap(), [[[2.0, 3.0], [6.0, 7.0]]]);
+    }
 }
 
 #[cfg(test)]
@@ -1113,8 +1135,12 @@ pub struct PagedDecodeDeviceMeta {
     /// Device pointer to `i32` flattened block tables
     /// (`[num_seqs * max_num_blocks_per_seq]`, `-1` padded).
     pub block_tables_ptr: u64,
-    /// Device pointer to `i32` sequence lengths (`[num_seqs]`).
-    pub seq_lens_ptr: u64,
+    /// Device pointer to `[token, sequence, visible keys]` triples for decode.
+    pub items_ptr: u64,
+    /// Address-stable scratch for split-attention partial results.
+    pub partials_ptr: u64,
+    /// Fixed split count captured for every decode item.
+    pub num_splits: usize,
     /// Exact number of decode sequences in the captured batch.
     pub num_seqs: usize,
     /// Fixed block-table stride (columns per sequence).
@@ -1131,9 +1157,9 @@ pub(crate) struct PagedAttentionOp {
     pub(crate) value_cache: usize,
     /// KV cache element dtype; selects the write+read kernel family.
     pub(crate) cache_dtype: rllm_core::dtype::DType,
-    /// INT8 dequant scales (`x ~= q * scale`); ignored for non-INT8 dtypes.
-    pub(crate) k_scale: f32,
-    pub(crate) v_scale: f32,
+    /// Device tables of INT8 scales, `[num_kv_heads, head_dim]`; null otherwise.
+    pub(crate) k_scales: usize,
+    pub(crate) v_scales: usize,
     pub(crate) num_blocks: i64,
     pub(crate) block_size: i64,
     pub(crate) num_q_heads: i64,
@@ -1143,7 +1169,6 @@ pub(crate) struct PagedAttentionOp {
     pub(crate) num_seqs: i64,
     pub(crate) max_num_blocks_per_seq: i64,
     pub(crate) scale: f32,
-    pub(crate) is_prefill: bool,
     pub(crate) slot_mapping: Vec<i64>,
     pub(crate) block_tables_flat: Vec<i32>,
     pub(crate) seq_lens: Vec<i32>,
@@ -1199,17 +1224,14 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
 
         // Use pre-allocated address-stable device metadata when capturing/replaying
         // a decode graph; otherwise upload per-step metadata on the eager path.
-        let (slot_dev, bt_dev, seq_dev, qsl_dev) =
-            if self.preallocated_meta.is_some() && !self.is_prefill {
-                (None, None, None, None)
-            } else {
-                (
-                    Some(device.clone_htod(self.slot_mapping.as_slice())?),
-                    Some(device.clone_htod(self.block_tables_flat.as_slice())?),
-                    Some(device.clone_htod(self.seq_lens.as_slice())?),
-                    Some(device.clone_htod(self.query_start_loc.as_slice())?),
-                )
-            };
+        let (slot_dev, bt_dev) = if self.preallocated_meta.is_some() {
+            (None, None)
+        } else {
+            (
+                Some(device.clone_htod(self.slot_mapping.as_slice())?),
+                Some(device.clone_htod(self.block_tables_flat.as_slice())?),
+            )
+        };
 
         let out_len = (self.num_tokens * self.num_q_heads * self.head_dim) as usize;
         let mut output = unsafe { device.alloc::<half::f16>(out_len)? };
@@ -1233,21 +1255,6 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
                     (p, Some(g))
                 }
                 _ => unreachable!("bt_dev is always populated when preallocated_meta is None"),
-            };
-            let (seq_ptr, _gl) = match (&self.preallocated_meta, &seq_dev) {
-                (Some(meta), None) => (meta.seq_lens_ptr, None),
-                (_, Some(buf)) => {
-                    let (p, g) = buf.device_ptr(&stream);
-                    (p, Some(g))
-                }
-                _ => unreachable!("seq_dev is always populated when preallocated_meta is None"),
-            };
-            let (qsl_ptr, _gqsl) = match &qsl_dev {
-                Some(buf) => {
-                    let (p, g) = buf.device_ptr(&stream);
-                    (p, Some(g))
-                }
-                None => (0u64, None),
             };
             let (out_ptr, _go) = output.device_ptr_mut(&stream);
             let cu = stream.cu_stream() as usize;
@@ -1277,46 +1284,6 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
                         cu,
                     )
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-
-                    if self.is_prefill {
-                        rllm_kernels::attention::paged_attention_prefill_f16(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            key_cache as *const u16,
-                            value_cache as *const u16,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            qsl_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_tokens,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    } else {
-                        rllm_kernels::attention::paged_attention_decode_f16(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            key_cache as *const u16,
-                            value_cache as *const u16,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    }
                 },
                 DType::FP8E4M3 | DType::FP8E5M2 => unsafe {
                     rllm_kernels::cache_ops::cache_write_fp8(
@@ -1334,48 +1301,6 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
                         cu,
                     )
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-
-                    if self.is_prefill {
-                        rllm_kernels::attention::paged_attention_prefill_fp8(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            k_cache_u8 as *const u8,
-                            v_cache_u8 as *const u8,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            qsl_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_tokens,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            fp8_e5m2,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    } else {
-                        rllm_kernels::attention::paged_attention_decode_fp8(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            k_cache_u8 as *const u8,
-                            v_cache_u8 as *const u8,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            fp8_e5m2,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    }
                 },
                 DType::INT8 => unsafe {
                     let key_cache = self.key_cache as *mut i8;
@@ -1391,61 +1316,62 @@ impl candle_core::CustomOp3 for PagedAttentionOp {
                         self.head_dim,
                         self.block_size,
                         self.num_blocks,
-                        self.k_scale,
-                        self.v_scale,
+                        self.k_scales as *const f32,
+                        self.v_scales as *const f32,
                         cu,
                     )
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-
-                    if self.is_prefill {
-                        rllm_kernels::attention::paged_attention_prefill_i8(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            key_cache as *const i8,
-                            value_cache as *const i8,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            qsl_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_tokens,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            self.k_scale,
-                            self.v_scale,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    } else {
-                        rllm_kernels::attention::paged_attention_decode_i8(
-                            out_ptr as *mut u16,
-                            q_ptr as *const u16,
-                            key_cache as *const i8,
-                            value_cache as *const i8,
-                            bt_ptr as *const i32,
-                            seq_ptr as *const i32,
-                            self.num_seqs,
-                            self.num_q_heads,
-                            self.num_kv_heads,
-                            self.head_dim,
-                            self.block_size,
-                            self.max_num_blocks_per_seq,
-                            self.scale,
-                            self.k_scale,
-                            self.v_scale,
-                            cu,
-                        )
-                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                    }
                 },
                 other => {
                     return Err(candle_core::Error::Msg(format!(
                         "paged attention: unsupported KV cache dtype {other:?}"
                     )));
                 }
+            }
+
+            if let Some(meta) = self.preallocated_meta {
+                let shape = rllm_kernels::fast_attention::AttentionShape {
+                    num_q_heads: self.num_q_heads as usize,
+                    num_kv_heads: self.num_kv_heads as usize,
+                    head_dim: self.head_dim as usize,
+                    block_size: self.block_size as usize,
+                };
+                let encoding =
+                    rllm_kernels::fast_attention::CacheEncoding::from_dtype(self.cache_dtype)
+                        .ok_or_else(|| {
+                            candle_core::Error::Msg("unsupported KV cache dtype".into())
+                        })?;
+                unsafe {
+                    rllm_kernels::fast_attention::attention_split(
+                        out_ptr as *mut u16,
+                        meta.partials_ptr as *mut f32,
+                        q_ptr as *const u16,
+                        (
+                            self.key_cache as *const std::ffi::c_void,
+                            self.value_cache as *const std::ffi::c_void,
+                        ),
+                        bt_ptr as *const i32,
+                        self.max_num_blocks_per_seq as usize,
+                        meta.items_ptr as *const i32,
+                        self.num_seqs as usize,
+                        meta.num_splits,
+                        &shape,
+                        self.scale,
+                        encoding,
+                        (self.k_scales as *const f32, self.v_scales as *const f32),
+                        cu,
+                    )
+                }
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            } else {
+                self.read_cache(
+                    &device,
+                    &crate::paged_read::ReadPointers {
+                        query: q_ptr as *const u16,
+                        output: out_ptr as *mut u16,
+                        block_tables: bt_ptr as *const i32,
+                    },
+                )?;
             }
         }
 

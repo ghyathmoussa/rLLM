@@ -22,6 +22,7 @@
 #   export RLLM17_MODEL_DIR=/path/to/local-dense-llama-or-qwen-checkpoint
 #   bash scripts/verify_v17_gpu.sh
 #
+# Required for extended boundary test: RLLM19_CALIBRATION_TOKENS (token-ID JSON).
 # Optional env:
 #   CUDA_HOME          CUDA toolkit root containing include/cuda_runtime.h
 #   CUDA_ARCH          rllm-kernels target compute capability (auto-detected from GPU 0 if unset)
@@ -225,6 +226,9 @@ ok "CUDA workspace build passed"
 # ---------------------------------------------------------------------------
 PRIMITIVE_TEST="model_runner::tests::cuda_graph_capture_and_replay_on_non_default_stream"
 PARITY_TEST="worker::cuda_graph_lifecycle_tests::cuda_graph_decode_matches_eager_paged_logits_and_lifecycle"
+BOUNDARY_TEST="worker::cuda_graph_lifecycle_tests::v19::graph_decode_cache_formats_and_boundaries"
+[[ -f "${RLLM19_CALIBRATION_TOKENS:-}" ]] || fail "Set RLLM19_CALIBRATION_TOKENS to representative token-ID JSON for RLLM17_MODEL_DIR."
+export RLLM19_CALIBRATION_TOKENS
 
 LIST_LOG="$LOG_DIR/rllm-worker.list.log"
 echo
@@ -232,12 +236,12 @@ info "Listing compiled rllm-worker CUDA tests..."
 cargo test -p rllm-worker --features cuda --lib -- --list >"$LIST_LOG" 2>&1 \
   || { cat "$LIST_LOG" >&2; fail "cargo test --list failed for rllm-worker (see $LIST_LOG)"; }
 
-for expected in "$PRIMITIVE_TEST" "$PARITY_TEST"; do
+for expected in "$PRIMITIVE_TEST" "$PARITY_TEST" "$BOUNDARY_TEST"; do
   if ! grep -Fqx "${expected}: test" "$LIST_LOG"; then
     fail "Expected CUDA test missing from --list: $expected (see $LIST_LOG)"
   fi
 done
-ok "Both expected v1.7.0 GPU tests are compiled and listed"
+ok "All expected decode graph GPU tests are compiled and listed"
 
 # ---------------------------------------------------------------------------
 # 7. Run each exact ignored GPU test strictly (fail on 0 passed / skipped /
@@ -262,8 +266,10 @@ run_exact_ignored_test() {
   if (( status != 0 )); then
     reasons+=("cargo test exited $status")
   fi
-  if ! grep -Fq "test ${test_name} ... ok" "$run_log"; then
-    reasons+=("missing 'test ${test_name} ... ok' line")
+  # Output of the test itself may separate its name from "ok"; the summary below
+  # decides whether it passed.
+  if ! grep -Fq "test ${test_name} ... " "$run_log"; then
+    reasons+=("missing 'test ${test_name} ...' line")
   fi
   if ! grep -Eq "^test result: ok\. 1 passed; 0 failed; 0 ignored;" "$run_log"; then
     reasons+=("summary did not report '1 passed; 0 failed; 0 ignored'")
@@ -286,6 +292,7 @@ run_exact_ignored_test() {
 
 run_exact_ignored_test "primitive" "$PRIMITIVE_TEST"
 run_exact_ignored_test "parity_lifecycle" "$PARITY_TEST"
+run_exact_ignored_test "cache_formats_boundaries" "$BOUNDARY_TEST"
 
 echo
 ok "All v1.7.0 GPU validation runner checks passed (logs in $LOG_DIR)."
